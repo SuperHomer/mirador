@@ -3396,8 +3396,13 @@ fn claude_hook(event: &str) -> Result<(), String> {
     let tty = own_tty();
     let pane = own_pane();
     let job = own_job();
+    // A session that ends with Claude going on in another (`/clear`,
+    // `/resume`) is no news to the pane: only an exit is reported. The app
+    // decides again from the reason; this keeps an older app, which would
+    // record the ended session, from hearing of the rest.
+    let goes_on = event == "session-end" && !cmux_core::agents::session_end_exits(payload["reason"].as_str());
 
-    if let Some(session_id) = payload["session_id"].as_str() {
+    if let Some(session_id) = payload["session_id"].as_str().filter(|_| !goes_on) {
         let _ = send_request(Request::AgentSession {
             pane_id: pane.clone(),
             tty: tty.clone(),
@@ -3411,6 +3416,10 @@ fn claude_hook(event: &str) -> Result<(), String> {
             model: None,
             context_tokens: None,
             context_window: None,
+            // Claude Code's own, which a hook inherits as it does
+            // CLAUDE_JOB_DIR: a wrapper may have set it.
+            config_dir: std::env::var("CLAUDE_CONFIG_DIR").ok().filter(|d| !d.is_empty()),
+            reason: payload["reason"].as_str().map(String::from),
         });
     }
 
@@ -3485,6 +3494,9 @@ fn agent_hook(harness: cmux_protocol::Harness, event: &str, session_id: Option<S
         model,
         context_tokens,
         context_window,
+        // Claude Code's alone.
+        config_dir: None,
+        reason: None,
     });
     let body = match event {
         "stop" => "finished responding",

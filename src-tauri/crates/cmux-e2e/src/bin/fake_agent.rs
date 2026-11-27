@@ -17,6 +17,9 @@
 //!   after its turn, the cursor after it, as a box no one typed into.
 //!   A message containing `!ask` raises a permission prompt instead (a
 //!   `permission_prompt` notification) and leaves it up. `/exit` exits.
+//!   `!end <reason> [<session>]` sends Claude Code's `SessionEnd` for its
+//!   session (or the one named), and goes on running: so the process table
+//!   cannot stand in for the hook.
 //!   `!size` (as either) prints its terminal's size, `stty size`'s rows and
 //!   columns: the size whatever draws the pane last gave its PTY. `!menu`
 //!   (as either) draws a numbered menu as its last lines, `❯ 1. Yes`, and
@@ -360,6 +363,7 @@ fn hook(event: &str, payload: serde_json::Value) -> bool {
         "prompt-submit" => "UserPromptSubmit",
         "stop" => "Stop",
         "notification" => "Notification",
+        "session-end" => "SessionEnd",
         _ => "",
     };
     let named = SETTINGS.get().and_then(Option::as_ref).and_then(|s| {
@@ -543,6 +547,15 @@ fn main() {
                 print!("\r\n");
             }
             println!("got: {message}");
+            input_box();
+            continue;
+        }
+        if let Some(rest) = message.trim().strip_prefix("!end ") {
+            let mut words = rest.split_whitespace();
+            let reason = words.next().unwrap_or("other");
+            let ended = words.next().unwrap_or(&session);
+            let ok = hook("session-end", serde_json::json!({ "session_id": ended, "reason": reason }));
+            log(serde_json::json!({ "event": "session-end", "pid": pid, "pane": pane, "session": ended, "reason": reason, "ok": ok }));
             input_box();
             continue;
         }

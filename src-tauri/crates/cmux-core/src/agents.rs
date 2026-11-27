@@ -478,6 +478,22 @@ pub fn hook_notify_kind(event: &str, notification_type: Option<&str>, message: O
     }
 }
 
+/// Whether a `SessionEnd` hook's `reason` says the person ended Claude
+/// Code, which `mira claude-hook session-end` then reports: at an idle
+/// prompt, `/exit`, Ctrl+C twice and Ctrl+D twice all report
+/// `prompt_input_exit`, and logging out reports `logout`. Not `other`:
+/// closing the classic console window Claude ran in (`WM_CLOSE`) reported
+/// it about a second later, and an end that is not the person's must not
+/// forget a chat. Keeping the session on `other` is the cautious choice,
+/// not a fix seen to work across a reboot. With `clear` and `resume` it
+/// goes on in another session, whose hooks report that one; a reason not
+/// known here is taken to go on too. Forgetting a Claude that is still
+/// running would take its role, and so its limits, from its next resume;
+/// not forgetting one that exited only brings its conversation back.
+pub fn session_end_exits(reason: Option<&str>) -> bool {
+    matches!(reason, Some("prompt_input_exit" | "logout"))
+}
+
 /// The harness an agent started without a role runs: Claude Code unless
 /// asked for another, which must be one Mirador knows how to start plain —
 /// Codex, Pi or OpenCode. A role names its own.
@@ -993,11 +1009,13 @@ pub fn legacy_resume_command(agent_session: &str) -> Option<String> {
     is_safe_id(id).then(|| format!("claude --resume {id}"))
 }
 
-/// Whether a restored Claude or Codex pane may resume by itself. Only where the
-/// poller can see Claude exit (it reads the process table) is an exited
-/// session forgotten; without that, auto-resume would bring back on every
-/// launch a conversation you closed long ago. Windows lists no processes
-/// here, so its panes wait for a keypress as they always did.
+/// Whether a restored Codex, Pi or OpenCode pane may resume by itself. Only
+/// where the poller can see one exit (it reads the process table) is an
+/// exited session forgotten; without that, auto-resume would bring back on
+/// every launch a conversation you closed long ago. Windows lists no
+/// processes here, so those panes wait for a keypress as they always did.
+/// A Claude Code pane resumes by itself everywhere: its `SessionEnd` hook
+/// says when it exits.
 pub const AUTO_RESUME: bool = cfg!(unix);
 
 /// How a pane comes back from the session file.
@@ -1021,9 +1039,10 @@ pub fn restore_pane(
     auto_resume: bool,
 ) -> Restored {
     // A resume this app put there, saved back as a command pane — by an
-    // older version, or by a platform without auto-resume. It is derived
-    // again from `agent_session` below, or the pane would come back as a
-    // command pane on every launch after the session is gone.
+    // older version (on Windows, every Claude Code one), or by a platform
+    // without auto-resume. It is derived again from `agent_session` below,
+    // or the pane would come back as a command pane on every launch after
+    // the session is gone.
     let command = command.filter(|c| {
         !c.starts_with("claude --resume ") && !c.starts_with("claude attach ") && !c.starts_with("codex resume ") && !resumes_by_id(c)
     });
@@ -1036,7 +1055,9 @@ pub fn restore_pane(
         return keep;
     };
     if let Some(input) = restore_command(session, flags) {
-        if auto_resume {
+        // A Claude Code's hooks report it exiting, on every platform;
+        // another harness's exit only the process table shows.
+        if auto_resume || session_harness(session) == Harness::Claude {
             Restored { command: None, startup_input: Some(input) }
         } else {
             Restored { command: Some(input), startup_input: None }
@@ -1273,25 +1294,57 @@ mod tests {
         assert_eq!(legacy_resume_command("claude-fg:abc-1"), None);
     }
 
+    /// Claude Code going on in another session (`/clear`, `/resume`) is
+    /// not an exit, nor is an end it reports as `other` (its console window
+    /// closed, say), nor a reason it may add one day.
     #[test]
-    fn restores_claude_panes_by_platform() {
-        let typed = |s: &str| Restored { command: None, startup_input: Some(s.into()) };
-        let idle = |s: &str| Restored { command: Some(s.into()), startup_input: None };
+    fn only_an_exit_ends_a_claude_session() {
+        for reason in ["prompt_input_exit", "logout"] {
+            assert!(session_end_exits(Some(reason)), "{reason}");
+        }
+        for reason in [Some("other"), Some("clear"), Some("resume"), Some("compact"), None] {
+            assert!(!session_end_exits(reason), "{reason:?}");
+        }
+    }
 
-        // unix: typed into the shell.
-        assert_eq!(restore_pane(None, false, Some("claude-fg:a1"), ResumeFlags::default(), true), typed("claude --resume a1"));
-        assert_eq!(restore_pane(None, false, Some("claude-bg:j9"), ResumeFlags::default(), true), typed("claude attach j9"));
-        // Windows: idle, a keypress resumes, as before.
-        assert_eq!(restore_pane(None, false, Some("claude-fg:a1"), ResumeFlags::default(), false), idle("claude --resume a1"));
-        assert_eq!(restore_pane(None, false, Some("claude-bg:j9"), ResumeFlags::default(), false), idle("claude attach j9"));
-        // The command Windows saved back is derived again, not kept: once the
-        // session is gone the pane is a plain shell.
-        assert_eq!(
-            restore_pane(Some("claude attach j9"), false, Some("claude-bg:j9"), ResumeFlags::default(), false),
-            idle("claude attach j9")
-        );
-        assert_eq!(restore_pane(Some("claude attach j9"), false, None, ResumeFlags::default(), false), Restored::default());
-        assert_eq!(restore_pane(Some("claude --resume a1"), false, None, ResumeFlags::default(), true), Restored::default());
+    /// The JSON a CLI older than `config_dir` and `reason` sends still
+    /// reads: its session in the default directory, and an end of it with
+    /// no reason, which forgets nothing.
+    #[test]
+    fn an_older_clis_session_report_still_reads() {
+        for event in ["stop", "session-end"] {
+            let old = format!(r#"{{"cmd":"agent_session","agent":"claude","session_id":"abc-1","event":"{event}"}}"#);
+            let cmux_protocol::Request::AgentSession { session_id, config_dir, reason, .. } = serde_json::from_str(&old).unwrap()
+            else {
+                panic!("not an agent session");
+            };
+            assert_eq!((session_id.as_deref(), config_dir, reason), (Some("abc-1"), None, None));
+        }
+    }
+
+    /// Typed into the shell on every platform: its `SessionEnd` hook says
+    /// when it exits, so an exited one is not brought back, and exiting a
+    /// resumed one leaves a prompt.
+    #[test]
+    fn restores_claude_panes_typed_on_every_platform() {
+        let typed = |s: &str| Restored { command: None, startup_input: Some(s.into()) };
+        for auto in [true, false] {
+            assert_eq!(restore_pane(None, false, Some("claude-fg:a1"), ResumeFlags::default(), auto), typed("claude --resume a1"));
+            assert_eq!(restore_pane(None, false, Some("claude-bg:j9"), ResumeFlags::default(), auto), typed("claude attach j9"));
+            // What an older Windows version saved back as a command pane is
+            // derived again, typed now; once the session is gone the pane is
+            // a plain shell.
+            assert_eq!(
+                restore_pane(Some("claude --resume a1"), false, Some("claude-fg:a1"), ResumeFlags::default(), auto),
+                typed("claude --resume a1")
+            );
+            assert_eq!(
+                restore_pane(Some("claude attach j9"), false, Some("claude-bg:j9"), ResumeFlags::default(), auto),
+                typed("claude attach j9")
+            );
+            assert_eq!(restore_pane(Some("claude attach j9"), false, None, ResumeFlags::default(), auto), Restored::default());
+            assert_eq!(restore_pane(Some("claude --resume a1"), false, None, ResumeFlags::default(), auto), Restored::default());
+        }
     }
 
     #[test]
@@ -1419,6 +1472,10 @@ mod tests {
         let resume = restore_command("pi:a1", flags).unwrap();
         assert_eq!(resume, launch_command(Some(&role), Harness::Claude, None, Some(file), None, None, None, None, Some("a1"), q));
         assert_eq!(restore_pane(None, false, Some("pi:a1"), flags, true), typed(&resume));
+        // Windows sees neither exit: offered on a keypress, as before.
+        let idle = |s: &str| Restored { command: Some(s.into()), startup_input: None };
+        assert_eq!(restore_pane(None, false, Some("pi:a1"), flags, false), idle(&resume));
+        assert_eq!(restore_pane(None, false, Some("opencode:ses_a1"), ResumeFlags::default(), false), idle("opencode --session ses_a1"));
         assert_eq!(restore_command("opencode:ses_a1", ResumeFlags::default()).as_deref(), Some("opencode --session ses_a1"));
         let oc_role = AgentRole { name: "helper".into(), harness: Harness::OpenCode, ..Default::default() };
         let oc_fresh = launch_command(Some(&oc_role), Harness::Claude, None, Some(file), None, None, None, None, None, q);

@@ -456,6 +456,57 @@ pub fn quote_arg(arg: &str) -> String {
     quote_for(Kind::of(&program), arg)
 }
 
+/// `line`, typed into a pane's interactive shell — the shell [`quote_arg`]
+/// quotes for — run with the environment variable `name` set to `value`,
+/// and the shell's own as it was again once it is done, set or not. The
+/// line as it is where that shell has no way to ([`with_env_for`]) or the
+/// value would not arrive as itself ([`literal_everywhere`]). `name` goes
+/// in as it is: a plain variable name, never one from outside.
+pub fn with_env(name: &str, value: &str, line: &str) -> String {
+    let program = configured()
+        .map(|(shell, _)| shell)
+        .unwrap_or_else(platform_default);
+    with_env_for(Kind::of(&program), name, value, line)
+}
+
+fn with_env_for(kind: Kind, name: &str, value: &str, line: &str) -> String {
+    if !literal_everywhere(value) {
+        return line.to_string();
+    }
+    match kind {
+        // For that one command: the shell's own is never touched.
+        Kind::Posix => format!("{name}='{value}' {line}"),
+        // `$env:` is the shell's own, so it is put back after, even when
+        // the line fails or is interrupted; put back as `$null` when it
+        // had none, which removes it.
+        Kind::PowerShell => {
+            format!("& {{ $was = $env:{name}; $env:{name} = '{value}'; try {{ {line} }} finally {{ $env:{name} = $was }} }}")
+        }
+        // cmd has no `finally` to put it back with, and a `set` would stay.
+        Kind::Cmd => line.to_string(),
+    }
+}
+
+/// Whether `value` reads as itself between the single quotes
+/// [`with_env_for`] puts it in. Rather than escape each shell's corner
+/// cases, refuse what could end the quotes — PowerShell's typographic ones included, and a
+/// trailing `\`, which fish reads with the closing `'` as an escaped quote
+/// — what fish reads as one backslash (`\\`, so a UNC path such as
+/// `\\server\share` is refused and its resume goes without it), what cmd
+/// expands even inside quotes (`%`, `!`), or what ends the line.
+fn literal_everywhere(value: &str) -> bool {
+    !value.is_empty()
+        && !value.ends_with('\\')
+        && !value.contains(r"\\")
+        && !value.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\'' | '"' | '%' | '!' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' | '\u{201C}' | '\u{201D}' | '\u{201E}'
+                )
+        })
+}
+
 /// Whether the shell a line typed into a pane goes to reads `"$(…)"` as
 /// one word holding a command's output.
 pub fn takes_command_substitution() -> bool {
@@ -669,5 +720,87 @@ mod tests {
         assert_eq!(quote_for(Kind::PowerShell, "it's $env:HOME"), "'it''s $env:HOME'");
         assert_eq!(quote_for(Kind::Cmd, r#"say "hi""#), r#""say 'hi'""#);
         assert_eq!(quote_for(Kind::Posix, ""), "''");
+    }
+
+    #[test]
+    fn runs_a_line_with_a_variable_per_shell() {
+        let run = |kind, value| with_env_for(kind, "CLAUDE_CONFIG_DIR", value, "claude --resume a1");
+        assert_eq!(run(Kind::Posix, "/home/me/.claude miro"), "CLAUDE_CONFIG_DIR='/home/me/.claude miro' claude --resume a1");
+        assert_eq!(
+            run(Kind::PowerShell, r"C:\Users\me\.claude miro"),
+            r"& { $was = $env:CLAUDE_CONFIG_DIR; $env:CLAUDE_CONFIG_DIR = 'C:\Users\me\.claude miro'; try { claude --resume a1 } finally { $env:CLAUDE_CONFIG_DIR = $was } }"
+        );
+        // cmd could not put it back: the line goes without.
+        assert_eq!(run(Kind::Cmd, r"C:\Users\me\.claude miro"), "claude --resume a1");
+    }
+
+    /// What could end its quotes, read as something else inside them, or
+    /// end the line is refused, never escaped: the line goes without it.
+    #[test]
+    fn a_value_that_would_not_arrive_as_itself_is_refused() {
+        let refused = [
+            '\'', '"', '%', '!', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}', '\u{201C}', '\u{201D}', '\u{201E}',
+            '\n', '\r', '\t', '\0', '\u{1b}', '\u{7f}', '\u{85}',
+        ];
+        let line = "claude --resume a1";
+        for kind in [Kind::Posix, Kind::PowerShell] {
+            let run = |value: &str| with_env_for(kind, "X", value, line);
+            for c in refused {
+                assert_eq!(run(&format!("/a{c}b")), line, "{kind:?} {c:?}");
+            }
+            assert_eq!(run(""), line);
+            assert_eq!(run(r"C:\a\"), line, "fish reads \\' as a quote");
+            // fish reads `\\` as one backslash, so a UNC path goes too.
+            assert_eq!(run(r"/tmp/a\\b"), line);
+            assert_eq!(run(r"\\server\share\.claude"), line);
+            // A single backslash, and what other shells would read, are
+            // plain text inside these quotes.
+            assert_ne!(run(r"C:\Users\me\.claude-miro"), line);
+            assert_ne!(run(r"C:\a b\$HOME;&|`x`(y)*^<>"), line);
+        }
+    }
+
+    /// Run for real, in PowerShell 7 and in the Windows PowerShell it falls
+    /// back to: the command sees the value exactly, and the shell's own
+    /// variable is what it was after — gone again when it had none.
+    #[cfg(windows)]
+    #[test]
+    fn powershell_runs_a_line_with_a_variable_and_puts_its_own_back() {
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let windows_powershell = PathBuf::from(system_root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let shells = [find_program("pwsh.exe"), Some(windows_powershell).filter(|p| p.is_file())];
+        let value = r"C:\Users\me\.claude miro $HOME;&|`x`(y)";
+        let line = with_env_for(Kind::PowerShell, "MIRADOR_WITH_ENV_TEST", value, "cmd /D /C set MIRADOR_WITH_ENV_TEST");
+        let after = "if (Test-Path env:MIRADOR_WITH_ENV_TEST) { $env:MIRADOR_WITH_ENV_TEST } else { 'unset' }";
+        for shell in shells.into_iter().flatten() {
+            for (before, expected) in [("", "unset"), ("$env:MIRADOR_WITH_ENV_TEST = 'before'; ", "before")] {
+                let out = std::process::Command::new(&shell)
+                    .args(["-NoLogo", "-NoProfile", "-Command", &format!("{before}{line}; {after}")])
+                    .env_remove("MIRADOR_WITH_ENV_TEST")
+                    .output()
+                    .unwrap();
+                let out = String::from_utf8_lossy(&out.stdout);
+                let seen = format!("MIRADOR_WITH_ENV_TEST={value}");
+                assert_eq!(out.lines().collect::<Vec<_>>(), [seen.as_str(), expected], "{shell:?}");
+            }
+        }
+    }
+
+    /// Run for real: the command sees the value exactly, and the shell's
+    /// own variable is what it was after, set or not.
+    #[cfg(unix)]
+    #[test]
+    fn sh_runs_a_line_with_a_variable_and_leaves_its_own() {
+        let value = "/tmp/a dir/$HOME;&|`x`(y)*";
+        let line = with_env_for(Kind::Posix, "MIRADOR_WITH_ENV_TEST", value, "printenv MIRADOR_WITH_ENV_TEST");
+        for (before, expected) in [("", "unset"), ("MIRADOR_WITH_ENV_TEST=before; ", "before")] {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("{before}{line}; printf '%s' \"${{MIRADOR_WITH_ENV_TEST-unset}}\""))
+                .env_remove("MIRADOR_WITH_ENV_TEST")
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{value}\n{expected}"));
+        }
     }
 }

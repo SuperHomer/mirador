@@ -1621,6 +1621,19 @@ pub fn repair_claude_hooks() {
     }
 }
 
+/// [`repair_claude_hooks`] for a Claude Code config directory a Claude
+/// ran under (`CLAUDE_CONFIG_DIR`), which it reads its hooks from: the
+/// hooks there only, and only when they are already ours. Without
+/// `SessionEnd` there, its exit is never reported, and its conversation
+/// would come back on every launch.
+pub fn repair_claude_hooks_in(dir: &str) {
+    match cmux_core::claude_integration::repair_hooks_in(std::path::Path::new(dir), mira_binary().as_deref()) {
+        Ok(done) if done.is_empty() => {}
+        Ok(_) => eprintln!("mirador: Claude Code hooks in {dir} updated"),
+        Err(e) => eprintln!("mirador: could not repair the Claude Code hooks in {dir}: {e}"),
+    }
+}
+
 /// Ends every terminal session — including ones still waiting in their
 /// holders, and agents on remotes — then quits. Cmd+Q leaves them running;
 /// this is the way to mean "everything".

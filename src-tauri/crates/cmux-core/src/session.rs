@@ -48,6 +48,10 @@ pub struct SessionPane {
     pub browser_url: Option<String>,
     #[serde(default)]
     pub agent_session: Option<String>,
+    /// The `CLAUDE_CONFIG_DIR` that session ran under: its resume sets it
+    /// again, or Claude Code looks for the conversation in `~/.claude`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_config_dir: Option<String>,
     #[serde(default)]
     pub remote_host: Option<String>,
     /// What a remote agent's pane runs on `remote_host`: attaching to the
@@ -223,6 +227,7 @@ pub fn capture(workspace: &Workspace, meta: &HashMap<String, PaneMeta>) -> Sessi
                         command: m.and_then(|m| m.command.clone()),
                         browser_url: m.and_then(|m| m.browser_url.clone()),
                         agent_session: m.and_then(|m| m.agent_session.clone()),
+                        agent_config_dir: m.and_then(|m| m.agent_config_dir.clone()),
                         remote_host: m.and_then(|m| m.remote_host.clone()),
                         remote_command: m.and_then(|m| m.remote_command.clone()),
                         remote_dir: m.and_then(|m| m.remote_dir.clone()),
@@ -357,6 +362,7 @@ pub fn restore(file: SessionFile) -> Option<(Workspace, HashMap<String, PaneMeta
                     command: p.command,
                     browser_url: p.browser_url,
                     agent_session: p.agent_session,
+                    agent_config_dir: p.agent_config_dir,
                     remote_host: p.remote_host,
                     remote_command: p.remote_command,
                     remote_dir: p.remote_dir,
@@ -613,6 +619,28 @@ mod tests {
         let (_, back) = restore(serde_json::from_str(&json).unwrap()).unwrap();
         assert_eq!((back[&pane].remote_host.as_deref(), back[&pane].remote_dir.as_deref()), (Some("devbox"), Some("~/work")));
         assert_eq!(back[&pane].remote_command, None, "a shell, not an agent");
+    }
+
+    #[test]
+    fn a_claude_session_comes_back_with_its_config_directory() {
+        let ws = Workspace::default();
+        let pane = ws.focused_pane();
+        let dir = std::env::temp_dir().join(".claude-miro").to_string_lossy().into_owned();
+        let mut meta = HashMap::new();
+        meta.insert(
+            pane.clone(),
+            PaneMeta { agent_session: Some("claude-fg:s1".into()), agent_config_dir: Some(dir.clone()), ..Default::default() },
+        );
+        let json = serde_json::to_string(&capture(&ws, &meta)).unwrap();
+        let (_, back) = restore(serde_json::from_str(&json).unwrap()).unwrap();
+        assert_eq!(back[&pane].agent_config_dir.as_deref(), Some(dir.as_str()));
+
+        // Saved before there was one: the session, in the default directory.
+        let mut old: serde_json::Value = serde_json::from_str(&json).unwrap();
+        old["panes"][&pane].as_object_mut().unwrap().remove("agent_config_dir").unwrap();
+        let (_, back) = restore(serde_json::from_value(old).unwrap()).unwrap();
+        assert_eq!(back[&pane].agent_session.as_deref(), Some("claude-fg:s1"));
+        assert_eq!(back[&pane].agent_config_dir, None);
     }
 
     #[test]
