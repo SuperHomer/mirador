@@ -44,7 +44,11 @@ This installs two skills in `~/.claude/skills/` — `/mira-diff` for you and
   Claude's message (needs-permission, idle, …)
 - **Stop** → "finished responding" notification when a turn completes;
   **StopFailure** → "stopped on an error" when an API error ends it
-- **SessionStart** → records the Claude session id on the pane
+- **SessionStart** → records the Claude session id on the pane;
+  **SessionEnd** → Claude exited, so a restart does not bring that session
+  back (not on `/clear` or `/resume`, where it goes on in another, nor
+  for an end Claude reports as `other`, such as its console window
+  being closed)
 - **UserPromptSubmit**, **PostToolUse**, **PostToolUseFailure** → the
   agent wall's status: working, or back to work after a permission prompt.
   The tool hooks fire on every tool call; the app answers them without a
@@ -111,9 +115,11 @@ hosts, so trusting it put every tab's session on the same pane.
 **Session resume**: because session ids are recorded per pane, restarting
 Mirador brings each agent pane back as the shell it was, with `claude
 --resume <id>` (or `claude attach <job>`) typed in for you — no keypress,
-and `/exit` leaves you at a prompt. A session you exited before quitting is
-forgotten, so it does not come back. On Windows, which cannot yet see Claude
-exit, the pane waits for a keypress instead.
+and `/exit` leaves you at a prompt, on every platform. A session you exited
+before quitting is forgotten, so it does not come back: its `SessionEnd`
+hook says so. A Claude Code started with `CLAUDE_CONFIG_DIR` resumes with
+it set again, for that command only. On Windows, which cannot see a Codex,
+Pi or OpenCode exit, their panes wait for a keypress instead.
 
 **Codex, Pi, OpenCode and Antigravity.** Setup also wires each of these that is
 installed — its directory exists; none is created — so a turn's end

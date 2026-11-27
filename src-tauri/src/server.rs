@@ -351,6 +351,8 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
             model,
             context_tokens,
             context_window,
+            config_dir,
+            reason,
         } => {
             use cmux_core::agents::{hook_fits, hook_harness, hook_record};
             let harness = hook_harness(&agent).ok_or_else(|| format!("unknown agent `{agent}`"))?;
@@ -375,7 +377,33 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
             }
             let pane = resolve_pane(&state, pane_id, tty, job)
                 .ok_or("could not resolve the pane for this agent session")?;
+            // A Claude Code session that ended is never recorded, whatever
+            // the reason or the `mira` that sent it. When Claude exited it is
+            // forgotten, so a restart does not bring it back — what tells
+            // Windows, which lists no processes. Logged as the poller logs an
+            // agent gone.
+            let ended_claude = record
+                .as_deref()
+                .filter(|_| harness == cmux_protocol::Harness::Claude && event.as_deref() == Some("session-end"));
+            if let Some(record) = ended_claude {
+                let ended = state
+                    .meta
+                    .lock()
+                    .unwrap()
+                    .get_mut(&pane)
+                    .is_some_and(|m| m.end_session(record, reason.as_deref()));
+                if ended {
+                    crate::tasks::record(
+                        app,
+                        cmux_protocol::TaskEventKind::TurnEnded { pane: pane.clone(), end: cmux_protocol::TurnEnd::Exited },
+                    );
+                    state.session_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+                    crate::commands::request_workspace_emit(app);
+                }
+                return Ok(json!({ "paneId": pane }));
+            }
             let turn_ended = matches!(event.as_deref(), Some("stop" | "stop-failure"));
+            let starts = event.as_deref() == Some("session-start");
             let turn = {
                 let mut meta = state.meta.lock().unwrap();
                 if !hook_fits(harness, meta.get(&pane).and_then(|m| m.harness())) {
@@ -385,6 +413,12 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
                 let before = entry.status();
                 if record.is_some() {
                     entry.agent_session = record;
+                }
+                // Claude Code's, which every hook of its says, so none means
+                // the default directory: a record kept with another session's
+                // would resume this one where it is not.
+                if harness == cmux_protocol::Harness::Claude {
+                    entry.agent_config_dir = config_dir;
                 }
                 // Only Claude Code's: the trail reads it as one of its own.
                 if let Some(path) = transcript_path
@@ -453,6 +487,16 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
                 // Claude Code's is read from its transcript, off this thread.
                 let reply = message.filter(|_| harness == cmux_protocol::Harness::Codex);
                 crate::telegram::tell(&state, &pane, crate::telegram::Out::TurnEnded { transcript, reply });
+            }
+            // A Claude Code config directory first seen live: its hooks are
+            // brought up to date for the next session there, as a restart
+            // does each one it resumes. Never a remote pane's, a path on the
+            // remote. Off the hook's path; once a run.
+            let local = state.meta.lock().unwrap().get(&pane).and_then(|m| m.local_config_dir().map(String::from));
+            if let Some(dir) = local.filter(|_| starts && harness == cmux_protocol::Harness::Claude) {
+                if state.repaired_claude_dirs.lock().unwrap().insert(dir.clone()) {
+                    std::thread::spawn(move || crate::commands::repair_claude_hooks_in(&dir));
+                }
             }
             if let Some(turn) = turn {
                 crate::tasks::record(app, turn);

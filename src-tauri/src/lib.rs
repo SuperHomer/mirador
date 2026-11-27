@@ -83,6 +83,9 @@ pub struct AppState {
     /// The same panes, for the whole run: their saved scrollback is older
     /// than what the holder replays, so it is not shown.
     pub held_at_launch: HashSet<String>,
+    /// Claude Code config directories (`CLAUDE_CONFIG_DIR`) whose hooks
+    /// this run has repaired, or tried to: each once.
+    pub repaired_claude_dirs: Mutex<HashSet<String>>,
     /// Pending browser automation round-trips.
     pub browser_bridge: browser::BrowserBridge,
     /// Set on every workspace change; the saver thread persists and clears.
@@ -176,9 +179,11 @@ pub fn run() {
     // keypress, and exiting Claude leaves you at a prompt rather than
     // offering to run it again. The one exception
     // to restored panes waiting for a keypress: resuming a conversation
-    // runs nothing until you type into it. Not on Windows, which cannot
-    // see Claude exit and so would resume closed conversations forever —
-    // see `cmux_core::agents::AUTO_RESUME`.
+    // runs nothing until you type into it. A Claude Code's on every
+    // platform, since its `SessionEnd` hook says when it exits; a Codex's,
+    // Pi's, OpenCode's or Antigravity's not on Windows, which cannot see
+    // one exit and so would resume closed conversations forever — see
+    // `cmux_core::agents::AUTO_RESUME`.
     // A role's pane resumes on the role's model and effort — looked up
     // where the pane works, never taken from the session file, which only
     // names the role. Its prompt file is passed again too: a conversation
@@ -301,7 +306,29 @@ pub fn run() {
             cmux_core::agents::AUTO_RESUME,
         );
         m.command = restored.command;
-        m.startup_input = restored.startup_input;
+        // A Claude Code a wrapper started with its own config directory is
+        // resumed there, the only place its session is kept, and the shell
+        // keeps its own — unless the directory could not be typed safely,
+        // and the resume goes without.
+        // After the notice of a lost session, if any: set before its `echo`,
+        // a POSIX shell would give the variable to the echo alone.
+        m.startup_input = restored.startup_input.map(|line| match m.agent_config_dir.as_deref() {
+            Some(dir) if resumes == cmux_protocol::Harness::Claude => {
+                let (said, start) =
+                    gone_notice.as_deref().and_then(|n| Some((n, line.strip_prefix(n)?))).unwrap_or(("", line.as_str()));
+                format!("{said}{}", cmux_core::pty::shell::with_env("CLAUDE_CONFIG_DIR", dir, start))
+            }
+            _ => line,
+        });
+    }
+    // A Claude reads its hooks as its session starts, so each config
+    // directory a resume goes back to has `SessionEnd` before anything is
+    // typed: without it, exiting that conversation is never reported. Not
+    // a remote pane's, which is a path on the remote.
+    let repaired_claude_dirs: HashSet<String> =
+        meta.values().filter_map(|m| m.local_config_dir().map(String::from)).collect();
+    for dir in &repaired_claude_dirs {
+        commands::repair_claude_hooks_in(dir);
     }
     // Launch files nobody has started an agent with in a month — except
     // the settings and prompts a restored pane is about to pass again.
@@ -402,6 +429,7 @@ pub fn run() {
             restored_panes: Mutex::new(restored_panes),
             pending_reattach: Mutex::new(held_at_launch.clone()),
             held_at_launch,
+            repaired_claude_dirs: Mutex::new(repaired_claude_dirs),
             browser_bridge: browser::BrowserBridge::default(),
             session_dirty: AtomicBool::new(false),
             transcripts: Mutex::new(Default::default()),
