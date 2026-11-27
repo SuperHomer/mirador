@@ -621,6 +621,11 @@ pub enum Request {
         context_tokens: Option<u64>,
         #[serde(default)]
         context_window: Option<u64>,
+        /// Claude Code's working directory (`cwd`, in every hook's payload):
+        /// the agent pane's own, which its shell, busy running Claude,
+        /// never reports. Absent from older CLIs.
+        #[serde(default)]
+        cwd: Option<String>,
     },
     /// Starts an agent in a new pane (a split of the calling pane, or a new
     /// tab): plain Claude Code, or a role's harness, model and prompt.

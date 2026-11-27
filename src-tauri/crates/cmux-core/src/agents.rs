@@ -1226,6 +1226,16 @@ mod tests {
         assert_eq!(harness("pip install aider"), None);
     }
 
+    /// The JSON a CLI older than `cwd` sends still records its session.
+    #[test]
+    fn a_session_report_without_a_cwd_still_reads() {
+        let old = r#"{"cmd":"agent_session","agent":"claude","session_id":"abc-1","event":"stop"}"#;
+        let cmux_protocol::Request::AgentSession { session_id, cwd, .. } = serde_json::from_str(old).unwrap() else {
+            panic!("not an agent session");
+        };
+        assert_eq!((session_id.as_deref(), cwd), (Some("abc-1"), None));
+    }
+
     #[test]
     fn records_and_restores_sessions() {
         assert_eq!(session_record("abc-1", None).as_deref(), Some("claude-fg:abc-1"));

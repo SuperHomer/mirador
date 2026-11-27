@@ -43,6 +43,13 @@ pub struct SessionTab {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionPane {
     pub cwd: Option<String>,
+    /// `cwd` is what the shell reported with OSC 7 (`PaneMeta`'s latch). A
+    /// shell whose holder survived the quit is the same process, which on
+    /// Windows the OS still places where it was launched: without the
+    /// latch the poller would take that over its own report, which an
+    /// agent busy in it never prints again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cwd_from_shell: bool,
     pub command: Option<String>,
     #[serde(default)]
     pub browser_url: Option<String>,
@@ -220,6 +227,7 @@ pub fn capture(workspace: &Workspace, meta: &HashMap<String, PaneMeta>) -> Sessi
                     id,
                     SessionPane {
                         cwd: m.and_then(|m| m.cwd.clone()),
+                        cwd_from_shell: m.is_some_and(|m| m.cwd_from_shell),
                         command: m.and_then(|m| m.command.clone()),
                         browser_url: m.and_then(|m| m.browser_url.clone()),
                         agent_session: m.and_then(|m| m.agent_session.clone()),
@@ -354,6 +362,7 @@ pub fn restore(file: SessionFile) -> Option<(Workspace, HashMap<String, PaneMeta
                 id,
                 PaneMeta {
                     cwd: p.cwd,
+                    cwd_from_shell: p.cwd_from_shell,
                     command: p.command,
                     browser_url: p.browser_url,
                     agent_session: p.agent_session,
@@ -613,6 +622,72 @@ mod tests {
         let (_, back) = restore(serde_json::from_str(&json).unwrap()).unwrap();
         assert_eq!((back[&pane].remote_host.as_deref(), back[&pane].remote_dir.as_deref()), (Some("devbox"), Some("~/work")));
         assert_eq!(back[&pane].remote_command, None, "a shell, not an agent");
+    }
+
+    /// The directory a shell reported itself stays its own through a save:
+    /// restored, what the OS says (on Windows, where PowerShell was
+    /// launched) does not replace it. A file from before loads unlatched.
+    #[test]
+    fn the_directory_a_shell_reported_stays_latched_through_a_save() {
+        let ws = Workspace::default();
+        let pane = ws.focused_pane();
+        let dir = std::env::temp_dir().join("proj").to_string_lossy().into_owned();
+        let mut shell = PaneMeta::default();
+        shell.observe_shell_cwd(dir.clone());
+        let json = serde_json::to_string(&capture(&ws, &HashMap::from([(pane.clone(), shell)]))).unwrap();
+        let (_, mut back) = restore(serde_json::from_str(&json).unwrap()).unwrap();
+        let m = back.get_mut(&pane).unwrap();
+        assert!(m.cwd_from_shell);
+        assert!(!m.observe_cwd(Some(r"C:\WINDOWS".into()), true, None));
+        assert_eq!(m.cwd.as_deref(), Some(dir.as_str()));
+
+        let mut old: serde_json::Value = serde_json::from_str(&json).unwrap();
+        old["panes"][&pane].as_object_mut().unwrap().remove("cwd_from_shell").unwrap();
+        let (_, back) = restore(serde_json::from_value(old).unwrap()).unwrap();
+        assert!(!back[&pane].cwd_from_shell);
+        assert_eq!(back[&pane].cwd.as_deref(), Some(dir.as_str()));
+
+        // A fresh shell in its place clears it, and the next save says so:
+        // not latched, not written.
+        let (_, mut back) = restore(serde_json::from_str(&json).unwrap()).unwrap();
+        assert!(back.get_mut(&pane).unwrap().fresh_shell());
+        let json = serde_json::to_string(&capture(&ws, &back)).unwrap();
+        assert!(!json.contains("cwd_from_shell"), "{json}");
+        let (_, back) = restore(serde_json::from_str(&json).unwrap()).unwrap();
+        assert!(!back[&pane].cwd_from_shell);
+        assert_eq!(back[&pane].cwd.as_deref(), Some(dir.as_str()));
+    }
+
+    /// The agent's claim on its directory is not saved: across a restart
+    /// nothing may be left to release it — Claude can exit while the app
+    /// is down — and its next hook makes it again. A shell's own latch
+    /// (OSC 7) is saved, through an agent too.
+    #[test]
+    fn only_the_shells_latch_on_its_directory_is_saved_not_the_agents() {
+        let ws = Workspace::default();
+        let pane = ws.focused_pane();
+        let proj = std::env::temp_dir().join("proj").to_string_lossy().into_owned();
+        let work = std::env::temp_dir().join("work").to_string_lossy().into_owned();
+        let home = std::env::temp_dir().join("home").to_string_lossy().into_owned();
+        let saved = |m: PaneMeta| {
+            let json = serde_json::to_string(&capture(&ws, &HashMap::from([(pane.clone(), m)]))).unwrap();
+            restore(serde_json::from_str(&json).unwrap()).unwrap().1.remove(&pane).unwrap()
+        };
+
+        let mut agent = PaneMeta::default();
+        agent.observe_agent_cwd(&work);
+        let mut back = saved(agent);
+        assert_eq!(back.cwd.as_deref(), Some(work.as_str()));
+        assert!(back.observe_cwd(Some(home.clone()), true, None), "followed again");
+        assert_eq!(back.cwd.as_deref(), Some(home.as_str()));
+
+        let mut both = PaneMeta::default();
+        both.observe_shell_cwd(proj);
+        both.observe_agent_cwd(&work);
+        let mut back = saved(both);
+        assert_eq!((back.cwd_from_shell, back.cwd_from_agent), (true, false));
+        assert!(!back.observe_cwd(Some(r"C:\WINDOWS".into()), true, None));
+        assert_eq!(back.cwd.as_deref(), Some(work.as_str()));
     }
 
     #[test]

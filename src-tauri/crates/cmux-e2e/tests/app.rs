@@ -275,6 +275,7 @@ fn a_codex_reports_its_turn_through_notify_and_keeps_the_persons_own() {
         model: None,
         context_tokens: None,
         context_window: None,
+        cwd: None,
     });
     assert!(refused.is_err(), "{refused:?}");
     let agents = sb.call(Request::AgentList)["agents"].as_array().cloned().unwrap_or_default();

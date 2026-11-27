@@ -20,6 +20,13 @@ pub struct PaneMeta {
     /// never the *process* working directory the poller sees, so on
     /// Windows the two disagree permanently.
     pub cwd_from_shell: bool,
+    /// True while the pane's agent holds the directory its Claude Code
+    /// hooks report: its shell, busy running it, prints no prompt. Kept
+    /// apart from `cwd_from_shell`, which outlives the agent: this goes
+    /// with it, so a shell that reports nothing is followed again. Never
+    /// saved: across a restart nothing may be left to release it (Claude
+    /// can exit while the app is down), and its next hook makes it again.
+    pub cwd_from_agent: bool,
     /// Set by OSC 0/2 title sequences.
     pub title: Option<String>,
     /// Command pane: the PTY runs this command directly instead of an
@@ -206,11 +213,31 @@ impl PaneMeta {
         self.remote_shell_pid = None;
     }
 
+    /// What a new process in the pane's terminal does to it — a fresh
+    /// shell, or a command — as against one reattached through its holder:
+    /// it has reported no directory yet, so the poller follows it until it
+    /// does, and for good when it never does (cmd). Says whether that
+    /// changed the saved state: a latch it cleared, the shell's or the
+    /// agent's.
+    pub fn fresh_shell(&mut self) -> bool {
+        let shell = std::mem::take(&mut self.cwd_from_shell);
+        let agent = std::mem::take(&mut self.cwd_from_agent);
+        shell || agent
+    }
+
+    /// Whether the pane's `cwd` is what its shell (OSC 7) or its agent
+    /// (its hooks) reported: then the OS's read of the shell's process,
+    /// which on Windows never follows PowerShell's `cd`, is not taken.
+    pub fn cwd_reported(&self) -> bool {
+        self.cwd_from_shell || self.cwd_from_agent
+    }
+
     /// Takes a directory the pane's shell reported with OSC 7, and says
     /// whether the pane's saved state changed. A local shell's is the
-    /// pane's `cwd`, and latches it (`cwd_from_shell`). A remote shell's is
-    /// a path on another computer: never the `cwd`, which is this
-    /// computer's, only where its splits start (`remote_cwd`).
+    /// pane's `cwd`, and latches it (`cwd_from_shell`, saved too, so its
+    /// first report changes that even in the same directory). A remote
+    /// shell's is a path on another computer: never the `cwd`, which is
+    /// this computer's, only where its splits start (`remote_cwd`).
     pub fn observe_shell_cwd(&mut self, path: String) -> bool {
         if self.remote_host.is_some() {
             self.remote_cwd = Some(path);
@@ -218,11 +245,36 @@ impl PaneMeta {
         }
         // From here on the poller leaves this pane's cwd alone, even
         // between prompts.
-        self.cwd_from_shell = true;
-        if self.cwd.as_deref() == Some(path.as_str()) {
+        let latched = std::mem::replace(&mut self.cwd_from_shell, true);
+        if latched && self.cwd.as_deref() == Some(path.as_str()) {
             return false;
         }
         self.cwd = Some(path);
+        true
+    }
+
+    /// Takes the working directory a Claude Code hook reported for the
+    /// pane's agent, and says whether the pane's saved state changed: the
+    /// agent's shell, busy running it, prints no prompt to report its own.
+    /// A local pane's is its `cwd`, claimed for the agent
+    /// (`cwd_from_agent`) until it goes; a remote pane's a path over
+    /// there (`remote_cwd`), as with OSC 7. An empty or relative one says
+    /// nothing and is ignored — on a remote, absolute starts with `/`.
+    pub fn observe_agent_cwd(&mut self, path: &str) -> bool {
+        if self.remote_host.is_some() {
+            if path.starts_with('/') {
+                self.remote_cwd = Some(path.to_string());
+            }
+            return false;
+        }
+        if !std::path::Path::new(path).is_absolute() {
+            return false;
+        }
+        let claimed = std::mem::replace(&mut self.cwd_from_agent, true);
+        if claimed && self.cwd.as_deref() == Some(path) {
+            return false;
+        }
+        self.cwd = Some(path.to_string());
         true
     }
 
@@ -250,8 +302,13 @@ impl PaneMeta {
         self.agent_session.is_some() || self.agent_role.is_some() || self.agent_launched
     }
 
-    /// Forgets everything that makes it an agent, and what it was doing.
+    /// Forgets everything that makes it an agent, and what it was doing —
+    /// its claim on the pane's directory too, so the poller follows the
+    /// shell again unless that reports its own (`cwd_from_shell`, kept).
+    /// Every caller reports the change, so it is saved: `observe_agent`
+    /// returns true when it calls this.
     pub fn clear_agent(&mut self) {
+        self.cwd_from_agent = false;
         self.agent_live = false;
         self.agent_started_at = None;
         self.agent_session = None;
@@ -367,18 +424,18 @@ impl PaneMeta {
 
     /// Applies the poller's read of the pane's directory and its git
     /// branch (`repo root`, `branch`), and says whether anything changed.
-    /// `from_os`: the directory was read from the OS, because the shell had
-    /// not reported one with OSC 7 when the poll began. If it has since,
-    /// the shell's stands, and so does the branch worked out for it: the
-    /// poll was made for a directory that no longer counts, and the next
-    /// one is made for the right one.
+    /// `from_os`: the directory was read from the OS, because neither the
+    /// shell nor the agent had reported one when the poll began
+    /// ([`Self::cwd_reported`]). If one has since, that stands, and so does
+    /// the branch worked out for it: the poll was made for a directory that
+    /// no longer counts, and the next one is made for the right one.
     pub fn observe_cwd(
         &mut self,
         cwd: Option<String>,
         from_os: bool,
         git: Option<(String, String)>,
     ) -> bool {
-        if from_os && self.cwd_from_shell {
+        if from_os && self.cwd_reported() {
             return false;
         }
         let mut changed = false;
@@ -1323,6 +1380,40 @@ mod tests {
         assert_eq!(m.branch.as_deref(), Some("dev"));
     }
 
+    /// A pane latched to what its shell reported keeps it while that shell
+    /// runs — reattached after a restart, say, where the OS still places
+    /// it at its launch. A new process in its place is followed again.
+    #[test]
+    fn only_a_fresh_shell_is_followed_by_the_poller_again() {
+        let latched = || {
+            let mut m = PaneMeta::default();
+            m.observe_shell_cwd("/work".into());
+            m
+        };
+        let mut reattached = latched();
+        assert!(!reattached.observe_cwd(Some("/launch".into()), true, None));
+        assert_eq!(reattached.cwd.as_deref(), Some("/work"));
+
+        let mut fresh = latched();
+        assert!(fresh.fresh_shell(), "a latch cleared is a change to save");
+        assert!(!fresh.fresh_shell(), "none left to clear");
+        assert!(!fresh.cwd_from_shell);
+        assert!(fresh.observe_cwd(Some("/launch".into()), true, None));
+        assert_eq!(fresh.cwd.as_deref(), Some("/launch"));
+
+        // An agent's claim goes with its shell too, and either alone is a
+        // change to save.
+        let work = std::env::temp_dir().join("work").to_string_lossy().into_owned();
+        let mut both = latched();
+        both.observe_agent_cwd(&work);
+        assert!(both.fresh_shell());
+        assert_eq!((both.cwd_from_shell, both.cwd_from_agent), (false, false));
+        let mut agent_only = PaneMeta::default();
+        agent_only.observe_agent_cwd(&work);
+        assert!(agent_only.fresh_shell());
+        assert!(!agent_only.cwd_reported());
+    }
+
     #[test]
     fn a_session_file_names_the_agent_and_stands_in_for_hooks() {
         use cmux_protocol::{AgentStatus, Harness};
@@ -1998,11 +2089,57 @@ mod tests {
         assert!(local.observe_shell_cwd("/repo".into()));
         assert!(!local.observe_shell_cwd("/repo".into()), "unchanged");
         assert_eq!((local.cwd.as_deref(), local.cwd_from_shell, local.remote_cwd), (Some("/repo"), true, None));
+        // Already there, by the poller's read: latching it is still a change
+        // to what is saved, once.
+        let mut polled = PaneMeta { cwd: Some("/repo".into()), ..Default::default() };
+        assert!(polled.observe_shell_cwd("/repo".into()), "latched");
+        assert!(polled.cwd_from_shell);
+        assert!(!polled.observe_shell_cwd("/repo".into()), "unchanged");
 
         let mut remote = PaneMeta { cwd: Some("/Users/me".into()), remote_host: Some("box".into()), ..Default::default() };
         assert!(!remote.observe_shell_cwd("/srv/app".into()), "nothing saved changed");
         assert_eq!(remote.cwd.as_deref(), Some("/Users/me"));
         assert!(!remote.cwd_from_shell, "the poller still reads this computer's");
+        assert_eq!(remote.remote_cwd.as_deref(), Some("/srv/app"));
+    }
+
+    /// The directory a Claude Code hook reports is an agent pane's own: it
+    /// corrects a wrong one saved before, and the poller leaves it alone
+    /// while the agent is there. The claim is the agent's, not the shell's:
+    /// it goes with the agent, and a shell's own OSC 7 latch stays. On a
+    /// remote it is a path over there. One empty or relative says nothing.
+    #[test]
+    fn the_directory_claude_reports_is_its_panes() {
+        let work = std::env::temp_dir().join("work").to_string_lossy().into_owned();
+        let home = std::env::temp_dir().join("home").to_string_lossy().into_owned();
+        let mut agent = PaneMeta { cwd: Some(r"C:\WINDOWS".into()), ..Default::default() };
+        for nothing in ["", "work", "./work"] {
+            assert!(!agent.observe_agent_cwd(nothing), "{nothing:?}");
+        }
+        assert_eq!((agent.cwd.as_deref(), agent.cwd_reported()), (Some(r"C:\WINDOWS"), false));
+        assert!(agent.observe_agent_cwd(&work));
+        assert_eq!((agent.cwd.as_deref(), agent.cwd_from_agent, agent.cwd_from_shell), (Some(work.as_str()), true, false));
+        assert!(!agent.observe_agent_cwd(&work), "unchanged");
+        assert!(!agent.observe_cwd(Some(r"C:\WINDOWS".into()), true, None), "the poller leaves it alone");
+        // The agent gone (/exit), a shell that reports nothing is followed
+        // again: where it `cd`s, the OS says.
+        agent.clear_agent();
+        assert!(agent.observe_cwd(Some(home.clone()), true, None));
+        assert_eq!(agent.cwd.as_deref(), Some(home.as_str()));
+
+        // A shell that reports its own keeps its latch through an agent.
+        let mut reporting = PaneMeta::default();
+        reporting.observe_shell_cwd(home.clone());
+        assert!(reporting.observe_agent_cwd(&work));
+        reporting.clear_agent();
+        assert!(!reporting.observe_cwd(Some(r"C:\WINDOWS".into()), true, None));
+        assert!(reporting.cwd_from_shell);
+
+        let local = std::env::temp_dir().to_string_lossy().into_owned();
+        let mut remote = PaneMeta { cwd: Some(local.clone()), remote_host: Some("box".into()), ..Default::default() };
+        assert!(!remote.observe_agent_cwd("/srv/app"), "nothing saved changed");
+        assert_eq!((remote.cwd.as_deref(), remote.remote_cwd.as_deref()), (Some(local.as_str()), Some("/srv/app")));
+        assert!(!remote.observe_agent_cwd("srv/other"));
         assert_eq!(remote.remote_cwd.as_deref(), Some("/srv/app"));
     }
 
