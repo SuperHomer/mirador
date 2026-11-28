@@ -1359,6 +1359,59 @@ export const teamRestart = (members: string[], paneId: string | null) =>
 export const agentFileDelete = (paneId: string, path: string) =>
   invoke<EditorCatalog>("agent_file_delete", { paneId, path });
 
+/** What importing a team bundle writes, or wrote
+ *  (`cmux_protocol::TeamImportPlan`). */
+export interface TeamImportPlan {
+  /** The name it installs as. */
+  team: string;
+  target: RoleSource;
+  files: PlannedFile[];
+  /** What it uses that ships with Mirador, and so is not written. */
+  builtins: { kind: CatalogKind; name: string }[];
+  grants: RoleGrant[];
+  warnings: string[];
+}
+export interface PlannedFile {
+  kind: CatalogKind;
+  name: string;
+  path: string;
+  /** Nothing there; the same text; a different text, which refuses it. */
+  state: "new" | "same" | "conflict";
+}
+/** What an imported role starts and may use, as its file says. */
+export interface RoleGrant {
+  role: string;
+  harness: Harness;
+  model: string | null;
+  effort: string | null;
+  profile: string | null;
+  toolsAllow: string[];
+  toolsDeny: string[];
+  mcp: string[] | null;
+  plugins: string[] | null;
+  skills: string[] | null;
+}
+/** Exports `team` to a file picked in a save dialog: its path, or null
+ *  when cancelled. */
+export const agentEditorExportTeam = (paneId: string, team: string) =>
+  invoke<string | null>("agent_editor_export_team", { paneId, team });
+/** A bundle file picked in an open dialog, checked to be one: its text,
+ *  or null when cancelled. */
+export const agentEditorPickTeamBundle = (paneId: string) =>
+  invoke<string | null>("agent_editor_pick_team_bundle", { paneId });
+/** What importing `bundle` (its text) would do; nothing is written. */
+export const agentEditorPlanTeamImport = (paneId: string, bundle: string, repo: boolean, rename: string | null) =>
+  invoke<TeamImportPlan>("agent_editor_plan_team_import", { paneId, bundle, repo, rename });
+/** Imports `bundle`: what it wrote, and why the team cannot start, if it
+ *  cannot. */
+export const agentEditorImportTeam = (paneId: string, bundle: string, repo: boolean, rename: string | null) =>
+  invoke<{ plan: TeamImportPlan; problem: string | null }>("agent_editor_import_team", {
+    paneId,
+    bundle,
+    repo,
+    rename,
+  });
+
 /** The roles `paneId`'s directory sees: its repository's, then yours.
  *  With `cwd`, the ones that folder sees instead. */
 export const agentRoles = (paneId: string | null, cwd: string | null = null) =>

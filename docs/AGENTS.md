@@ -583,6 +583,8 @@ mira team save [name]                    # this team's conversations, as name (t
 mira team resume <name>                  # a tab of its own, each member back in its conversation
 mira team saves                          # every save, team's and agent's, newest first
 mira team cost <name> [--json]           # what it costs to start, and a turn: per member, by model, heaviest parts
+mira team export <name> [-o <file>]      # the team, its roles and ways, as one file to hand to someone
+mira team import <file> [--repo] [--rename <prefix>] [--yes]   # what it would install; with --yes, installs it
 mira agent save [name | --pane <id>] [--as <save>]  # one agent's (this pane's by default)
 mira agent resume <save> [--tab]         # beside this pane, or in a new tab
 ```
@@ -771,6 +773,43 @@ Built in: Mirador ships the `omakase` team, its roles `omakase-planner`,
 name replaces one. The reviewer reports back with `mira agent send planner`
 — nobody can `wait` on a Codex agent — and Codex's default sandbox asks
 before letting it reach Mirador's socket.
+
+A team is shared as one file. `team export <name>` writes the team the
+calling pane's directory sees to `./<name>.mirador-team.json`, refused if
+that file exists; `-o <file>` writes where it says, over a file already
+there. A file, not stdout, because PowerShell's `>` writes UTF-16. It
+holds the team's file, every role its members are and every way of
+working the team or those roles follow, each as the exact text of its
+file and where it came from (`repo` or `global`). What ships with Mirador
+is only named: every Mirador has it, and a copy would replace the
+built-in for good. A built-in team is not exported, nor a team that
+cannot start, nor one with a role from `agentRoles` — move it to a
+`roles/` file first.
+
+`team import <file>` checks the whole bundle first — every name, every
+file parses, every role and way it names is in it or built in — and then
+shows the plan: each file, `new`, `same` (already there with the same
+text) or `conflict` (there with another), and its path; the built-ins it
+relies on; for each role it brings, its harness and only what it sets of
+model, effort, profile, tools allowed and denied, MCP servers, plugins and
+skills; and warnings, such as a file the repository has too, which it
+uses instead of yours. Nothing is installed without `--yes`: the plan
+ends with a line saying so and the exit code is 1. A conflict is never
+overwritten; `--rename <prefix>` installs every file as `<prefix>-<name>`
+and follows its references (members' roles, the team's and roles' ways;
+a built-in keeps its name), and members keep the names the charter calls
+them by. It goes into the config directory, or with `--repo` into the
+repository's `.mirador`, where a role that allows tools or picks a Codex
+profile is refused, as a repository's role always is. With `--yes` the
+files are written, then the team is checked as `team start` would check
+it: if it cannot start, why is printed and the exit code is 1. `--json`
+prints the answer as the socket gives it, `{"plan": …, "problem": …}`,
+whatever `--yes` says. Over the socket:
+`{"cmd":"team_export","team":"squad"}` answers `{"bundle": "<text>"}`, and
+`{"cmd":"team_import","bundle":"<text>","repo":false,"rename":null,"yes":false}`
+the plan and the problem; the app reads no file it is pointed at, so a
+bundle goes as its text. The agent editor does the same with Export… on a
+team's page and Import… beside Teams, through the system's file dialogs.
 
 ### Handoffs
 

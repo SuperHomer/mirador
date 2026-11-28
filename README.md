@@ -756,6 +756,16 @@ mira team list --defined     # the teams this directory can start
 mira team cost squad         # what it costs to start, and a turn, before you start it
 ```
 
+**Sharing a team.** `mira team export squad` writes the team, its roles
+and their ways of working to one file, `squad.mirador-team.json` (built-ins
+are only named: everyone has them). On another computer, `mira team import
+squad.mirador-team.json` shows what it would install — each file, and what
+each role may use — and `--yes` installs it, in your config directory or
+with `--repo` in the repository's. Nothing already there is overwritten:
+`--rename acme` installs it beside, as `acme-squad`. In the editor, a
+team's page has **Export…**, and **Import…** beside Teams shows the same
+plan before it installs.
+
 **What a team costs.** Before you start a team, the **Prompt weight**
 block on its page in the editor, and `mira team cost squad`, estimate
 what it will cost. Every member carries what Mirador tells it — its

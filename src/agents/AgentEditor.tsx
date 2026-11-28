@@ -4,7 +4,10 @@ import {
   EditorCatalog,
   FileFields,
   RoleSource,
+  TeamImportPlan,
   agentEditorCatalog,
+  agentEditorExportTeam,
+  agentEditorPickTeamBundle,
   agentEditorUsedBy,
   agentFileCheck,
   agentFileDelete,
@@ -23,6 +26,7 @@ import { MemberInspector } from "./MemberInspector";
 import { RolePage } from "./RolePage";
 import { roleFieldsOf } from "./RoleForm";
 import { WayPage } from "./WayPage";
+import { ImportSheet } from "./ImportSheet";
 import { TeamPage } from "./TeamPage";
 import { useTeamWeight } from "./teamWeight";
 import { Confirm, RestartConfirm, restart, teamRuns } from "./teamRestart";
@@ -189,6 +193,9 @@ export const AgentEditor = memo(function AgentEditor({
   const [pendingRole, setPendingRole] = useState<{ message: string; then: () => void } | null>(null);
   // Bumped to drop the inspector's role edits: it starts again.
   const [roleEpoch, setRoleEpoch] = useState(0);
+  // A team bundle's text, picked to import: its sheet shows in place of
+  // the page until it is installed or cancelled.
+  const [importing, setImporting] = useState<string | null>(null);
   const charterRef = useRef<HTMLTextAreaElement>(null);
   // What the open team, as saved, tells its members; none for one not
   // saved yet.
@@ -495,6 +502,43 @@ export const AgentEditor = memo(function AgentEditor({
     }
   };
 
+  const exportTeam = () => {
+    if (!sel) return;
+    agentEditorExportTeam(paneId, sel.name)
+      .then((path) => path && setStatus(`Exported ${sel.name} to ${path}`))
+      .catch((e: unknown) => setStatus(String(e)));
+  };
+
+  const pickBundle = () => {
+    agentEditorPickTeamBundle(paneId)
+      .then((text) => {
+        if (text === null) return;
+        setStatus(null);
+        setImporting(text);
+      })
+      .catch((e: unknown) => setStatus(String(e)));
+  };
+
+  // Installed: the catalog read again, and the team's page opened — after
+  // asking, when what is open has unsaved edits.
+  const imported = (plan: TeamImportPlan, problem: string | null) => {
+    setImporting(null);
+    agentEditorCatalog(paneId)
+      .then((next) => {
+        setCat(next);
+        setRefreshed((n) => n + 1);
+        const team = items(next).find(
+          (i) => i.kind === "team" && i.name === plan.team && i.source === plan.target && !i.shadowedBy,
+        );
+        if (team) {
+          if (dirty || roleDirty) setPending(team);
+          else open(team, next);
+        }
+        setStatus(problem ? `Imported ${plan.team}, but it cannot start: ${problem}` : `Imported team ${plan.team}`);
+      })
+      .catch((e: unknown) => setStatus(String(e)));
+  };
+
   // What the header says under the title: where the file is, and whether
   // it is shared, hides one of the same name, or is hidden by one.
   const where = (s: Item) => {
@@ -550,6 +594,15 @@ export const AgentEditor = memo(function AgentEditor({
             <section key={kind}>
               <div className="editor-section">
                 <span>{title}</span>
+                {kind === "team" && (
+                  <button
+                    className="editor-section-text"
+                    title="Install a team from a file someone exported"
+                    onClick={pickBundle}
+                  >
+                    Import…
+                  </button>
+                )}
                 <button
                   title={`New ${kind}`}
                   onClick={() =>
@@ -664,7 +717,15 @@ export const AgentEditor = memo(function AgentEditor({
               <button onClick={() => setPendingRaw(null)}>Keep editing</button>
             </div>
           )}
-          {!sel ? (
+          {importing !== null ? (
+            <ImportSheet
+              paneId={paneId}
+              bundle={importing}
+              hasRepo={!!cat?.repoDir}
+              onInstalled={imported}
+              onCancel={() => setImporting(null)}
+            />
+          ) : !sel ? (
             <p className="editor-empty">
               Pick a team, role or way of working on the left, or + to create
               one.
@@ -744,6 +805,14 @@ export const AgentEditor = memo(function AgentEditor({
                       Cancel
                     </button>
                   </>
+                )}
+                {sel.kind === "team" && (sel.source === "repo" || sel.source === "global") && !isNew && !sel.shadowedBy && (
+                  <button
+                    title="The team as saved, with the roles and ways of working it needs, in one file to hand to someone"
+                    onClick={exportTeam}
+                  >
+                    Export…
+                  </button>
                 )}
                 {sel.source === "builtin" &&
                   (["repo", "global"] as const).map((to) => (

@@ -869,6 +869,29 @@ pub enum Request {
         #[serde(default)]
         pane_id: Option<String>,
     },
+    /// Team `team` — the one `pane_id`'s directory sees — as a bundle's
+    /// text, with the roles and ways of working it needs
+    /// (`cmux_core::team_bundle`).
+    TeamExport {
+        team: String,
+        #[serde(default)]
+        pane_id: Option<String>,
+    },
+    /// What importing `bundle`, a bundle's text, into the repository of
+    /// `pane_id` (`repo`) or the user's config directory would do — and,
+    /// with `yes`, does. A text, never a path: the app reads no file it is
+    /// pointed at.
+    TeamImport {
+        bundle: String,
+        #[serde(default)]
+        repo: bool,
+        #[serde(default)]
+        rename: Option<String>,
+        #[serde(default)]
+        yes: bool,
+        #[serde(default)]
+        pane_id: Option<String>,
+    },
     /// Saves one agent's conversation: `name` as `AgentSend` finds it,
     /// else `pane_id`'s, as `save_as` (what it goes by, by default).
     AgentSave {
@@ -2026,6 +2049,72 @@ pub struct ShadowedFile {
     /// Where the one used instead is defined, and its file.
     pub by: RoleSource,
     pub by_path: Option<String>,
+}
+
+/// What importing a team bundle does, or did (`cmux_core::team_bundle`):
+/// the files it writes, what each finds where it goes, and what its roles
+/// are allowed — shown before anything is written.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamImportPlan {
+    /// The name the team installs as.
+    pub team: String,
+    /// Where it installs: the repository's or yours.
+    pub target: RoleSource,
+    pub files: Vec<PlannedFile>,
+    /// What it uses that ships with Mirador, and so is not written.
+    pub builtins: Vec<CatalogRef>,
+    /// What each role it writes may do, for the person to read before
+    /// saying yes.
+    pub grants: Vec<RoleGrant>,
+    pub warnings: Vec<String>,
+}
+
+/// One file an import writes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlannedFile {
+    pub kind: CatalogKind,
+    /// As installed: with the import's prefix, if it has one.
+    pub name: String,
+    pub path: String,
+    pub state: PlannedState,
+}
+
+/// What a file to import finds where it goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PlannedState {
+    /// Nothing there: it is written.
+    New,
+    /// The same text: left as it is.
+    Same,
+    /// A different text: the import is refused rather than overwrite it.
+    Conflict,
+}
+
+/// A role, way or team by name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogRef {
+    pub kind: CatalogKind,
+    pub name: String,
+}
+
+/// What an imported role starts and may use, as its file says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoleGrant {
+    pub role: String,
+    pub harness: Harness,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub profile: Option<String>,
+    pub tools_allow: Vec<String>,
+    pub tools_deny: Vec<String>,
+    pub mcp: Option<Vec<String>>,
+    pub plugins: Option<Vec<String>>,
+    pub skills: Option<Vec<String>>,
 }
 
 /// What the editor's team form sets in a team file: `teams::set_team_fields`.

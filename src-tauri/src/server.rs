@@ -550,6 +550,11 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
         }
         Request::TeamList => Ok(json!({ "teams": crate::teams::team_list(&state) })),
         Request::TeamCost { team, pane_id } => Ok(json!({ "weight": crate::teams::team_cost(app.state(), team, pane_id)? })),
+        Request::TeamExport { team, pane_id } => Ok(json!({ "bundle": crate::teams::team_export(&state, &team, pane_id)? })),
+        Request::TeamImport { bundle, repo, rename, yes, pane_id } => {
+            let (plan, problem) = crate::teams::team_import(&state, &bundle, repo, rename.as_deref(), yes, pane_id)?;
+            Ok(json!({ "plan": plan, "problem": problem }))
+        }
         Request::TaskList { all, pane_id } => Ok(json!({ "cards": crate::tasks::list(&state, all, pane_id)? })),
         Request::Recap { hours } => Ok(json!({ "recap": crate::tasks::recap(&state, hours)? })),
         Request::Next { hours } => Ok(json!({ "next": crate::tasks::next(&state, hours)? })),
