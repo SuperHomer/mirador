@@ -3,14 +3,33 @@
 
 #![cfg(unix)]
 
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use cmux_core::hold::client::attach;
+use cmux_core::hold::client::{attach, Attached};
 use cmux_core::hold::wire::{read_frame, write_frame, Frame};
 
 const PATIENCE: Duration = Duration::from_secs(20);
+
+/// Attaches once the holder is listening. Its socket file appears at
+/// bind(2), before listen(2), and a connect in between is refused, so the
+/// file existing is no sign that anyone serves it (#110 went red on that).
+/// `hold::launch` waits the same way, on a connect that succeeds.
+fn attach_when_listening(socket: &Path) -> Attached {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        match attach(socket, 80, 24) {
+            Ok(a) => return a,
+            Err(e) if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) => {
+                assert!(Instant::now() < deadline, "holder never listened: {e}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => panic!("attach failed: {e}"),
+        }
+    }
+}
 
 fn ps(field: &str, pid: u32) -> Option<String> {
     let out = Command::new("ps")
@@ -41,18 +60,12 @@ fn the_holder_outlives_the_process_that_started_it() {
         .output()
         .unwrap();
     let holder: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
-
-    let deadline = Instant::now() + PATIENCE;
-    while !socket.exists() {
-        assert!(Instant::now() < deadline, "holder never bound its socket");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let mut a = attach_when_listening(&socket);
 
     // Its own session and process group, not the test's.
     assert_eq!(ps("pgid", holder).as_deref(), Some(holder.to_string().as_str()));
     assert_ne!(ps("pgid", holder), ps("pgid", std::process::id()));
 
-    let mut a = attach(&socket, 80, 24).unwrap();
     a.stream.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
     let mut seen = String::from_utf8_lossy(&a.replay).into_owned();
     let deadline = Instant::now() + PATIENCE;
@@ -219,11 +232,7 @@ fn a_holder_keeps_nothing_it_inherited() {
         .output()
         .unwrap();
     let holder: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
-    let deadline = Instant::now() + PATIENCE;
-    while !socket.exists() {
-        assert!(Instant::now() < deadline, "holder never bound its socket");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let mut a = attach_when_listening(&socket);
 
     // Ours gone, only an inheritor could still be listening. Other tests in
     // this binary fork short-lived children (`sh`, `ps`) that can inherit it
@@ -239,7 +248,6 @@ fn a_holder_keeps_nothing_it_inherited() {
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    let mut a = attach(&socket, 80, 24).unwrap();
     write_frame(&mut a.stream, &Frame::Kill).unwrap();
     let deadline = Instant::now() + PATIENCE;
     while ps("pid", holder).is_some() {
