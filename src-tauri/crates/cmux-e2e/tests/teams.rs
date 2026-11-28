@@ -638,7 +638,8 @@ fn an_exported_team_is_imported_and_starts_elsewhere() {
     let (code, out, err) = to.mira(Some(&first), &["team", "import", file]);
     assert_ne!(code, 0);
     assert!(err.contains("--yes"), "{err}");
-    assert!(out.contains("new") && out.contains("teams/squad.md") && out.contains("omakase-worker"), "{out}");
+    let team_file = std::path::Path::new("teams").join("squad.md").display().to_string();
+    assert!(out.contains("new") && out.contains(&team_file) && out.contains("omakase-worker"), "{out}");
     assert!(out.contains("Role dev: Claude Code; model haiku"), "{out}");
     assert!(!to.config.join("mirador/teams").exists(), "nothing written without --yes");
 

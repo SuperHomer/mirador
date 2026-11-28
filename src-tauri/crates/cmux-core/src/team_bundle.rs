@@ -443,12 +443,18 @@ mod tests {
         (root.clone(), Places { repo: Some(root.join("repo/.mirador")), global: root.join("config") })
     }
 
-    /// Every file under `dir`, as `<dir>/<file>`.
+    /// Every file under `dir`, as `<kind dir>/<file>` with `/` whatever
+    /// the OS writes between them.
     fn written(dir: &std::path::Path) -> Vec<String> {
         let mut out: Vec<String> = ["roles", "ways", "teams"]
             .iter()
             .flat_map(|d| std::fs::read_dir(dir.join(d)).into_iter().flatten().flatten())
-            .map(|e| e.path().strip_prefix(dir).unwrap().to_string_lossy().into_owned())
+            .map(|e| {
+                let path = e.path();
+                let parts: Vec<String> =
+                    path.strip_prefix(dir).unwrap().components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+                parts.join("/")
+            })
             .collect();
         out.sort();
         out
@@ -486,7 +492,9 @@ mod tests {
         assert_eq!(p.files[1].state, PlannedState::Conflict);
         assert_eq!(p.files[3].state, PlannedState::New);
         let e = install(&bundle, &places, RoleSource::Global, None).unwrap_err();
-        assert!(e.contains("roles/dev.md") && e.contains("--rename"), "{e}");
+        // The message names the file as the OS writes its path.
+        let dev = std::path::Path::new("roles").join("dev.md");
+        assert!(e.contains(&dev.display().to_string()) && e.contains("--rename"), "{e}");
         assert!(!places.global.join("ways/team-way.md").exists());
         assert_eq!(std::fs::read_to_string(places.global.join("roles/dev.md")).unwrap(), "Mine now.\n");
         let _ = std::fs::remove_dir_all(&root);
