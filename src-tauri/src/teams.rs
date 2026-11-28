@@ -5,7 +5,7 @@
 
 use tauri::{AppHandle, State};
 
-use cmux_protocol::{SeatState, SplitDir, TeamInfo, TeamMemberInfo, TeamRemote, TeamRun, TeamSeat};
+use cmux_protocol::{RoleSource, SeatState, SplitDir, TeamInfo, TeamMemberInfo, TeamRemote, TeamRun, TeamSeat};
 
 use crate::commands::{
     emit_workspace, kill_panes, mark_launched, mark_remote_launched, prepare_launch, reach_remote, refuse_on_remote, send_remote_launch,
@@ -180,6 +180,70 @@ pub fn team_cost(state: State<'_, AppState>, team: String, pane_id: Option<Strin
         .ok_or_else(|| format!("no team `{team}` (`mira team list --defined` lists them)"))?;
     let warn_usd = state.config.lock().unwrap().team_cost_warn_usd;
     cmux_core::teams::team_weight(&catalog, def, &mira_for_prompt(), warn_usd)
+}
+
+/// Where `pane_id`'s (else the focused pane's) role files are: its
+/// repository's `.mirador` and the config directory.
+fn places_of(state: &AppState, pane_id: Option<&str>) -> cmux_core::role_files::Places {
+    let pane = pane_id.map(str::to_string).unwrap_or_else(|| state.workspace.lock().unwrap().focused_pane());
+    let meta = state.meta.lock().unwrap();
+    let m = meta.get(&pane);
+    let cwd = m.and_then(|m| m.cwd.clone()).or_else(cmux_core::config::default_cwd);
+    let repo_root = m.and_then(|m| m.repo_root.clone());
+    cmux_core::role_files::Places::of(cwd.as_deref().map(std::path::Path::new), repo_root.as_deref().map(std::path::Path::new))
+}
+
+/// Team `team`, as `pane_id`'s directory sees it, as a bundle's text.
+pub fn team_export(state: &AppState, team: &str, pane_id: Option<String>) -> Result<String, String> {
+    let cwd = cwd_of(state, pane_id.as_deref());
+    let catalog = cmux_core::roles::catalog(cwd.as_deref().map(std::path::Path::new));
+    Ok(cmux_core::team_bundle::export(&catalog, team)?.to_text())
+}
+
+/// What importing the bundle `text` does — and with `yes`, does it, as
+/// [`install_team`].
+pub fn team_import(
+    state: &AppState,
+    text: &str,
+    repo: bool,
+    rename: Option<&str>,
+    yes: bool,
+    pane_id: Option<String>,
+) -> Result<(cmux_protocol::TeamImportPlan, Option<String>), String> {
+    let bundle = cmux_core::team_bundle::parse(text)?;
+    let places = places_of(state, pane_id.as_deref());
+    let target = if repo { RoleSource::Repo } else { RoleSource::Global };
+    if !yes {
+        return Ok((cmux_core::team_bundle::plan(&bundle, &places, target, rename)?, None));
+    }
+    install_team(state, &bundle, &places, cwd_of(state, pane_id.as_deref()).as_deref(), target, rename)
+}
+
+/// Installs `bundle`, then checks the team as starting it from `cwd`
+/// would, so a role it cannot start with (an effort its model does not
+/// take) is said now, not at the first start: that is the second value.
+pub fn install_team(
+    state: &AppState,
+    bundle: &cmux_core::team_bundle::Bundle,
+    places: &cmux_core::role_files::Places,
+    cwd: Option<&str>,
+    target: RoleSource,
+    rename: Option<&str>,
+) -> Result<(cmux_protocol::TeamImportPlan, Option<String>), String> {
+    let plan = cmux_core::team_bundle::install(bundle, places, target, rename)?;
+    let catalog = cmux_core::roles::catalog(cwd.map(std::path::Path::new));
+    let problem = match catalog.teams.iter().find(|t| t.name == plan.team) {
+        None => Some(format!("this directory does not see team `{}`", plan.team)),
+        Some(team) if team.source != target => Some(format!(
+            "this repository's own team `{}` comes first here: import it again with --rename <prefix>",
+            plan.team
+        )),
+        Some(team) => {
+            let warn_usd = state.config.lock().unwrap().team_cost_warn_usd;
+            cmux_core::teams::team_weight(&catalog, team, &mira_for_prompt(), warn_usd).err()
+        }
+    };
+    Ok((plan, problem))
 }
 
 /// Every running team, for the frontend.

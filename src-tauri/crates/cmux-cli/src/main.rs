@@ -483,6 +483,34 @@ enum TeamAction {
     /// tokens, and the least that costs each turn: a lower bound, with
     /// what it leaves out.
     Cost { team: String },
+    /// Write a team this directory sees, with the roles and ways of
+    /// working it needs, to one file to hand to someone else. What ships
+    /// with Mirador is named, not copied.
+    Export {
+        team: String,
+        /// Where to write it; ./<TEAM>.mirador-team.json otherwise, which
+        /// must not exist yet.
+        #[arg(short, long)]
+        output: Option<String>,
+    },
+    /// Install a team from a file `team export` wrote, into your config
+    /// directory: first what it would write, and what each of its roles
+    /// may use; with --yes, the files. Nothing already there is
+    /// overwritten.
+    Import {
+        file: String,
+        /// Into this repository's .mirador instead, shared through git. A
+        /// repository's role cannot allow tools or pick a Codex profile.
+        #[arg(long)]
+        repo: bool,
+        /// Install every file as <PREFIX>-<name>, beside files of the
+        /// same names.
+        #[arg(long)]
+        rename: Option<String>,
+        /// Write the files.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1367,6 +1395,62 @@ fn run(cli: Cli) -> Result<(), String> {
                 let weight = resp.data.and_then(|d| serde_json::from_value(d["weight"].clone()).ok());
                 return weight.map(|w| render_team_weight(&w)).ok_or_else(|| "the app sent no team weight".to_string());
             }
+            TeamAction::Export { team, output } => {
+                let resp = send_request(Request::TeamExport { team: team.clone(), pane_id: own_pane() })?;
+                if !resp.ok {
+                    return render(resp, cli.json, false, None);
+                }
+                let text = resp.data.as_ref().and_then(|d| d["bundle"].as_str()).ok_or("the app sent no bundle")?;
+                // A file, not stdout: PowerShell's `>` writes UTF-16.
+                let path = match output {
+                    Some(path) => {
+                        std::fs::write(&path, text).map_err(|e| format!("{path}: {e}"))?;
+                        path
+                    }
+                    None => {
+                        let path = format!("{team}.mirador-team.json");
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&path)
+                            .and_then(|mut f| f.write_all(text.as_bytes()))
+                            .map_err(|e| match e.kind() {
+                                std::io::ErrorKind::AlreadyExists => format!("{path} already exists: remove it, or give -o <file>"),
+                                _ => format!("{path}: {e}"),
+                            })?;
+                        path
+                    }
+                };
+                println!("Wrote team `{team}` to {path}");
+                return Ok(());
+            }
+            TeamAction::Import { file, repo, rename, yes } => {
+                let bundle = std::fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?;
+                let resp = send_request(Request::TeamImport { bundle, repo, rename, yes, pane_id: own_pane() })?;
+                if cli.json || !resp.ok {
+                    return render(resp, cli.json, false, None);
+                }
+                let data = resp.data.unwrap_or_default();
+                let plan: cmux_protocol::TeamImportPlan =
+                    serde_json::from_value(data["plan"].clone()).map_err(|_| "the app sent no import plan")?;
+                for line in import_plan_lines(&plan) {
+                    println!("{line}");
+                }
+                if !yes {
+                    if plan.files.iter().any(|f| f.state == cmux_protocol::PlannedState::Conflict) {
+                        return Err("nothing was installed: a file above is already there with another text — \
+                                    import with --rename <prefix> to install the team beside it"
+                            .into());
+                    }
+                    return Err("nothing was installed: run it again with --yes to install it".into());
+                }
+                let written = plan.files.iter().filter(|f| f.state == cmux_protocol::PlannedState::New).count();
+                println!("\nInstalled team `{}`: {written} file(s) written.", plan.team);
+                return match data["problem"].as_str() {
+                    Some(problem) => Err(format!("team `{}` cannot start: {problem}", plan.team)),
+                    None => Ok(()),
+                };
+            }
         },
         Command::Task { action } => match action {
             TaskAction::List { all } => Request::TaskList { all, pane_id: own_pane() },
@@ -2230,6 +2314,55 @@ fn defined_teams(json: bool) -> Result<(), String> {
         println!("{line}");
     }
     Ok(())
+}
+
+/// What `team import` writes, a file per line with what it finds there;
+/// the built-ins it relies on; what each role it brings may use, only
+/// what the role sets; then what to know before saying yes.
+fn import_plan_lines(plan: &cmux_protocol::TeamImportPlan) -> Vec<String> {
+    use cmux_protocol::{CatalogKind, PlannedState};
+    let kind = |k: CatalogKind| match k {
+        CatalogKind::Role => "role",
+        CatalogKind::Way => "way",
+        CatalogKind::Team => "team",
+    };
+    let place = if plan.target == cmux_protocol::RoleSource::Repo { "this repository" } else { "your config directory" };
+    let mut out = vec![format!("Team `{}`, into {place}:", plan.team)];
+    for f in &plan.files {
+        let state = match f.state {
+            PlannedState::New => "new",
+            PlannedState::Same => "same",
+            PlannedState::Conflict => "conflict",
+        };
+        out.push(format!("  {state:<8}  {:<4}  {:<20}  {}", kind(f.kind), f.name, f.path));
+    }
+    if !plan.builtins.is_empty() {
+        let names: Vec<String> = plan.builtins.iter().map(|b| format!("{} {}", kind(b.kind), b.name)).collect();
+        out.push(format!("Ships with Mirador: {}", names.join(", ")));
+    }
+    for g in &plan.grants {
+        let mut parts = vec![g.harness.label().to_string()];
+        let list = |v: &[String]| if v.is_empty() { "none".to_string() } else { v.join(", ") };
+        for (what, value) in [("model", &g.model), ("effort", &g.effort), ("profile", &g.profile)] {
+            if let Some(v) = value {
+                parts.push(format!("{what} {v}"));
+            }
+        }
+        if !g.tools_allow.is_empty() {
+            parts.push(format!("allows {}", g.tools_allow.join(", ")));
+        }
+        if !g.tools_deny.is_empty() {
+            parts.push(format!("denies {}", g.tools_deny.join(", ")));
+        }
+        for (what, value) in [("MCP", &g.mcp), ("plugins", &g.plugins), ("skills", &g.skills)] {
+            if let Some(v) = value {
+                parts.push(format!("{what} only: {}", list(v)));
+            }
+        }
+        out.push(format!("Role {}: {}", g.role, parts.join("; ")));
+    }
+    out.extend(plan.warnings.iter().map(|w| format!("Warning: {w}")));
+    out
 }
 
 /// A team's weight, a member per line — name, role, model, tokens, the
@@ -3442,6 +3575,53 @@ fn install() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A role's line says only what its file sets, so an unlimited role
+    /// does not read as limited to nothing.
+    #[test]
+    fn an_import_plan_shows_what_each_role_sets() {
+        use cmux_protocol::*;
+        let grant = |role: &str| RoleGrant {
+            role: role.into(),
+            harness: Harness::Claude,
+            model: None,
+            effort: None,
+            profile: None,
+            tools_allow: vec![],
+            tools_deny: vec![],
+            mcp: None,
+            plugins: None,
+            skills: None,
+        };
+        let plan = TeamImportPlan {
+            team: "squad".into(),
+            target: RoleSource::Global,
+            files: vec![PlannedFile {
+                kind: CatalogKind::Team,
+                name: "squad".into(),
+                path: "/c/teams/squad.md".into(),
+                state: PlannedState::Conflict,
+            }],
+            builtins: vec![CatalogRef { kind: CatalogKind::Role, name: "omakase-worker".into() }],
+            grants: vec![
+                grant("plain"),
+                RoleGrant {
+                    model: Some("haiku".into()),
+                    tools_allow: vec!["Bash(npm test)".into()],
+                    skills: Some(vec![]),
+                    ..grant("dev")
+                },
+            ],
+            warnings: vec!["careful".into()],
+        };
+        let lines = import_plan_lines(&plan);
+        assert_eq!(lines[0], "Team `squad`, into your config directory:");
+        assert!(lines[1].contains("conflict") && lines[1].ends_with("/c/teams/squad.md"), "{}", lines[1]);
+        assert_eq!(lines[2], "Ships with Mirador: role omakase-worker");
+        assert_eq!(lines[3], "Role plain: Claude Code");
+        assert_eq!(lines[4], "Role dev: Claude Code; model haiku; allows Bash(npm test); skills only: none");
+        assert_eq!(lines[5], "Warning: careful");
+    }
 
     fn parse(args: &[&str]) -> Command {
         Cli::try_parse_from(["mira"].iter().chain(args)).unwrap_or_else(|e| panic!("{args:?}: {e}")).command

@@ -602,3 +602,71 @@ fn a_team_notifies_only_when_it_needs_the_person_or_has_stopped() {
     sb.wait_for("the dev's third turn to end", LONG, || (turns(&sb, &dev) == 3).then_some(()));
     assert_eq!(notices(&sb).0, 2, "a member's turn end raised a notification");
 }
+
+/// A team handed from one computer to another (#267): exported with the
+/// roles and ways it needs — the repository's and the user's, the
+/// built-ins only named — then imported into a clean config directory,
+/// where it starts.
+#[test]
+fn an_exported_team_is_imported_and_starts_elsewhere() {
+    e2e!();
+    let mut from = Sandbox::new("bundlefrom");
+    from.write(".mirador/teams/squad.md", "---\nway: ours\nmembers:\n  - role: dev\n    lead: true\n  - role: omakase-worker\n---\nShip small.\n");
+    from.write(".mirador/ways/ours.md", "Small steps.\n");
+    let roles = from.config.join("mirador/roles");
+    std::fs::create_dir_all(&roles).unwrap();
+    std::fs::write(roles.join("dev.md"), "---\nmodel: haiku\n---\nYou write code.\n").unwrap();
+    from.launch();
+    let pane = from.first_pane();
+    let bundle = from.root.join("given.json");
+    let (code, out, err) = from.mira(Some(&pane), &["team", "export", "squad", "-o", bundle.to_str().unwrap()]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains(bundle.to_str().unwrap()), "{out}");
+    // Without -o, beside where it runs, and never over a file there.
+    let default = |sb: &Sandbox| sb.mira_command(Some(&pane), &["team", "export", "squad"]).current_dir(&sb.root).output().unwrap();
+    assert!(default(&from).status.success());
+    assert_eq!(std::fs::read(from.root.join("squad.mirador-team.json")).unwrap(), std::fs::read(&bundle).unwrap());
+    let again = default(&from);
+    assert!(!again.status.success() && String::from_utf8_lossy(&again.stderr).contains("already exists"));
+    from.quit();
+
+    let mut to = Sandbox::new("bundleto");
+    to.launch();
+    let first = to.first_pane();
+    let file = bundle.to_str().unwrap();
+    // First what it would do, and nothing written.
+    let (code, out, err) = to.mira(Some(&first), &["team", "import", file]);
+    assert_ne!(code, 0);
+    assert!(err.contains("--yes"), "{err}");
+    assert!(out.contains("new") && out.contains("teams/squad.md") && out.contains("omakase-worker"), "{out}");
+    assert!(out.contains("Role dev: Claude Code; model haiku"), "{out}");
+    assert!(!to.config.join("mirador/teams").exists(), "nothing written without --yes");
+
+    let (code, out, err) = to.mira(Some(&first), &["team", "import", file, "--yes"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("Installed team `squad`: 3 file(s) written."), "{out}");
+    // Changed since, a file is a conflict, which a prefix gets around.
+    std::fs::write(to.config.join("mirador/roles/dev.md"), "---\nmodel: haiku\n---\nMine now.\n").unwrap();
+    let (code, out, err) = to.mira(Some(&first), &["team", "import", file]);
+    assert_ne!(code, 0);
+    assert!(out.contains("conflict") && err.contains("--rename <prefix>"), "{out}{err}");
+    std::fs::write(to.config.join("mirador/roles/dev.md"), "---\nmodel: haiku\n---\nYou write code.\n").unwrap();
+
+    to.call(Request::TeamStart {
+        title: None,
+        team: "squad".into(),
+        task: Some("go".into()),
+        pane_id: Some(first),
+        host: None,
+        dir: None,
+        on: None,
+        cwd: None,
+    });
+    for name in ["dev", "omakase-worker"] {
+        to.wait_for(&format!("{name} running"), LONG, || state(&to, name).filter(|s| s == "running"));
+    }
+    let dev = to.nth_start(&pane_of(&to, "dev"), 1);
+    assert_eq!(cmux_e2e::flag(&dev, "--model").as_deref(), Some("haiku"));
+    let prompt = std::fs::read_to_string(cmux_e2e::flag(&dev, "--append-system-prompt-file").unwrap()).unwrap();
+    assert!(prompt.contains("You write code.") && prompt.contains("Small steps."), "{prompt}");
+}

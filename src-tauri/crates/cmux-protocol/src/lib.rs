@@ -869,6 +869,29 @@ pub enum Request {
         #[serde(default)]
         pane_id: Option<String>,
     },
+    /// Team `team` — the one `pane_id`'s directory sees — as a bundle's
+    /// text, with the roles and ways of working it needs
+    /// (`cmux_core::team_bundle`).
+    TeamExport {
+        team: String,
+        #[serde(default)]
+        pane_id: Option<String>,
+    },
+    /// What importing `bundle`, a bundle's text, into the repository of
+    /// `pane_id` (`repo`) or the user's config directory would do — and,
+    /// with `yes`, does. A text, never a path: the app reads no file it is
+    /// pointed at.
+    TeamImport {
+        bundle: String,
+        #[serde(default)]
+        repo: bool,
+        #[serde(default)]
+        rename: Option<String>,
+        #[serde(default)]
+        yes: bool,
+        #[serde(default)]
+        pane_id: Option<String>,
+    },
     /// Saves one agent's conversation: `name` as `AgentSend` finds it,
     /// else `pane_id`'s, as `save_as` (what it goes by, by default).
     AgentSave {
