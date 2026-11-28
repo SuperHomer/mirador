@@ -517,7 +517,12 @@ fn wait_pasted(app: &tauri::AppHandle, pane: &str, before: String, chars: usize)
 /// started, one waiting on a person, showing a menu or no input box unless
 /// `force` (`screen_refusal`), and a harness with no such command. A working agent is not refused: the
 /// line waits for its turn to end, which is how a lead clears itself last.
-pub fn clear_pane(app: &tauri::AppHandle, pane: &str, force: bool) -> Result<(), (&'static str, String)> {
+///
+/// `own` says the pane is the caller's: there, keys typed lately are the
+/// person typing this very command (`! mira team clear` in the lead's
+/// pane), not someone about to send a message, so they do not refuse it.
+/// A draft still does: the line would be merged into it.
+pub fn clear_pane(app: &tauri::AppHandle, pane: &str, own: bool, force: bool) -> Result<(), (&'static str, String)> {
     use tauri::Manager;
     let state = &*app.state::<AppState>();
     let agent = |state: &AppState| {
@@ -547,7 +552,7 @@ pub fn clear_pane(app: &tauri::AppHandle, pane: &str, force: bool) -> Result<(),
             return Err(("needs you", format!("it {why}, or clear with --force")));
         }
         let (draft, typed, _) = person_in(app, state, pane, harness);
-        if let Some(why) = cmux_core::handoff::person_busy(draft, typed) {
+        if let Some(why) = cmux_core::handoff::person_busy(draft, typed && !own) {
             return Err(("needs you", format!("{why}, or clear with --force")));
         }
     }
@@ -582,11 +587,11 @@ pub fn clear(app: &tauri::AppHandle, name: Option<&str>, caller: Option<String>,
     use tauri::Manager;
     let state = &*app.state::<AppState>();
     let pane = match name {
-        Some(name) => find(state, name, caller)?,
-        None => caller.unwrap_or_else(|| state.workspace.lock().unwrap().focused_pane()),
+        Some(name) => find(state, name, caller.clone())?,
+        None => caller.clone().unwrap_or_else(|| state.workspace.lock().unwrap().focused_pane()),
     };
     let label = name.unwrap_or(&pane).to_string();
-    clear_pane(app, &pane, force).map_err(|(_, why)| format!("{label}: {why}"))?;
+    clear_pane(app, &pane, caller.as_deref() == Some(pane.as_str()), force).map_err(|(_, why)| format!("{label}: {why}"))?;
     Ok(pane)
 }
 

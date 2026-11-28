@@ -688,7 +688,7 @@ pub fn team_clear(app: &tauri::AppHandle, pane_id: Option<&str>, force: bool) ->
             let cleared = if !in_tab {
                 Err(("not running", "its pane is not in the team's tab".to_string()))
             } else {
-                crate::handoff::clear_pane(app, &seat.pane, force)
+                crate::handoff::clear_pane(app, &seat.pane, Some(seat.pane.as_str()) == pane_id, force)
             };
             let (outcome, why) = match cleared {
                 Ok(()) => ("cleared", None),
