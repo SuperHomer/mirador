@@ -9,6 +9,8 @@ const COMMANDS = [
   'mira team resume squad',
   'mira team clear',
   'mira team cost squad',
+  'mira team export squad',
+  'mira team import squad.mirador-team.json',
   'mira usage',
   'mira gpu',
   'mira agent board',
@@ -77,6 +79,8 @@ export default function CliShowcase() {
           <div><span style={{ color: "var(--muted)" }}>$</span> mira team resume <span style={{ color: "var(--mauve)" }}>squad</span><span style={{ color: "var(--muted)" }}>     # each back where it was</span></div>
           <div><span style={{ color: "var(--muted)" }}>$</span> mira team clear<span style={{ color: "var(--muted)" }}>            # a fresh start, lead last</span></div>
           <div><span style={{ color: "var(--muted)" }}>$</span> mira team cost <span style={{ color: "var(--mauve)" }}>squad</span><span style={{ color: "var(--muted)" }}>       # what it costs to start, and a turn</span></div>
+          <div><span style={{ color: "var(--muted)" }}>$</span> mira team export <span style={{ color: "var(--mauve)" }}>squad</span><span style={{ color: "var(--muted)" }}>     # the team as one file, to share</span></div>
+          <div><span style={{ color: "var(--muted)" }}>$</span> mira team import <span style={{ color: "var(--green)" }}>squad.mirador-team.json</span><span style={{ color: "var(--muted)" }}> # what it installs; --yes does</span></div>
           <div><span style={{ color: "var(--muted)" }}>$</span> mira usage<span style={{ color: "var(--muted)" }}>                 # your plans, limits and tokens</span></div>
           <div><span style={{ color: "var(--muted)" }}>$</span> mira gpu<span style={{ color: "var(--muted)" }}>                   # this computer's GPUs</span></div>
           <div><span style={{ color: "var(--muted)" }}>$</span> mira agent board<span style={{ color: "var(--muted)" }}>           # who is doing what</span></div>
