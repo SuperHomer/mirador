@@ -11,9 +11,11 @@
 use std::path::{Path, PathBuf};
 
 use cmux_protocol::RoleSource;
+use serde::{Deserialize, Serialize};
 
 /// What a file defines, and the directory it lives in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Kind {
     Role,
     Way,
@@ -79,6 +81,12 @@ impl Places {
         }
     }
 
+    /// Where `name`, a `kind`, lives in `source`'s place, whether or not
+    /// it exists.
+    pub fn path(&self, kind: Kind, source: RoleSource, name: &str) -> Result<PathBuf, String> {
+        Ok(self.base(source)?.join(kind.dir()).join(format!("{name}.md")))
+    }
+
     /// `path`, if it is one the editor may touch: what it defines, and
     /// where. Compared after resolving links, so `roles/../../x.md` or a
     /// symlinked `roles` leading elsewhere is refused.
@@ -133,9 +141,9 @@ impl Places {
             ));
         }
         check(kind, name, text)?;
-        let dir = self.base(source)?.join(kind.dir());
-        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let path = dir.join(format!("{name}.md"));
+        let path = self.path(kind, source, name)?;
+        let dir = path.parent().expect("a file in a directory");
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         self.check_path(&path)?;
         match (create, path.exists()) {
             (true, true) => return Err(format!("{} already exists", path.display())),

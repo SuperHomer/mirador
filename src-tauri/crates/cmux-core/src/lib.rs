@@ -44,6 +44,7 @@ pub mod role_limits;
 pub mod roles;
 pub mod state;
 pub mod tasks;
+pub mod team_bundle;
 pub mod teams;
 pub mod telegram;
 pub mod trail;
