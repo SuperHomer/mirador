@@ -437,6 +437,10 @@ pub struct Restarted {
     /// Restarted: "restarted", "reopened", or why not: "running", "busy".
     /// Cleared: see `team_clear`.
     pub outcome: String,
+    /// Why a member was not cleared, in words, as `agent clear` says it.
+    /// Only `team clear` sets it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 /// Starts again the members of `pane_id`'s team (`members` by name, all
@@ -495,6 +499,7 @@ pub fn team_restart(
             name: seat.name.clone(),
             pane: pane.to_string(),
             outcome: outcome.to_string(),
+            why: None,
         };
         if seat_state == SeatState::Running {
             out.push(report(&seat.pane, "running"));
@@ -580,6 +585,7 @@ fn restart_on_remote(
         name: seat.name.clone(),
         pane: pane.to_string(),
         outcome: outcome.to_string(),
+        why: None,
     };
     let mut out = Vec::new();
     let mut gone = Vec::new();
@@ -665,7 +671,7 @@ fn restart_on_remote(
 /// as `agent clear` does one: its teammates first and the lead last, so a
 /// lead that runs this clears itself only once the others are done.
 /// `outcome` is "cleared", or why not: "not running", "needs you" (asking
-/// a person, or showing a menu), "no harness".
+/// a person, or showing a menu), "no harness" — with `why` in words.
 pub fn team_clear(app: &tauri::AppHandle, pane_id: Option<&str>, force: bool) -> Result<Vec<Restarted>, String> {
     use tauri::Manager;
     let state = &*app.state::<AppState>();
@@ -679,12 +685,16 @@ pub fn team_clear(app: &tauri::AppHandle, pane_id: Option<&str>, force: bool) ->
                 let ws = state.workspace.lock().unwrap();
                 ws.tabs.iter().find(|t| t.id == tab).is_some_and(|t| cmux_core::layout::contains(&t.root, &seat.pane))
             };
-            let outcome = if !in_tab {
-                "not running"
+            let cleared = if !in_tab {
+                Err(("not running", "its pane is not in the team's tab".to_string()))
             } else {
-                crate::handoff::clear_pane(app, &seat.pane, force).map_or_else(|(outcome, _)| outcome, |()| "cleared")
+                crate::handoff::clear_pane(app, &seat.pane, force)
             };
-            Restarted { name: seat.name.clone(), pane: seat.pane.clone(), outcome: outcome.to_string() }
+            let (outcome, why) = match cleared {
+                Ok(()) => ("cleared", None),
+                Err((outcome, why)) => (outcome, Some(why)),
+            };
+            Restarted { name: seat.name.clone(), pane: seat.pane.clone(), outcome: outcome.to_string(), why }
         })
         .collect())
 }

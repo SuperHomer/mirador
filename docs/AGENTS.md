@@ -727,7 +727,9 @@ member a new pane beside a teammate. `team clear` does `agent clear` for
 each member, teammates first and the lead last, and reports each as
 `cleared`, `not running`, `needs you` or `no harness`; `needs you` also
 covers, unless `--force`, a member whose screen shows a numbered menu, or
-no input box after the wait `send` makes. `team add`, `team
+no input box after the wait `send` makes. Under a member it did not
+clear it prints why, in `agent clear`'s words (`why` with `--json`).
+`team add`, `team
 restart` and `team clear` act on the team of the calling pane's tab.
 `team add` gives the new member its task as its first message, as `team
 start` gives the lead its, and files the task's card for it. In a team's

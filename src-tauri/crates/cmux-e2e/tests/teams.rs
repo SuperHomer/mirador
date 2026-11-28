@@ -427,6 +427,15 @@ fn a_team_is_cleared_with_its_lead_last() {
         .collect();
     let want = [("reviewer-1", "cleared"), ("reviewer-2", "needs you"), ("coder", "cleared"), ("planner", "cleared")];
     assert_eq!(outcomes, want.map(|(n, o)| (n.to_string(), o.to_string())), "teammates first, the lead last");
+    for m in done["members"].as_array().unwrap() {
+        match m["name"].as_str().unwrap() {
+            "reviewer-2" => assert!(
+                m["why"].as_str().is_some_and(|w| w.contains("waiting on a person")),
+                "says why reviewer-2 was not cleared: {m}"
+            ),
+            _ => assert!(m.get("why").is_none(), "a cleared member has no why: {m}"),
+        }
+    }
     sb.wait_for("every /clear and /new", LONG, || {
         (cleared(&r1) == 2 && cleared(&coder) == 1 && cleared(&planner) == 1).then_some(())
     });
