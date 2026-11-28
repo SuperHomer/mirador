@@ -5,10 +5,10 @@
 
 use std::path::{Path, PathBuf};
 
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 use cmux_core::role_files::{Kind, Places};
-use cmux_protocol::{CatalogKind, FileFields, HarnessChoices, PromptLayer, RoleCatalog, RoleSource, SplitDir, UsedBy};
+use cmux_protocol::{CatalogKind, FileFields, HarnessChoices, PromptLayer, RoleCatalog, RoleSource, SplitDir, TeamImportPlan, UsedBy};
 
 use crate::commands::{emit_workspace, show_existing_pane};
 use crate::AppState;
@@ -229,4 +229,115 @@ pub fn agent_file_save_fields(
 pub fn agent_file_delete(state: State<'_, AppState>, pane_id: String, path: String) -> Result<EditorCatalog, String> {
     places(&state, &pane_id)?.0.delete(&PathBuf::from(path))?;
     catalog(&state, &pane_id)
+}
+
+/// The save or open dialog `ask` makes of a dialog on the window, asked on
+/// the main thread as `commands::pick_folder` asks: the path picked, none
+/// when cancelled. The only way a path reaches these commands.
+fn ask_path<Fut>(app: &AppHandle, ask: impl FnOnce(rfd::AsyncFileDialog) -> Fut + Send + 'static) -> Result<Option<PathBuf>, String>
+where
+    Fut: std::future::Future<Output = Option<rfd::FileHandle>> + Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::channel();
+    let main = app.clone();
+    app.run_on_main_thread(move || {
+        let mut dialog = rfd::AsyncFileDialog::new();
+        if let Some(window) = main.get_webview_window("main") {
+            dialog = dialog.set_parent(&window);
+        }
+        let picked = ask(dialog);
+        tauri::async_runtime::spawn(async move {
+            let _ = tx.send(picked.await.map(|f| f.path().to_path_buf()));
+        });
+    })
+    .map_err(|e| e.to_string())?;
+    Ok(rx.recv().ok().flatten())
+}
+
+/// Exports `team`, as the editor's directory sees it, to a file the person
+/// picks: where it was written, or none when they cancelled.
+#[tauri::command(async)]
+pub fn agent_editor_export_team(app: AppHandle, pane_id: String, team: String) -> Result<Option<String>, String> {
+    let state = app.state::<AppState>();
+    let (places, cwd) = places(&state, &pane_id)?;
+    let catalog = cmux_core::roles::catalog(cwd.as_deref().map(Path::new));
+    let text = cmux_core::team_bundle::export(&catalog, &team)?.to_text();
+    let start = places.repo.as_deref().and_then(Path::parent).map(Path::to_path_buf).or(cwd.map(PathBuf::from));
+    let name = format!("{team}.mirador-team.json");
+    let Some(path) = ask_path(&app, move |mut dialog| {
+        if let Some(dir) = start.filter(|d| d.is_dir()) {
+            dialog = dialog.set_directory(dir);
+        }
+        dialog.set_file_name(name).add_filter("Team bundle", &["json"]).save_file()
+    })?
+    else {
+        return Ok(None);
+    };
+    std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(Some(path.to_string_lossy().into_owned()))
+}
+
+/// A bundle file the person picks, read and checked to be one: its text,
+/// or none when they cancelled.
+#[tauri::command(async)]
+pub fn agent_editor_pick_team_bundle(app: AppHandle, pane_id: String) -> Result<Option<String>, String> {
+    places(&app.state::<AppState>(), &pane_id)?;
+    let Some(path) = ask_path(&app, |dialog| dialog.add_filter("Team bundle", &["json"]).pick_file())? else {
+        return Ok(None);
+    };
+    let len = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?.len();
+    if len > cmux_core::team_bundle::MAX_TEXT as u64 {
+        return Err(format!("{}: larger than {} KB, not a team bundle", path.display(), cmux_core::team_bundle::MAX_TEXT / 1024));
+    }
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    cmux_core::team_bundle::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(Some(text))
+}
+
+fn target(repo: bool) -> RoleSource {
+    if repo {
+        RoleSource::Repo
+    } else {
+        RoleSource::Global
+    }
+}
+
+/// What importing `bundle`, a bundle's text, into the editor's repository
+/// (`repo`) or the user's config directory would do. Nothing is written.
+#[tauri::command]
+pub fn agent_editor_plan_team_import(
+    state: State<'_, AppState>,
+    pane_id: String,
+    bundle: String,
+    repo: bool,
+    rename: Option<String>,
+) -> Result<TeamImportPlan, String> {
+    let bundle = cmux_core::team_bundle::parse(&bundle)?;
+    let places = places(&state, &pane_id)?.0;
+    cmux_core::team_bundle::plan(&bundle, &places, target(repo), rename.as_deref())
+}
+
+/// What an import did, and why the team cannot start, if it cannot.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamImported {
+    pub plan: TeamImportPlan,
+    pub problem: Option<String>,
+}
+
+/// Imports `bundle` as [`agent_editor_plan_team_import`] plans it — every
+/// file checked again here, whatever the page showed.
+#[tauri::command]
+pub fn agent_editor_import_team(
+    state: State<'_, AppState>,
+    pane_id: String,
+    bundle: String,
+    repo: bool,
+    rename: Option<String>,
+) -> Result<TeamImported, String> {
+    let bundle = cmux_core::team_bundle::parse(&bundle)?;
+    let (places, cwd) = places(&state, &pane_id)?;
+    let (plan, problem) =
+        crate::teams::install_team(&state, &bundle, &places, cwd.as_deref(), target(repo), rename.as_deref())?;
+    Ok(TeamImported { plan, problem })
 }
