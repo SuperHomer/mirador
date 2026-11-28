@@ -427,6 +427,15 @@ fn a_team_is_cleared_with_its_lead_last() {
         .collect();
     let want = [("reviewer-1", "cleared"), ("reviewer-2", "needs you"), ("coder", "cleared"), ("planner", "cleared")];
     assert_eq!(outcomes, want.map(|(n, o)| (n.to_string(), o.to_string())), "teammates first, the lead last");
+    for m in done["members"].as_array().unwrap() {
+        match m["name"].as_str().unwrap() {
+            "reviewer-2" => assert!(
+                m["why"].as_str().is_some_and(|w| w.contains("waiting on a person")),
+                "says why reviewer-2 was not cleared: {m}"
+            ),
+            _ => assert!(m.get("why").is_none(), "a cleared member has no why: {m}"),
+        }
+    }
     sb.wait_for("every /clear and /new", LONG, || {
         (cleared(&r1) == 2 && cleared(&coder) == 1 && cleared(&planner) == 1).then_some(())
     });
@@ -440,6 +449,60 @@ fn a_team_is_cleared_with_its_lead_last() {
         .map(|e| e["pane"].as_str().unwrap().to_string())
         .collect();
     assert_eq!(order.last(), Some(&planner), "the lead is cleared last: {order:?}");
+}
+
+/// Keys typed in the caller's own pane are the person typing the clear
+/// (`! mira team clear` in the lead's pane), so they do not refuse it, for
+/// `team clear` and for `agent clear` alike. A teammate's pane typed into
+/// lately still refuses.
+#[test]
+fn keys_in_the_callers_own_pane_do_not_stop_its_clear() {
+    e2e!();
+    let mut sb = Sandbox::new("clear-own");
+    sb.write(".mirador/roles/planner.md", "---\nmodel: opus\n---\nYou plan.\n");
+    sb.write(".mirador/roles/reviewer.md", "---\nmodel: haiku\n---\nYou review.\n");
+    sb.write(
+        ".mirador/teams/pair.md",
+        "---\nmembers:\n  - role: planner\n    lead: true\n  - role: reviewer\n---\nShip small.\n",
+    );
+    sb.launch();
+    let first = sb.first_pane();
+    sb.call(Request::TeamStart { title: None, team: "pair".into(), task: None, pane_id: Some(first), host: None, dir: None, on: None, cwd: None });
+    sb.wait_for("the team", LONG, || sb.member("reviewer"));
+    let [planner, reviewer] = ["planner", "reviewer"].map(|n| pane_of(&sb, n));
+    for pane in [&planner, &reviewer] {
+        sb.wait_for("each member's session", LONG, || sb.events("hooked", pane).into_iter().next());
+    }
+    for name in ["planner", "reviewer"] {
+        sb.wait_for(&format!("{name} running"), LONG, || state(&sb, name).filter(|s| s == "running"));
+    }
+    let cleared = |pane: &str| sb.events("message", pane).iter().filter(|m| m["text"] == "/clear").count();
+
+    // A Backspace in an empty box is typing that leaves no draft and
+    // starts no turn: what remains of the keys that typed the command.
+    sb.type_into(&planner, "\x7f");
+    sb.type_into(&reviewer, "\x7f");
+    let (code, out, err) = sb.mira(Some(&planner), &["--json", "team", "clear"]);
+    assert_eq!(code, 0, "team clear: {err}");
+    let done: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let members = done["members"].as_array().unwrap();
+    let of = |name: &str| members.iter().find(|m| m["name"] == name).unwrap().clone();
+    assert_eq!(of("planner")["outcome"], "cleared", "the caller's own keys: {}", of("planner"));
+    let reviewer_out = of("reviewer");
+    assert_eq!(reviewer_out["outcome"], "needs you", "a teammate typed into lately: {reviewer_out}");
+    assert!(
+        reviewer_out["why"].as_str().is_some_and(|w| w.contains("typing in its pane")),
+        "{reviewer_out}"
+    );
+    sb.wait_for("the lead's /clear", LONG, || (cleared(&planner) == 1).then_some(()));
+    sb.wait_for("that turn to end", LONG, || sb.events("turn-done", &planner).into_iter().next());
+
+    // `agent clear` with no name clears the caller itself.
+    sb.type_into(&planner, "\x7f");
+    let (code, _, err) = sb.mira(Some(&planner), &["agent", "clear"]);
+    assert_eq!(code, 0, "agent clear: {err}");
+    sb.wait_for("the lead's second /clear", LONG, || (cleared(&planner) == 2).then_some(()));
+    assert_eq!(cleared(&reviewer), 0, "nothing typed over the reviewer's keys");
 }
 
 /// A team saved, its tab closed, and resumed: a new tab with the same

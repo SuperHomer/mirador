@@ -1973,6 +1973,10 @@ fn render(resp: ResponseEnvelope, raw_json: bool, quiet: bool, empty_note: Optio
                         m["outcome"].as_str().unwrap_or(""),
                         m["pane"].as_str().unwrap_or("")
                     );
+                    // `team clear`: why a member was not cleared.
+                    if let Some(why) = m["why"].as_str() {
+                        println!("  {why}");
+                    }
                 }
             } else if let Some(view) = map
                 .get("view")
