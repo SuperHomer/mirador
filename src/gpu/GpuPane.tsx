@@ -136,6 +136,6 @@ function GpuCard({ gpu }: { gpu: Gpu }) {
   );
 }
 
-function gib(bytes: number): string {
+export function gib(bytes: number): string {
   return (bytes / 2 ** 30).toFixed(1);
 }
