@@ -61,11 +61,12 @@ pub struct AppState {
     /// the person was in the way there (`handoff::send`).
     pub queued: Mutex<HashMap<String, std::collections::VecDeque<handoff::Message>>>,
     pub next_queued: AtomicU64,
-    /// When each queued message was typed (ms since the epoch), for `send
-    /// --wait` to wait for the turn it started. 16 bytes a queued message,
-    /// for the app's life, and not pruned: a `--wait` may ask after its
-    /// message any time, and nothing says when the last one has.
-    pub delivered: Mutex<HashMap<u64, u64>>,
+    /// When each queued message's last Enter went (ms since the epoch),
+    /// and what came of it, for `send --wait` to report that and wait for
+    /// the turn it started. A few dozen bytes a queued message, for the app's life,
+    /// and not pruned: a `--wait` may ask after its message any time, and
+    /// nothing says when the last one has.
+    pub delivered: Mutex<HashMap<u64, (u64, cmux_core::handoff::Typed)>>,
     /// Command-pane run history (agent audit log).
     pub run_history: Mutex<Vec<RunRecord>>,
     /// Raw output captured per live command pane.

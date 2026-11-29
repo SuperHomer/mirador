@@ -704,7 +704,9 @@ pub enum Request {
     /// pane running no agent, and for one waiting on a person unless
     /// `force`. Queued, unless `force`, while the person has a draft in
     /// its input box or is typing there, or a Codex agent is at work on a
-    /// turn: the answer's `queued` says so.
+    /// turn: the answer's `queued` says so. Typed at once, the answer's
+    /// `outcome` says what came of it — `submitted`, or `unconfirmed` with
+    /// a `note` — and one typed but not submitted is refused, saying why.
     AgentSend {
         to: String,
         message: String,
@@ -733,8 +735,9 @@ pub enum Request {
         force: bool,
     },
     /// Where a message `AgentSend` queued is, by the `queued.id` it answered with:
-    /// `ahead` of it while still queued, `deliveredMs` once typed, neither
-    /// once dropped with its pane.
+    /// `ahead` of it while still queued, `deliveredMs` once typed with its
+    /// `outcome` (`submitted`, `unconfirmed` or `unsubmitted`, the last
+    /// two with a `note`), neither once dropped with its pane.
     AgentQueued { message_id: u64 },
     /// The pane `name` means from `pane_id`'s tab, as `AgentSend` finds it.
     AgentFind {

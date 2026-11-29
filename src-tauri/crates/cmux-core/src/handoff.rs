@@ -25,6 +25,8 @@
 //! the same way in the tab running that team instead. A pane id reaches
 //! any pane.
 
+use std::time::Duration;
+
 use cmux_protocol::AgentStatus;
 
 /// An agent a name may refer to: a pane of the sender's tab.
@@ -167,11 +169,10 @@ pub fn keystrokes(message: &str, from: Option<&str>) -> Result<(Vec<u8>, Vec<u8>
 /// Windows a burst ends only after 60 ms with nothing typed
 /// (`PASTE_BURST_ACTIVE_IDLE_TIMEOUT`), all in codex-rs
 /// `tui/src/bottom_pane/paste_burst.rs`. Those times are when Codex
-/// handles each key, not when it arrived, so for a long message the gap
-/// must count from the burst's flush, not from the write: the app waits
-/// for the flush on Codex's screen first, and 400 ms from there leaves
-/// more than the whole 180 ms window again. `/new`, four plain characters
-/// in one write, is short enough for 400 ms from the write.
+/// handles each key, not when it arrived: `/new`, four plain characters in
+/// one write, is short enough for 400 ms from the write, more than the
+/// whole 180 ms window again. A message is not; [`SubmitWatch`] decides
+/// when its Enter goes.
 pub fn enter_delay(harness: Option<cmux_protocol::Harness>) -> std::time::Duration {
     use std::time::Duration;
     match harness {
@@ -180,51 +181,395 @@ pub fn enter_delay(harness: Option<cmux_protocol::Harness>) -> std::time::Durati
     }
 }
 
-/// How long the app gives Codex to show a paste of `chars` characters
-/// before its Enter goes anyway ([`PasteWatch`] says why it waits at all).
-/// Measured on Windows with Codex 0.167.0, a paste shows about 0.5 ms per
-/// character after the write (5075 characters took some 2.5 s); 2 ms is
-/// four times that, for slower machines, on top of 5 s for the rest.
-pub fn paste_wait(chars: usize) -> std::time::Duration {
-    std::time::Duration::from_secs(5) + std::time::Duration::from_millis(2) * chars as u32
+/// The input box showing all of the message and holding still this long,
+/// none of the pane's output held back: no key of it is still on its way.
+const SETTLE: Duration = Duration::from_millis(1500);
+/// With the screen unreadable, the pane printing nothing this long after
+/// it printed something: the message is in, as far as can be told.
+const BLIND: Duration = Duration::from_secs(3);
+/// The input box changed but cannot be read as the message, not even its
+/// start ([`Reading::Unknown`]), and has held still this long: in, with
+/// no burst of keys still in flight.
+const UNSURE: Duration = Duration::from_secs(10);
+/// Nothing moving this long: Codex stopped taking the message in.
+const STALL: Duration = Duration::from_secs(120);
+/// Unreadable this long after an Enter: its outcome cannot be seen.
+const READ_GRACE: Duration = Duration::from_secs(10);
+/// The most Enters pressed for one message.
+const ENTERS: u32 = 3;
+/// However it goes, the longest a send waits.
+const CAP: Duration = Duration::from_secs(30 * 60);
+/// What Codex (0.165, 0.167) shows in an empty input box, whitespace
+/// dropped as [`composer`] drops it.
+const EMPTY_HINT: &str = "AskCodextodoanything";
+/// How Codex's placeholder for a burst of keys starts, whitespace dropped.
+const PLACEHOLDER: &str = "[PastedContent";
+
+/// What came of typing a message into an agent's pane. Something of it
+/// was written in every case; nothing written is an error, and only that
+/// is ever tried again ([`delivery`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Typed {
+    /// Its Enter went: to a Codex, the message was seen to leave its input
+    /// box after it.
+    Submitted,
+    /// To a Codex: an Enter went once all of it was in, but the screen
+    /// could not be read to see it go — and a second Enter is never
+    /// pressed blind.
+    Unconfirmed,
+    /// Typed but not submitted, and why: it never all arrived, it stayed
+    /// in a Codex's input box through every Enter, or its Enter could not
+    /// be written.
+    Unsubmitted(String),
 }
 
-/// Whether a paste has landed in an agent's input box, by its screen: the
-/// screen read before the paste, then each read after it.
+impl Typed {
+    /// As `mira agent send` reads it from the app.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Typed::Submitted => "submitted",
+            Typed::Unconfirmed => "unconfirmed",
+            Typed::Unsubmitted(_) => "unsubmitted",
+        }
+    }
+
+    /// What the sender is told of it; nothing for a message submitted.
+    pub fn note(&self) -> Option<String> {
+        match self {
+            Typed::Submitted => None,
+            Typed::Unconfirmed => Some("Enter was pressed, but its screen could not be read to see the message go".into()),
+            Typed::Unsubmitted(why) => Some(format!("the message was typed but not submitted: {why}")),
+        }
+    }
+}
+
+/// What a pane's deliverer keeps of its try at typing the message at the
+/// head of the queue: `typed`, or an error when nothing of it could be
+/// written. Anything typed is done with — recorded with what came of it
+/// and taken off the queue, never typed again: a message left in a Codex's
+/// box would be there twice, and one whose Enter went unseen could be sent
+/// twice. Only a message none of which was written (None) is tried again,
+/// on the deliverer's next look.
+pub fn delivery(typed: Result<Typed, String>) -> Option<Typed> {
+    typed.ok()
+}
+
+/// What a send to a Codex does next ([`SubmitWatch::next`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Next {
+    Wait,
+    Enter,
+    Done(Typed),
+}
+
+/// One look at a Codex's pane, `at` after the message was written to it.
+#[derive(Debug, Clone, Copy)]
+pub struct Look<'a> {
+    pub at: Duration,
+    /// Since the pane last printed, when it has since the message was
+    /// written: gone by only while its screen cannot be read.
+    pub quiet: Option<Duration>,
+    /// Its output is held back until the app's window draws what it has
+    /// (`pty::Output::paused`): the screen read may be behind Codex, and
+    /// no output says nothing of it.
+    pub paused: bool,
+    /// Its screen, when it could be read.
+    pub screen: Option<&'a str>,
+}
+
+/// Decides, look by look, when a message typed into a Codex has all
+/// arrived, when to press Enter, and whether that submitted it: once, and
+/// never half of it, however slowly Codex takes it in.
 ///
 /// Codex on Windows gets no bracketed paste, so each character is a key
-/// event, and its paste-burst guard times them by when it handles them,
-/// not when they arrived. A long message takes it longer than any fixed
-/// gap to work through, and an Enter queued behind the text lands inside
-/// the burst and becomes a newline: the message sits unsent. Codex redraws
-/// its input box once the burst flushes — the text, or `[Pasted Content N
-/// chars]` — so an input box that changed and then held still is that
-/// flush, and [`enter_delay`] counts from there.
+/// event it handles as it gets to it — a few hundred a second, or two or
+/// three deep into a long conversation — and an Enter that comes while it
+/// still works through them is a newline in the box (its paste-burst
+/// guard, [`enter_delay`]) or half the message sent. No fixed wait fits
+/// both, so this goes by what Codex shows:
 ///
-/// Only the input box is compared, from its line to the end of the screen.
-/// A working Codex redraws a status line above it every second (a timer, a
-/// spinner), and two reads of the whole screen could match each other, and
-/// differ from the one before, while the burst is still being worked
-/// through. A screen with no input box line is compared whole.
+/// - In: the box's own lines ([`composer`]) hold the whole message from
+///   its start, its characters or placeholders and keys that add up to
+///   exactly it ([`Self::reads`]). Nothing else on the screen counts: not
+///   the footer under the box, nor the status line over it.
+/// - Every Enter, the first or another, waits for that box to hold still
+///   for [`SETTLE`], none of the pane's output held back for the app's
+///   window (the read would be behind): every key of it has been handled,
+///   and an Enter written now comes after them. Not for the pane to stop
+///   printing: a Codex sent to with `--force` mid-turn (without it, the
+///   message waits in the queue for the turn to end) redraws its status
+///   line every second until the turn is over, and the person's keys are
+///   held all the while. It takes the Enter into that turn — 0.167.1 does
+///   — and its box empties.
+/// - Again, [`ENTERS`] in all, while the box still holds the message:
+///   Codex took the Enter as a newline. Submitted once two reads show the
+///   message gone.
+/// - A screen that cannot be read: in once the pane has printed nothing
+///   for [`BLIND`], unless its output is held back — all there is to go
+///   by. That Enter is not checked, nor pressed again: unconfirmed.
+/// - Nothing moving for [`STALL`]: given up unsubmitted, rather than half
+///   sent — the whole message in a box whose output stays held back too.
 #[derive(Debug, Clone)]
-pub struct PasteWatch {
-    before: String,
-    last: Option<String>,
+pub struct SubmitWatch {
+    /// The message as typed, its paste brackets taken off.
+    message: Vec<char>,
+    /// The text in the input box before the message ([`composer`]): read
+    /// before it was written, or else as first read after.
+    before: Option<String>,
+    /// Entered on [`UNSURE`]'s rule: the message is told by the box
+    /// differing from `before`, not by its contents.
+    unsure: bool,
+    shown: Option<String>,
+    shown_since: Duration,
+    unreadable_since: Option<Duration>,
+    entered_at: Option<Duration>,
+    enters: u32,
+    gone: u32,
 }
 
-impl PasteWatch {
-    pub fn new(before: String) -> Self {
-        PasteWatch { before: input_box(&before).to_string(), last: None }
+impl SubmitWatch {
+    /// For `paste`, the message as [`keystrokes`] types it, into a pane
+    /// whose screen was `before` it was written, when that could be read.
+    pub fn new(paste: &[u8], before: Option<&str>) -> Self {
+        let text = String::from_utf8_lossy(paste);
+        let text = text.trim_start_matches("\x1b[200~").trim_end_matches("\x1b[201~");
+        SubmitWatch {
+            message: text.chars().collect(),
+            before: before.map(|screen| composer(input_box(screen))),
+            unsure: false,
+            shown: None,
+            shown_since: Duration::ZERO,
+            unreadable_since: None,
+            entered_at: None,
+            enters: 0,
+            gone: 0,
+        }
     }
 
-    /// One read of the screen: true once its input box differs from the one
-    /// before the paste and is the same as on the read before this one.
-    pub fn landed(&mut self, screen: &str) -> bool {
-        let shown = input_box(screen);
-        let still = self.last.as_deref() == Some(shown);
-        self.last = Some(shown.to_string());
-        still && shown != self.before
+    /// The Enters pressed so far.
+    pub fn enters(&self) -> u32 {
+        self.enters
     }
+
+    pub fn next(&mut self, look: Look) -> Next {
+        match look.screen {
+            Some(screen) => {
+                self.unreadable_since = None;
+                let shown = input_box(screen);
+                if self.before.is_none() {
+                    self.before = Some(composer(shown));
+                }
+                if self.shown.as_deref() != Some(shown) {
+                    self.shown = Some(shown.to_string());
+                    self.shown_since = look.at;
+                }
+            }
+            None => {
+                self.unreadable_since.get_or_insert(look.at);
+            }
+        }
+        if look.at >= CAP {
+            return Next::Done(Typed::Unsubmitted(format!("not done after {} minutes", CAP.as_secs() / 60)));
+        }
+        match self.entered_at {
+            None => self.landing(&look),
+            Some(entered) => self.after_enter(&look, entered),
+        }
+    }
+
+    fn landing(&mut self, look: &Look) -> Next {
+        if let (Some(_), Some(shown)) = (look.screen, self.shown.as_deref()) {
+            let still = look.at.saturating_sub(self.shown_since);
+            let text = composer(shown);
+            let reading = self.reads(&text);
+            if reading == Reading::All && settled(look, still) {
+                return self.enter(look.at);
+            }
+            // A box that cannot be read as the message at all (a pane so
+            // narrow Codex scrolls even its placeholder): changed, and
+            // still so long that no burst is in flight. One that shows
+            // only the message's start waits for the rest.
+            let unknown = reading == Reading::Unknown
+                && self.before.as_deref() != Some(text.as_str())
+                && !is_empty_box(&text);
+            if unknown && still >= UNSURE && !look.paused {
+                self.unsure = true;
+                return self.enter(look.at);
+            }
+            if still >= STALL {
+                let secs = STALL.as_secs();
+                return Next::Done(Typed::Unsubmitted(if reading == Reading::All {
+                    format!("the whole message sat in its input box for {secs}s, its output held back for the window all the while")
+                } else {
+                    format!("its input box stopped changing for {secs}s without the whole message in it")
+                }));
+            }
+            return Next::Wait;
+        }
+        let blind = look.at.saturating_sub(self.unreadable_since.unwrap_or(look.at));
+        if look.quiet.is_some_and(|q| q >= BLIND) && blind >= BLIND && !look.paused {
+            return self.enter(look.at);
+        }
+        if look.quiet.unwrap_or(look.at) >= STALL {
+            return Next::Done(Typed::Unsubmitted(format!(
+                "its screen could not be read, and it printed nothing for {}s",
+                STALL.as_secs()
+            )));
+        }
+        Next::Wait
+    }
+
+    fn after_enter(&mut self, look: &Look, entered: Duration) -> Next {
+        let (Some(_), Some(shown)) = (look.screen, self.shown.as_deref()) else {
+            let since = self.unreadable_since.unwrap_or(look.at).max(entered);
+            return if look.at.saturating_sub(since) >= READ_GRACE {
+                Next::Done(Typed::Unconfirmed)
+            } else {
+                Next::Wait
+            };
+        };
+        // Landed unrecognized, it is there until the box is empty or as it
+        // was before it.
+        let present = if self.unsure {
+            let text = composer(shown);
+            !is_empty_box(&text) && self.before.as_deref() != Some(text.as_str())
+        } else {
+            self.holds(shown)
+        };
+        if !present {
+            self.gone += 1;
+            return if self.gone >= 2 { Next::Done(Typed::Submitted) } else { Next::Wait };
+        }
+        self.gone = 0;
+        if settled(look, look.at.saturating_sub(self.shown_since.max(entered))) {
+            if self.enters < ENTERS {
+                return self.enter(look.at);
+            }
+            return Next::Done(Typed::Unsubmitted(format!("it was still in its input box after {ENTERS} Enters")));
+        }
+        if look.at.saturating_sub(entered) >= STALL {
+            return Next::Done(Typed::Unsubmitted(format!(
+                "it was still in its input box {}s after an Enter",
+                STALL.as_secs()
+            )));
+        }
+        Next::Wait
+    }
+
+    fn enter(&mut self, at: Duration) -> Next {
+        self.enters += 1;
+        self.entered_at = Some(at);
+        self.gone = 0;
+        Next::Enter
+    }
+
+    /// Whether the input box `shown` holds the whole message, read from its
+    /// start in the box's own lines ([`composer`], [`Self::reads`]). A
+    /// footer or a status line that reads like the message's end is not
+    /// it, and nor is a box with only its start.
+    fn holds(&self, shown: &str) -> bool {
+        self.reads(&composer(shown)) == Reading::All
+    }
+
+    /// How much of the message `text`, the input box's ([`composer`]), is,
+    /// matched from the message's start: Codex's placeholders for bursts of
+    /// its keys each for that many of its characters, whitespace and all,
+    /// and what it took as keys for the next of its own —
+    /// `[Pasted Content 1733 chars]T[Pasted Content 1155 chars]` is all of
+    /// 2889. A burst still coming shows nothing until it flushes, so a box
+    /// short of the whole message by any count is only its start.
+    fn reads(&self, text: &str) -> Reading {
+        let message = &self.message;
+        let spaces = |at: usize| message[at..].iter().take_while(|c| c.is_whitespace()).count();
+        // Where the whitespace dropped from the box fell, inside a
+        // placeholder or typed beside it, is not known: each place the
+        // message may be up to is followed.
+        let mut places = vec![0];
+        let mut rest = text;
+        while let Some(key) = rest.chars().next() {
+            let mut next = Vec::new();
+            match placeholder(rest) {
+                Some((count, after)) => {
+                    for &at in &places {
+                        next.extend((0..=spaces(at)).map(|skip| at + skip + count));
+                    }
+                    rest = after;
+                }
+                None => {
+                    for &at in &places {
+                        let at = at + spaces(at);
+                        if message.get(at) == Some(&key) {
+                            next.push(at + 1);
+                        }
+                    }
+                    rest = &rest[key.len_utf8()..];
+                }
+            }
+            next.retain(|&at| at <= message.len());
+            next.sort_unstable();
+            next.dedup();
+            if next.is_empty() {
+                return Reading::Unknown;
+            }
+            places = next;
+        }
+        if places.iter().any(|&at| at + spaces(at) == message.len()) {
+            Reading::All
+        } else {
+            Reading::Start
+        }
+    }
+}
+
+/// How much of a message an input box shows ([`SubmitWatch::reads`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    All,
+    /// Its start, and not yet the rest.
+    Start,
+    /// Not the message as far as can be told: scrolled, cut short, or
+    /// something else.
+    Unknown,
+}
+
+/// Whether the box, still for `still`, has held still long enough for an
+/// Enter, with none of the pane's output held back.
+fn settled(look: &Look, still: Duration) -> bool {
+    still >= SETTLE && !look.paused
+}
+
+/// The count of the placeholder `rest` starts with, whitespace dropped
+/// (`[PastedContent1733chars]`), and what follows it.
+fn placeholder(rest: &str) -> Option<(usize, &str)> {
+    let after = rest.strip_prefix(PLACEHOLDER)?;
+    let digits = after.find(|c: char| !c.is_ascii_digit())?;
+    let count = after[..digits].parse().ok()?;
+    Some((count, after[digits..].strip_prefix("chars]")?))
+}
+
+/// The text in an input box ([`input_box`]): the box's own lines,
+/// whitespace dropped — a narrow box wraps a placeholder too — and its
+/// glyph taken off. Codex draws its footer under the box after a blank
+/// line, so that last block of lines is not the box; a box with blank
+/// lines of its own (a message's paragraphs) keeps them. One block is all
+/// box.
+fn composer(input_box: &str) -> String {
+    let blank = |l: &&str| l.trim().is_empty();
+    let lines: Vec<&str> = input_box.lines().collect();
+    let end = lines.iter().rposition(|l| !blank(l)).map_or(0, |last| last + 1);
+    let own = lines[..end].iter().rposition(blank).unwrap_or(end);
+    let text: String = lines[..own].iter().flat_map(|l| l.chars()).filter(|c| !c.is_whitespace()).collect();
+    match text.strip_prefix(['›', '>']) {
+        Some(rest) => rest.to_string(),
+        None => text,
+    }
+}
+
+/// Whether `text` ([`composer`]) is an input box with nothing in it:
+/// blank, or Codex's hint for an empty one, perhaps cut short by a narrow
+/// pane but at least its "Ask Codex".
+fn is_empty_box(text: &str) -> bool {
+    text.is_empty() || (text.starts_with("AskCodex") && EMPTY_HINT.starts_with(text))
 }
 
 /// `screen` from its last selection line on (see [`showing`]), or all of
@@ -699,57 +1044,495 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_screen_that_never_changes_is_no_paste() {
-        let mut watch = PasteWatch::new("› ".into());
-        assert!((0..5).all(|_| !watch.landed("› ")));
+    const MESSAGE: &str = "please look at the parser change in src/parse.rs, then reply only OK";
+
+    /// An idle Codex's screen: `input` in its box, under its last turn and
+    /// over its footer.
+    fn codex(input: &str) -> String {
+        format!("• Done.\n\n› {input}\n\n  100% context left\n")
     }
 
-    #[test]
-    fn a_changed_screen_lands_on_its_second_read() {
-        let mut watch = PasteWatch::new("› ".into());
-        assert!(!watch.landed("› [Pasted Content 1059 chars]"), "not on its first");
-        assert!(watch.landed("› [Pasted Content 1059 chars]"));
+    /// The same once it has submitted the message: in its history, the box
+    /// empty again, as Codex 0.167.1 draws an empty one.
+    fn submitted() -> String {
+        format!("› {MESSAGE}\n\n{}", codex("Ask Codex to do anything"))
     }
 
-    #[test]
-    fn a_screen_still_changing_is_waited_for() {
-        let mut watch = PasteWatch::new("› ".into());
-        for screen in ["› h", "› he", "› hel", "› hell", "› hello"] {
-            assert!(!watch.landed(screen), "{screen}");
+    fn ms(ms: u64) -> Duration {
+        Duration::from_millis(ms)
+    }
+
+    /// A look at `screen` just as the pane printed.
+    fn seen(at_ms: u64, screen: &str) -> Look<'_> {
+        Look { at: ms(at_ms), quiet: Some(Duration::ZERO), paused: false, screen: Some(screen) }
+    }
+
+    fn unseen(at_ms: u64, quiet_ms: Option<u64>, paused: bool) -> Look<'static> {
+        Look { at: ms(at_ms), quiet: quiet_ms.map(ms), paused, screen: None }
+    }
+
+    fn watch_look(at_ms: u64, screen: &str, quiet_ms: u64) -> Look<'_> {
+        Look { quiet: Some(ms(quiet_ms)), ..seen(at_ms, screen) }
+    }
+
+    fn watch() -> SubmitWatch {
+        SubmitWatch::new(&keystrokes(MESSAGE, Some("planner")).unwrap().0, None)
+    }
+
+    /// The message as [`watch`]'s is typed, and as the box shows it all.
+    fn typed() -> String {
+        format!("[message from planner, via mira agent send]\n{MESSAGE}")
+    }
+
+    /// Plays looks every 200 ms from `from` until the watch says other than
+    /// wait: what it said, and when. The pane prints when its screen
+    /// changes, and is unreadable where `screen` gives none.
+    fn until(watch: &mut SubmitWatch, from: u64, screen: impl Fn(u64) -> Option<String>) -> (Next, u64) {
+        let (mut at, mut last, mut printed) = (from, None, from);
+        loop {
+            let now = screen(at);
+            if now.is_some() && now != last {
+                printed = at;
+                last = now.clone();
+            }
+            let next = watch.next(Look { at: ms(at), quiet: Some(ms(at - printed)), paused: false, screen: now.as_deref() });
+            if next != Next::Wait {
+                return (next, at);
+            }
+            at += 200;
+            assert!(at < from + 60 * 60 * 1000, "never decided");
         }
     }
 
+    /// Plays looks every 200 ms at `screen`, unchanging, the pane printing
+    /// at every one (a working Codex), until the watch says other than
+    /// wait: what it said, and when.
+    fn printing(watch: &mut SubmitWatch, screen: &str) -> (Next, u64) {
+        let mut at = 0;
+        loop {
+            match watch.next(seen(at, screen)) {
+                Next::Wait => at += 200,
+                next => return (next, at),
+            }
+            assert!(at < 60 * 60 * 1000, "never decided");
+        }
+    }
+
+    /// Two or three characters a second, as deep into a long conversation,
+    /// with a pause now and then longer than it waits for the box to hold:
+    /// no Enter until all of it is in, however long that takes.
     #[test]
-    fn a_screen_back_to_where_it_was_has_not_landed() {
-        let mut watch = PasteWatch::new("› ".into());
-        assert!(!watch.landed("› hello"));
-        assert!(!watch.landed("› "));
-        assert!(!watch.landed("› "), "still and unchanged is no paste");
+    fn a_message_trickling_in_gets_its_enter_only_once_it_is_all_in() {
+        let mut watch = watch();
+        let chars: Vec<char> = typed().chars().collect();
+        let mut at = 0;
+        for n in 1..=chars.len() {
+            at += if n % 10 == 0 { 2_000 } else { 400 };
+            let typed: String = chars[..n].iter().collect();
+            let screen = codex(&typed);
+            assert_eq!(watch.next(seen(at, &screen)), Next::Wait, "{n} of {} in", chars.len());
+            assert_eq!(watch.next(seen(at + 199, &screen)), Next::Wait, "{n} of {} in", chars.len());
+        }
+        let (next, entered) = until(&mut watch, at + 200, |_| Some(codex(&typed())));
+        assert_eq!(next, Next::Enter);
+        assert!(entered >= at + 1_500, "held still {} ms first", entered - at);
     }
 
     #[test]
-    fn a_status_line_ticking_above_the_input_box_is_no_paste() {
-        let screen = |secs: u32| format!("• Working ({secs}s • esc to interrupt)\n\n› \n\n  100% context left\n");
-        let mut watch = PasteWatch::new(screen(2));
-        assert!((3..8).all(|secs| !watch.landed(&screen(secs))));
+    fn a_message_submitted_by_its_enter_is_confirmed() {
+        let mut watch = watch();
+        let (next, entered) = until(&mut watch, 0, |_| Some(codex(&typed())));
+        assert_eq!(next, Next::Enter);
+        // Its history shows it: still not the box.
+        let (next, _) = until(&mut watch, entered + 200, |_| Some(submitted()));
+        assert_eq!(next, Next::Done(Typed::Submitted));
+        assert_eq!(watch.enters(), 1);
+    }
+
+    /// A Codex working on a turn, sent to with `--force`: its status line
+    /// ticks every second above a box that holds all of the message, the
+    /// pane printing all the while. Enter once the box has held still for
+    /// the settle time, not once the turn is over — the person's keys are
+    /// held until then — and the message taken into the turn, as Codex
+    /// 0.167.1 takes it, its box empty again, is the message gone.
+    #[test]
+    fn a_working_codex_gets_its_enter_once_its_box_holds_still() {
+        let working = |at: u64, rest: &str| format!("• Working ({}s • esc to interrupt)\n\n{rest}\n\n  100% context left\n", 40 + at / 1_000);
+        let mut watch = watch();
+        let mut at = 0;
+        let entered = loop {
+            // Printed just now, every look.
+            match watch.next(seen(at, &working(at, &format!("› {}", typed())))) {
+                Next::Wait => at += 200,
+                next => break (next, at),
+            }
+        };
+        assert_eq!(entered, (Next::Enter, 1_600), "within the settle time and one look");
+        let taken = |at: u64| format!("› {MESSAGE}\n\n{}", working(at, "› Ask Codex to do anything"));
+        assert_eq!(watch.next(seen(1_800, &taken(1_800))), Next::Wait);
+        assert_eq!(watch.next(seen(2_000, &taken(2_000))), Next::Done(Typed::Submitted));
+        assert_eq!(watch.enters(), 1);
+    }
+
+    /// The fake `codex` of cmux-e2e as it draws: a bare `› `, the paste
+    /// echoed after it line by line, and no footer under the box; once a
+    /// message is sent, its status line over a bare `› ` again. The box is
+    /// all of what follows its glyph: Enter once it holds still, and the
+    /// message gone after it.
+    #[test]
+    fn a_box_with_no_footer_under_it_is_all_box() {
+        let mut watch = watch();
+        let echoed = format!("fake codex ready\n› {}\n", typed());
+        assert_eq!(until(&mut watch, 0, |_| Some(echoed.clone())), (Next::Enter, 1_600));
+        let working = format!("{echoed}• Working (0s • esc to interrupt)\n\n› ");
+        let (next, _) = until(&mut watch, 1_800, |_| Some(working.clone()));
+        assert_eq!((next, watch.enters()), (Next::Done(Typed::Submitted), 1));
+    }
+
+    /// A message that ends as it starts, the box holding only that start
+    /// and the pane printing all the while: what reads like its end is its
+    /// start. No Enter; given up once the box has stalled.
+    #[test]
+    fn a_box_with_the_start_of_a_message_that_ends_as_it_starts_gets_no_enter() {
+        let message = "abcdefghijklmnopqrstuvwx then the rest of the instructions, abcdefghijklmnopqrstuvwx";
+        let mut watch = SubmitWatch::new(&keystrokes(message, None).unwrap().0, None);
+        let (next, at) = printing(&mut watch, &codex("abcdefghijklmnopqrstuvwx"));
+        assert!(matches!(next, Next::Done(Typed::Unsubmitted(_))), "{next:?}");
+        assert!(at >= 120_000 && watch.enters() == 0, "entered at {at}");
+    }
+
+    /// A message that reads like Codex's footer, sent to an empty box: the
+    /// footer under the box is not the box. No Enter, the box read before
+    /// the message or not.
+    #[test]
+    fn a_footer_that_reads_like_the_message_is_not_the_box() {
+        let empty = codex("Ask Codex to do anything");
+        for before in [None, Some(empty.as_str())] {
+            let mut watch = SubmitWatch::new(&keystrokes("context left", None).unwrap().0, before);
+            let (next, at) = printing(&mut watch, &empty);
+            assert!(matches!(next, Next::Done(Typed::Unsubmitted(_))), "{before:?}: {next:?}");
+            assert!(at >= 120_000 && watch.enters() == 0, "{before:?}: entered at {at}");
+        }
+    }
+
+    /// A short message with paragraphs, typed into the box as keys: the box
+    /// shows its blank lines, and is read down to the footer. All of it
+    /// gets its Enter; all but its last paragraph does not.
+    #[test]
+    fn a_message_with_blank_lines_of_its_own_is_read_down_to_the_footer() {
+        let message = "Fix the parser.\n\nThe test in src/parse.rs fails.\n\nReply only OK";
+        let paste = keystrokes(message, None).unwrap().0;
+        let boxed = |text: &str| codex(&text.replace('\n', "\n  "));
+        let mut watch = SubmitWatch::new(&paste, None);
+        assert_eq!(until(&mut watch, 0, |_| Some(boxed(message))), (Next::Enter, 1_600));
+        let mut watch = SubmitWatch::new(&paste, None);
+        let (next, _) = until(&mut watch, 0, |_| Some(boxed("Fix the parser.\n\nThe test in src/parse.rs fails.")));
+        assert!(matches!(next, Next::Done(Typed::Unsubmitted(_))), "{next:?}");
+        assert_eq!(watch.enters(), 0);
+    }
+
+    /// The whole message in a box that holds still, but the pane's output
+    /// held back for the window at every look: no Enter, and given up at
+    /// the stall rather than holding the person's keys until the cap.
+    #[test]
+    fn a_whole_message_whose_output_stays_held_back_is_given_up_at_the_stall() {
+        let mut watch = watch();
+        let screen = codex(&typed());
+        for at in (0..120_000).step_by(200) {
+            assert_eq!(watch.next(Look { paused: true, ..seen(at, &screen) }), Next::Wait, "{at}");
+        }
+        let next = watch.next(Look { paused: true, ..seen(120_000, &screen) });
+        assert!(matches!(&next, Next::Done(Typed::Unsubmitted(why)) if why.contains("held back")), "{next:?}");
+        assert_eq!(watch.enters(), 0);
+    }
+
+    /// The Enter came while Codex still counted the message a paste: a
+    /// newline under it. Pressed again once the box holds still, and once
+    /// is enough.
+    #[test]
+    fn an_enter_taken_as_a_newline_is_pressed_again() {
+        let mut watch = watch();
+        let (_, entered) = until(&mut watch, 0, |_| Some(codex(&typed())));
+        let newline = |_| Some(codex(&format!("{}\n  ", typed())));
+        let (next, again) = until(&mut watch, entered + 200, newline);
+        assert_eq!(next, Next::Enter);
+        assert!(again >= entered + 1_500);
+        let (next, _) = until(&mut watch, again + 200, |_| Some(submitted()));
+        assert_eq!(next, Next::Done(Typed::Submitted));
+        assert_eq!(watch.enters(), 2);
     }
 
     #[test]
-    fn a_paste_lands_under_a_ticking_status_line() {
-        let screen = |secs: u32, input: &str| format!("• Working ({secs}s • esc to interrupt)\n\n› {input}\n");
-        let mut watch = PasteWatch::new(screen(2, ""));
-        assert!(!watch.landed(&screen(3, "")));
-        assert!(!watch.landed(&screen(4, "")));
-        assert!(!watch.landed(&screen(5, "[Pasted Content 1700 chars]")), "not on its first");
-        assert!(watch.landed(&screen(6, "[Pasted Content 1700 chars]")));
+    fn a_message_that_stays_through_every_enter_is_not_submitted() {
+        let mut watch = watch();
+        let mut at = 0;
+        for enters in 1..=3 {
+            let (next, when) = until(&mut watch, at, |_| Some(codex(&typed())));
+            assert_eq!(next, Next::Enter, "Enter #{enters}");
+            at = when + 200;
+        }
+        let (next, _) = until(&mut watch, at, |_| Some(codex(&typed())));
+        assert!(matches!(next, Next::Done(Typed::Unsubmitted(_))), "{next:?}");
+        assert_eq!(watch.enters(), 3);
     }
 
+    /// One that stops coming in is left unsent, never half submitted.
     #[test]
-    fn a_paste_waits_longer_the_longer_it_is() {
-        use std::time::Duration;
-        assert_eq!(paste_wait(0), Duration::from_secs(5));
-        assert_eq!(paste_wait(5000), Duration::from_secs(15));
+    fn a_message_that_stops_coming_in_is_given_up_unsent() {
+        let mut watch = watch();
+        let (next, at) = until(&mut watch, 0, |_| Some(codex(&typed()[..64])));
+        assert!(matches!(next, Next::Done(Typed::Unsubmitted(_))), "{next:?}");
+        assert!(at >= 120_000);
+        assert_eq!(watch.enters(), 0);
+    }
+
+    /// All of the message in the box and the box still, but the pane's
+    /// output held back for the app's window to draw it: the screen read
+    /// may be behind Codex. No Enter, first or again, until that is over.
+    #[test]
+    fn no_enter_while_its_output_is_held_back_for_the_window() {
+        let mut watch = watch();
+        let screen = codex(&typed());
+        for at in (0..10_000).step_by(200) {
+            let held = Look { paused: true, ..seen(at, &screen) };
+            assert_eq!(watch.next(held), Next::Wait, "held back at {at}");
+        }
+        assert_eq!(watch.next(seen(10_000, &screen)), Next::Enter);
+        let newline = codex(&format!("{}\n  ", typed()));
+        for at in (10_200..20_000).step_by(200) {
+            let held = Look { paused: true, ..seen(at, &newline) };
+            assert_eq!(watch.next(held), Next::Wait, "held back after the Enter at {at}");
+        }
+        assert_eq!(watch.next(seen(20_000, &newline)), Next::Enter);
+        assert_eq!(watch.enters(), 2);
+    }
+
+    /// What Codex 0.167.1 on Windows did with a 2900-character message: a
+    /// burst of its first keys shown as a placeholder, the rest still
+    /// coming a key at a time, the box still now and then meanwhile. No
+    /// Enter until the message's own end shows.
+    #[test]
+    fn a_placeholder_for_part_of_the_message_is_not_all_of_it() {
+        let text: String = watch().message.iter().collect();
+        let head = text.find("look").unwrap();
+        let part = format!("[Pasted Content {head} chars]look at the parser");
+        let mut watch = watch();
+        let (next, at) = until(&mut watch, 0, |_| Some(codex(&part)));
+        assert!(matches!(next, Next::Done(Typed::Unsubmitted(_))), "stalled, never entered: {next:?}");
+        assert_eq!(watch.enters(), 0);
+        let mut watch = self::watch();
+        for at in (0..5_000).step_by(200) {
+            assert_eq!(watch.next(seen(at, &codex(&part))), Next::Wait);
+        }
+        let rest = format!("[Pasted Content {head} chars]{}", &text[head..]);
+        let (next, entered) = until(&mut watch, 5_000, |_| Some(codex(&rest)));
+        assert_eq!(next, Next::Enter);
+        assert!(entered >= 6_500 && at >= 120_000);
+    }
+
+    /// A 3,000-character message shown as a placeholder for 2,850 of them:
+    /// the rest is in a burst Codex shows nothing of until it ends. No
+    /// Enter for any count but the whole message's.
+    #[test]
+    fn a_placeholder_short_of_the_message_never_counts() {
+        let long = format!("{} reply only OK", "a".repeat(2_986));
+        assert_eq!(long.chars().count(), 3_000);
+        let paste = keystrokes(&long, None).unwrap().0;
+        for count in [2_850, 2_999, 3_001] {
+            let mut watch = SubmitWatch::new(&paste, None);
+            let (next, at) = until(&mut watch, 0, |_| Some(codex(&format!("[Pasted Content {count} chars]"))));
+            assert!(matches!(next, Next::Done(Typed::Unsubmitted(_))), "{count}: {next:?}");
+            assert!(at >= 120_000 && watch.enters() == 0, "{count}");
+        }
+        let mut watch = SubmitWatch::new(&paste, None);
+        assert_eq!(until(&mut watch, 0, |_| Some(codex("[Pasted Content 3000 chars]"))).0, Next::Enter);
+    }
+
+    /// The box read before the paste as it really is, empty: a placeholder
+    /// for 2,850 of 3,000 characters, or a plain start of the message that
+    /// stops coming in, has changed it, but is recognizably not all of the
+    /// message. No Enter for either, however long all holds still: unsent
+    /// once it has stalled.
+    #[test]
+    fn a_box_showing_only_the_start_of_the_message_gets_no_enter() {
+        let empty = codex("Ask Codex to do anything");
+        let long = format!("{} reply only OK", "a".repeat(2_986));
+        let short = keystrokes(MESSAGE, Some("planner")).unwrap().0;
+        for (paste, start) in [
+            (keystrokes(&long, None).unwrap().0, "[Pasted Content 2850 chars]".to_string()),
+            (short, format!("[message from planner, via mira agent send]\n{}", &MESSAGE[..20])),
+        ] {
+            let mut watch = SubmitWatch::new(&paste, Some(&empty));
+            let (next, at) = until(&mut watch, 0, |_| Some(codex(&start)));
+            assert!(matches!(next, Next::Done(Typed::Unsubmitted(_))), "{start}: {next:?}");
+            assert!(at >= 120_000 && watch.enters() == 0, "{start}: entered at {at}");
+        }
+    }
+
+    /// What it did with the same message the next time: two bursts and a
+    /// key between them, the message's end inside the second. Whitespace
+    /// at a burst's edge is in one placeholder or the other, or typed
+    /// between them, and the box does not show which.
+    #[test]
+    fn placeholders_that_add_up_to_the_message_are_all_of_it() {
+        let message = watch().message;
+        let len = message.len();
+        let half = len / 2;
+        let space = message.iter().position(|c| *c == ' ').unwrap();
+        for bursts in [
+            format!("[Pasted Content {half} chars]{}[Pasted Content {} chars]", message[half], len - half - 1),
+            format!("[Pasted Content {space} chars][Pasted Content {} chars]", len - space),
+            format!("[Pasted Content {} chars][Pasted Content {} chars]", space + 1, len - space - 1),
+            format!("[Pasted Content {space} chars] [Pasted Content {} chars]", len - space - 1),
+        ] {
+            let mut watch = watch();
+            let (next, entered) = until(&mut watch, 0, |_| Some(codex(&bursts)));
+            assert_eq!((next, entered), (Next::Enter, 1_600), "{bursts}");
+        }
+        for short in [
+            format!("[Pasted Content {half} chars]{}[Pasted Content 3 chars]", message[half]),
+            format!("[Pasted Content {half} chars]#[Pasted Content {} chars]", len - half - 1),
+        ] {
+            let mut watch = watch();
+            let (next, _) = until(&mut watch, 0, |_| Some(codex(&short)));
+            assert!(matches!(next, Next::Done(Typed::Unsubmitted(_))), "{short}: {next:?}");
+        }
+    }
+
+    /// A pane 13 columns wide, as one came up in the sandbox: Codex wraps
+    /// its placeholder, and scrolls even that. Wrapped, it is still read;
+    /// scrolled, it is told by the box having changed and held still for
+    /// 10 s, the pane printing or not, and gone once the box is empty again.
+    #[test]
+    fn a_narrow_box_wraps_and_scrolls_the_placeholder() {
+        let chars = watch().message.len();
+        let mut watch = watch();
+        let wrapped = format!("› [Pasted\n  Content\n  {chars}\n  chars]\n\n  gpt-6 xhig…\n");
+        let (next, entered) = until(&mut watch, 0, |_| Some(wrapped.clone()));
+        assert_eq!((next, (1_500..2_000).contains(&entered)), (Next::Enter, true));
+
+        let mut watch = self::watch();
+        let empty = "› Ask Codex  \n\n  gpt-6 xhig…\n";
+        let scrolled = format!("› Content   ↑\n  {chars}\n  chars]\n\n  gpt-6 xhig…\n");
+        assert_eq!(watch.next(seen(200, empty)), Next::Wait);
+        let mut at = 400;
+        let entered = loop {
+            match watch.next(seen(at, &scrolled)) {
+                Next::Wait => at += 200,
+                next => break (next, at),
+            }
+        };
+        assert_eq!(entered, (Next::Enter, 10_400), "box still 10 s");
+        assert_eq!(watch.next(seen(10_600, &scrolled)), Next::Wait);
+        assert_eq!(watch.next(seen(10_800, empty)), Next::Wait);
+        assert_eq!(watch.next(seen(11_000, empty)), Next::Done(Typed::Submitted));
+    }
+
+    /// The same narrow pane, its box first read with part of the message
+    /// in it already. What an empty box looks like is the screen read
+    /// before the message was written, or Codex's own hint: the message
+    /// gone after one Enter, not still there.
+    #[test]
+    fn an_empty_box_after_the_enter_is_the_message_gone() {
+        let chars = watch().message.len();
+        let partial = "› [message from\n  planner, via\n\n  gpt-6 xhig…\n";
+        let scrolled = format!("› Content   ↑\n  {chars}\n  chars]\n\n  gpt-6 xhig…\n");
+        // A hint this does not know: empty because it is as it was.
+        let hinted = "› Explain this\n\n  gpt-6 xhig…\n";
+        let empty = "› Ask Codex  \n\n  gpt-6 xhig…\n";
+        for (before, after) in [(Some(hinted), hinted), (None, empty)] {
+            let mut watch = SubmitWatch::new(&keystrokes(MESSAGE, Some("planner")).unwrap().0, before);
+            assert_eq!(watch.next(watch_look(200, partial, 0)), Next::Wait);
+            let mut at = 400;
+            let entered = loop {
+                match watch.next(watch_look(at, &scrolled, at - 400)) {
+                    Next::Wait => at += 200,
+                    next => break (next, at),
+                }
+            };
+            assert_eq!(entered, (Next::Enter, 10_400), "read before: {before:?}");
+            let (next, _) = until(&mut watch, 10_600, |_| Some(after.to_string()));
+            assert_eq!((next, watch.enters()), (Next::Done(Typed::Submitted), 1), "read before: {before:?}");
+        }
+    }
+
+    /// Bracketed, as Codex gets it where the terminal passes one on: a long
+    /// paste shows as a placeholder for all of it.
+    #[test]
+    fn a_long_paste_shown_as_a_placeholder_lands_and_goes() {
+        let chars = watch().message.len();
+        let mut watch = watch();
+        let (next, entered) = until(&mut watch, 0, |_| Some(codex(&format!("[Pasted Content {chars} chars]"))));
+        assert_eq!(next, Next::Enter);
+        let (next, _) = until(&mut watch, entered + 200, |_| Some(codex("Ask Codex to do anything")));
+        assert_eq!(next, Next::Done(Typed::Submitted));
+    }
+
+    /// With the screen unreadable — the app's window not drawing — one
+    /// Enter once the pane has gone quiet; never a second, and the send
+    /// says it could not see it go.
+    #[test]
+    fn an_unreadable_screen_gets_one_enter_and_is_unconfirmed() {
+        let mut watch = watch();
+        assert_eq!(watch.next(unseen(200, None, false)), Next::Wait, "nothing printed yet");
+        assert_eq!(watch.next(unseen(2_000, Some(1_000), false)), Next::Wait, "printing");
+        assert_eq!(watch.next(unseen(3_500, Some(2_500), false)), Next::Wait);
+        assert_eq!(watch.next(unseen(4_000, Some(3_000), false)), Next::Enter);
+        for at in (4_200..14_000).step_by(200) {
+            assert_eq!(watch.next(unseen(at, Some(at - 1_000), false)), Next::Wait, "{at}");
+        }
+        assert_eq!(watch.next(unseen(14_000, Some(13_000), false)), Next::Done(Typed::Unconfirmed));
+        assert_eq!(watch.enters(), 1);
+    }
+
+    /// A pane whose output waits on the window to draw it prints nothing:
+    /// that is not Codex done. No Enter, and given up once it has waited
+    /// long enough.
+    #[test]
+    fn output_held_back_for_the_window_is_not_quiet() {
+        let mut watch = watch();
+        for at in (5_000..121_000).step_by(1_000) {
+            assert_eq!(watch.next(unseen(at, Some(at - 1_000), true)), Next::Wait, "{at}");
+        }
+        assert!(matches!(watch.next(unseen(121_000, Some(120_000), true)), Next::Done(Typed::Unsubmitted(_))));
+        assert_eq!(watch.enters(), 0);
+    }
+
+    /// Readable until the Enter, then not: what became of it cannot be
+    /// seen, so no second Enter.
+    #[test]
+    fn a_screen_lost_after_the_enter_is_unconfirmed() {
+        let mut watch = watch();
+        let (_, entered) = until(&mut watch, 0, |_| Some(codex(&typed())));
+        let (next, at) = until(&mut watch, entered + 200, |_| None);
+        assert_eq!(next, Next::Done(Typed::Unconfirmed));
+        assert!(at >= entered + 10_000);
+        assert_eq!(watch.enters(), 1);
+    }
+
+    /// A queued message is typed once: whatever came of it once anything
+    /// of it was written, it leaves the queue with that; only one none of
+    /// which was written is tried again.
+    #[test]
+    fn a_queued_message_is_typed_once_whatever_came_of_it() {
+        for typed in [Typed::Submitted, Typed::Unconfirmed, Typed::Unsubmitted("still in its input box".into())] {
+            assert_eq!(delivery(Ok(typed.clone())), Some(typed));
+        }
+        assert_eq!(delivery(Err("its terminal has not started".into())), None);
+    }
+
+    /// How the app says what came of a message, as `mira agent send` reads
+    /// it: a word, and a note but for one submitted.
+    #[test]
+    fn what_came_of_a_message_is_said_in_a_word_and_a_note() {
+        let unsubmitted = Typed::Unsubmitted("it stopped coming in".into());
+        assert_eq!(
+            [Typed::Submitted.label(), Typed::Unconfirmed.label(), unsubmitted.label()],
+            ["submitted", "unconfirmed", "unsubmitted"]
+        );
+        assert_eq!(Typed::Submitted.note(), None);
+        assert!(Typed::Unconfirmed.note().unwrap().contains("could not be read"));
+        assert!(unsubmitted.note().unwrap().ends_with("not submitted: it stopped coming in"));
     }
 
     #[test]

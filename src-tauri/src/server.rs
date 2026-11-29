@@ -513,15 +513,25 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
             Ok(json!({ "paneId": pane }))
         }
         Request::AgentSend { to, message, pane_id, force, card, title } => {
-            let (pane, queued) = crate::handoff::send(app, &to, &message, pane_id, force, card, title)?;
-            Ok(match queued {
-                Some(q) => json!({ "paneId": pane, "queued": { "id": q.id, "ahead": q.ahead, "why": q.why } }),
-                None => json!({ "paneId": pane }),
+            let (pane, sent) = crate::handoff::send(app, &to, &message, pane_id, force, card, title)?;
+            Ok(match sent {
+                crate::handoff::Sent::Queued(q) => {
+                    json!({ "paneId": pane, "queued": { "id": q.id, "ahead": q.ahead, "why": q.why } })
+                }
+                crate::handoff::Sent::Typed(typed) => {
+                    let mut sent = json!({ "paneId": pane, "outcome": typed.label() });
+                    if let Some(note) = typed.note() {
+                        sent["note"] = json!(format!("{to}: {note}"));
+                    }
+                    sent
+                }
             })
         }
         Request::AgentQueued { message_id: id } => {
             let (ahead, delivered) = crate::handoff::queued(&state, id);
-            Ok(json!({ "ahead": ahead, "deliveredMs": delivered }))
+            let (at, typed) = delivered.unzip();
+            let (outcome, note) = (typed.as_ref().map(|t| t.label()), typed.as_ref().and_then(|t| t.note()));
+            Ok(json!({ "ahead": ahead, "deliveredMs": at, "outcome": outcome, "note": note }))
         }
         Request::AgentClear { name, pane_id, force } => {
             let pane = crate::handoff::clear(app, name.as_deref(), pane_id, force)?;

@@ -30,6 +30,20 @@ struct FlowState {
     /// writing to a blocking socket) or must never stop reading (a holder
     /// with nobody attached).
     unthrottled: bool,
+    /// When the child last printed anything the consumer was handed.
+    last_output: Option<std::time::Instant>,
+    /// The reader is waiting for the UI: from when it stops at the high
+    /// watermark until it is woken to read again, at the low one.
+    paused: bool,
+}
+
+/// What a pane's output is doing, read without the UI: when it last
+/// printed, and whether its reader is held back waiting for the UI to
+/// draw what it already has, so that no output says nothing of the child.
+#[derive(Debug, Clone, Copy)]
+pub struct Output {
+    pub last: Option<std::time::Instant>,
+    pub paused: bool,
 }
 
 /// Byte-accounting backpressure between the PTY reader thread and the UI.
@@ -47,9 +61,15 @@ impl FlowControl {
     /// lock, in the same step as the hand-off — see `forward_chunk`.
     fn add(&self, n: u64) {
         let mut s = self.state.lock().unwrap();
+        s.last_output = Some(std::time::Instant::now());
         if !s.unthrottled {
             s.unacked += n;
         }
+    }
+
+    fn output(&self) -> Output {
+        let s = self.state.lock().unwrap();
+        Output { last: s.last_output, paused: s.paused }
     }
 
     /// Called by the reader thread after each hand-off; blocks while the
@@ -57,8 +77,10 @@ impl FlowControl {
     fn wait(&self) -> bool {
         let mut s = self.state.lock().unwrap();
         while !s.unthrottled && s.unacked >= HIGH_WATERMARK && !s.closed {
+            s.paused = true;
             s = self.cond.wait(s).unwrap();
         }
+        s.paused = false;
         !s.closed
     }
 
@@ -399,6 +421,11 @@ impl PtyManager {
                 .send(crate::hold::wire::Frame::Resize { cols, rows })
                 .map_err(|_| format!("pane {id} is closing")),
         }
+    }
+
+    /// What the pane's output is doing ([`Output`]); None for no such pane.
+    pub fn output(&self, id: &str) -> Option<Output> {
+        self.inner.panes.lock().unwrap().get(id).map(|pane| pane.flow.output())
     }
 
     /// Acknowledge `n` bytes processed by the UI, potentially resuming a
@@ -1093,6 +1120,54 @@ mod flow_tests {
             got.len() as u64,
             "the count is what the sink was handed, not what was read"
         );
+    }
+
+    /// When a pane last printed, and whether its reader waits on the UI,
+    /// are read without the UI: what a send to a Codex goes by when its
+    /// screen cannot be read.
+    #[test]
+    fn output_says_when_it_last_printed_and_whether_the_ui_holds_it_back() {
+        let mgr = PtyManager::new();
+        let (sink, flow) = pane(&mgr, "pane-out", |_| {});
+        let out = || mgr.output("pane-out").unwrap();
+        assert!(out().last.is_none() && !out().paused);
+        let before = std::time::Instant::now();
+        assert!(forwards_within(Box::new(PassthroughScanner), &sink, &flow, b"typed".to_vec(), Duration::from_secs(5)));
+        assert!(out().last.is_some_and(|t| t >= before));
+        assert!(!out().paused);
+        // A UI that acks nothing holds the reader back at the high watermark.
+        let flood = vec![b'x'; HIGH_WATERMARK as usize];
+        assert!(!forwards_within(Box::new(PassthroughScanner), &sink, &flow, flood, Duration::from_millis(300)));
+        assert!(out().paused);
+        assert!(mgr.output("no-such-pane").is_none());
+    }
+
+    /// Paused is the reader's own state: stopped at the high watermark, it
+    /// is woken only at the low one, so an ack that leaves more than that
+    /// in flight leaves it paused, and only its waking clears it.
+    #[test]
+    fn a_reader_stays_paused_until_the_ui_acks_it_down_to_the_low_watermark() {
+        let mgr = PtyManager::new();
+        let (sink, flow) = pane(&mgr, "pane-held", |_| {});
+        let paused = || mgr.output("pane-held").unwrap().paused;
+        let (woke_tx, woke_rx) = mpsc::channel();
+        {
+            let (sink, flow) = (Arc::clone(&sink), Arc::clone(&flow));
+            std::thread::spawn(move || {
+                let mut scanner = PassthroughScanner;
+                let burst = vec![b'x'; HIGH_WATERMARK as usize];
+                let _ = woke_tx.send(forward_chunk(&mut scanner, &sink, &flow, &burst));
+            });
+        }
+        assert!(woke_rx.recv_timeout(Duration::from_millis(300)).is_err());
+        assert!(paused());
+        // Under the high watermark, still over the low one.
+        mgr.ack("pane-held", HIGH_WATERMARK - LOW_WATERMARK - 1);
+        assert!(woke_rx.recv_timeout(Duration::from_millis(300)).is_err(), "woken over the low watermark");
+        assert!(paused(), "read as reading while the reader still waits");
+        mgr.ack("pane-held", 1);
+        assert_eq!(woke_rx.recv_timeout(Duration::from_secs(5)), Ok(true));
+        assert!(!paused());
     }
 
     #[test]

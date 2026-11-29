@@ -840,7 +840,7 @@ team's page and Import… beside Teams, through the system's file dialogs.
 ### Handoffs
 
 ```bash
-mira agent send <name|pane> <message…> [--force] [--title <t>] [--wait [--timeout N]]
+mira agent send <name|pane> <message…> [--force] [--title <t>] [--wait [--timeout N]]  # 0 sent, 1 refused or not sent, 4 unconfirmed
 mira agent wait <name|pane> [--timeout N]     # 0 idle, 2 needs you, 3 exited, 124 timeout
 mira agent clear [name | --pane <id>] [--force]  # a new conversation; this pane's agent by default
 ```
@@ -852,7 +852,16 @@ first kind that matches must match exactly one pane — or takes any pane id.
 `<team>` (`mira team list` names them).
 It writes the message as a bracketed paste (`ESC[200~ … ESC[201~`), every
 control character but newline and tab removed so nothing in it can end
-the paste, then Enter as a separate write. When the caller is an agent the
+the paste, then Enter as a separate write. To a Codex, Enter waits until
+its input box shows the whole message, however slowly Codex takes it in,
+and the box has held still for 1.5 s — not for its pane to go quiet:
+one at work on a turn, typed into only with `--force`, prints until the
+turn ends, and takes the message into that turn — and is pressed
+again while the message stays there, three times at most; the send fails
+(1), unsent, if the message stops coming in or stays. When its screen
+cannot be read to see the message go, the send says so on stderr and
+exits 4, without waiting even with `--wait`; otherwise `--wait` then
+exits as `wait` does. When the caller is an agent the
 message opens with `[message from <name>, via mira agent send]`, where
 `<name>` is what the recipient replies to: from another tab it is
 `<team>/<name>` when the sender's tab runs a team, else the sender's pane
@@ -897,8 +906,11 @@ prompt of its own. A queued message waits until it goes in or its pane is
 closed or stops running an agent; it is held in memory, not across a
 quit; while any wait, the agent's bar (and its card on the board) shows
 `2 messages waiting`, and `agent list` gives the count as `queued`. While a message is being typed, keys the person presses in that
-pane are held and typed after its Enter. `--force` types at once, into a
-draft or a Codex agent's running turn too. `--wait` on a queued message first waits for it to go in, then
+pane are held and typed after its Enter. A queued message is typed once:
+whatever came of it once any of it was written, it is never typed again.
+`--force` types at once, into a draft or a Codex agent's running turn
+too. `--wait` on a queued message first waits for it to go in, then exits
+as one typed at once would — 4 unconfirmed, 1 not submitted — or waits
 for the turn it starts; if the timeout runs out first it says the message
 is still queued (exit 124).
 
