@@ -251,7 +251,7 @@ pub fn send(
     }
     let to_tab = state.workspace.lock().unwrap().tab_of_pane(&pane).map(|t| t.id.clone());
     let from = caller.as_deref().and_then(|c| sender_in(state, c, to_tab.as_deref()));
-    let (paste, enter) = cmux_core::handoff::keystrokes(message, from.as_deref())?;
+    let (paste, enter) = cmux_core::handoff::keystrokes(message, from.as_deref(), harness, cmux_core::handoff::CODEX_READS_KEYS)?;
     if !force {
         // At work is Codex's screen alone (#246): Codex takes a message
         // typed mid-turn as a steer, which is what `now` asks for. A
