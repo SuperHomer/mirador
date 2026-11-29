@@ -45,6 +45,24 @@ pub fn read() -> GpuReport {
     }
 }
 
+/// The GPUs worth a line in the sidebar. One with no utilization reading
+/// is left out, since a line that never moves off 0% says nothing true.
+/// Each keeps its three biggest processes: the sidebar has room for a few,
+/// and the pane lists them all. A process with no memory reading (every
+/// one on a Mac) sorts after those with one, in the order it was listed.
+pub fn sidebar(report: GpuReport) -> Vec<Gpu> {
+    report
+        .gpus
+        .into_iter()
+        .filter(|gpu| gpu.utilization_percent.is_some())
+        .map(|mut gpu| {
+            gpu.processes.sort_by_key(|p| std::cmp::Reverse(p.memory_used_bytes));
+            gpu.processes.truncate(3);
+            gpu
+        })
+        .collect()
+}
+
 /// None when there is no `nvidia-smi` to ask.
 fn nvidia() -> Option<GpuReport> {
     let report = |gpus, error| Some(GpuReport { source: "nvidia-smi".into(), gpus, error });
@@ -401,6 +419,62 @@ GPU-ffffffff-not-a-listed-gpu, 1, ghost, 10
         assert_eq!(missing.kind(), io::ErrorKind::NotFound);
         let big = run("sh", &["-c", "head -c 200000 /dev/zero"], DEADLINE).unwrap();
         assert_eq!(big.len(), 200_000, "a full pipe is read, not waited on");
+    }
+
+    fn gpu(index: u32, utilization_percent: Option<f64>, processes: Vec<GpuProcess>) -> Gpu {
+        Gpu {
+            index,
+            name: format!("GPU {index}"),
+            utilization_percent,
+            memory_used_bytes: None,
+            memory_total_bytes: None,
+            temperature_c: None,
+            processes,
+        }
+    }
+
+    fn process(pid: u32, memory_used_bytes: Option<u64>) -> GpuProcess {
+        GpuProcess { pid, name: format!("p{pid}"), memory_used_bytes }
+    }
+
+    fn report(gpus: Vec<Gpu>, error: Option<&str>) -> GpuReport {
+        GpuReport { source: "nvidia-smi".into(), gpus, error: error.map(str::to_string) }
+    }
+
+    #[test]
+    fn the_sidebar_leaves_out_a_gpu_with_no_utilization() {
+        let gpus = sidebar(report(vec![gpu(0, None, Vec::new()), gpu(1, Some(0.0), Vec::new())], None));
+        assert_eq!(gpus.iter().map(|g| g.index).collect::<Vec<_>>(), [1]);
+    }
+
+    #[test]
+    fn the_sidebar_keeps_the_three_biggest_processes_then_unmeasured_ones_in_order() {
+        let biggest = vec![
+            process(1, Some(10)),
+            process(2, None),
+            process(3, Some(300)),
+            process(4, Some(20)),
+            process(5, Some(200)),
+        ];
+        let gpus = sidebar(report(vec![gpu(0, Some(50.0), biggest)], None));
+        let pids: Vec<u32> = gpus[0].processes.iter().map(|p| p.pid).collect();
+        assert_eq!(pids, [3, 5, 4]);
+
+        let apple = vec![process(9, None), process(7, None), process(8, None), process(6, None)];
+        let gpus = sidebar(report(vec![gpu(0, Some(7.0), apple)], None));
+        let pids: Vec<u32> = gpus[0].processes.iter().map(|p| p.pid).collect();
+        assert_eq!(pids, [9, 7, 8], "unmeasured processes keep the order they were listed in");
+
+        let mixed = vec![process(1, None), process(2, Some(5)), process(3, None)];
+        let gpus = sidebar(report(vec![gpu(0, Some(7.0), mixed)], None));
+        let pids: Vec<u32> = gpus[0].processes.iter().map(|p| p.pid).collect();
+        assert_eq!(pids, [2, 1, 3]);
+    }
+
+    #[test]
+    fn the_sidebar_shows_nothing_without_gpus() {
+        assert!(sidebar(report(Vec::new(), None)).is_empty());
+        assert!(sidebar(report(Vec::new(), Some("No nvidia-smi was found on PATH."))).is_empty());
     }
 
     /// What this machine reports: `cargo test -p cmux-core gpu -- --nocapture`.

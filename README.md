@@ -115,7 +115,9 @@ downloads, the feature tour and the keybinding reference.
   GPU's load, memory and temperature and the processes holding it, read
   again every 2 seconds. From `nvidia-smi` wherever it is installed; on
   a Mac from `ioreg`, which gives utilization and the memory in use (on
-  Apple Silicon no total, temperature or memory per process). Bare
+  Apple Silicon no total, temperature or memory per process). The
+  sidebar's Usage section shows each GPU's load under the accounts
+  (`sidebarGpu: false` hides it). Bare
   `mira gpu` prints the same
 - **Scriptable browser pane**: an agent tests the page it is building —
   opens it, snapshots it, clicks, fills, types and presses keys, waits for
@@ -492,6 +494,11 @@ large among them. A tab is a status mark, a name and how long it has been
 in that state; clicking it shows that agent large. The choice is
 `focusRailPosition` (`"right"`, `"top"` or `"bottom"`), also in
 *App: Settings*.
+
+The sidebar's Usage section shows this computer's GPUs under the accounts,
+a line each. `"sidebarGpu": false` hides them, and they are no longer
+read; it is also in *App: Settings*, and *Sidebar: Show/Hide GPU* in the
+palette flips it.
 
 ## Where the editor, diffs and the graph open
 

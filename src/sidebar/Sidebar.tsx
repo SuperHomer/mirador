@@ -3,6 +3,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   AccountUsage,
   AgentInfo,
+  Gpu,
   Harness,
   HARNESS_LABEL,
   agentLabel,
@@ -22,6 +23,8 @@ import {
   waitingAgents,
   accountUsage,
   openUsage,
+  gpuSidebar,
+  openGpu,
   TokenTotals,
 } from "../bindings";
 import { useWorkspaceStore } from "../state/workspaceStore";
@@ -38,6 +41,7 @@ import { UpdateBanner } from "../update/UpdateBanner";
 import { fullness } from "../agents/AgentStatusBar";
 import { tokens } from "../agents/ActivityPanel";
 import { clock } from "../usage/UsagePane";
+import { gib } from "../gpu/GpuPane";
 import { ClaudeBanner } from "../claude/ClaudeBanner";
 import { TabMenu } from "../layout/TabMenu";
 import { SIDEBAR_WIDTH, useDragWidth } from "../layout/useDragWidth";
@@ -284,6 +288,30 @@ function HarnessMark({ harness }: { harness: Harness }) {
   }
 }
 
+/** A GPU's mark, a chip with its pins, drawn as the harness marks are. */
+function GpuMark() {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <rect x="3.5" y="3.5" width="9" height="9" rx="1.5" />
+      <rect x="6.5" y="6.5" width="3" height="3" />
+      <path d="M6 1.5v2M10 1.5v2M6 12.5v2M10 12.5v2M1.5 6h2M1.5 10h2M12.5 6h2M12.5 10h2" />
+    </svg>
+  );
+}
+
+/** How long after one GPU reading the next is asked for. Not the GPU
+ *  pane's 2 s: each reading starts nvidia-smi or ioreg as a process, and
+ *  the sidebar is always there, where the pane is open only while it is
+ *  being watched. */
+const GPU_EVERY_MS = 5_000;
+
 const LOGIN_LABEL = {
   subscription: "Subscription",
   apiKey: "API key",
@@ -300,10 +328,42 @@ const total = (t: TokenTotals) => t.input + t.cacheWrite + t.cacheRead + t.outpu
  * until the next arrives. An account not in use (`inUse`, decided in
  * cmux-core: no login and no tokens, a harness never used here) is left
  * out; the Usage pane still lists it.
+ *
+ * Under the accounts, a line per GPU (which ones, and their processes,
+ * decided in cmux-core's `gpu::sidebar`), unless `sidebarGpu` hides them.
+ * Hidden, they are not read at all. The section shows while it has an
+ * account or a GPU to show.
  */
 function UsageSection({ pane }: { pane: string | null }) {
   const [accounts, setAccounts] = useState<AccountUsage[] | null>(null);
   const [open, setOpen] = useState<Harness[]>([]);
+  const showGpus = useConfigStore((s) => s.config?.sidebarGpu ?? true);
+  const [gpus, setGpus] = useState<Gpu[]>([]);
+  const [openGpus, setOpenGpus] = useState<number[]>([]);
+  useEffect(() => {
+    if (!showGpus) {
+      setGpus([]);
+      return;
+    }
+    // Each reading is asked for once the last one answered, as the GPU
+    // pane does, so a slow tool never has two waiting on it. A failed one
+    // keeps the last list: a sidebar line is no place for an error.
+    let alive = true;
+    let timer: number | undefined;
+    const read = () => {
+      void gpuSidebar()
+        .then((g) => alive && setGpus(g))
+        .catch(() => {})
+        .finally(() => {
+          if (alive) timer = window.setTimeout(read, GPU_EVERY_MS);
+        });
+    };
+    read();
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [showGpus]);
   useEffect(() => {
     // StrictMode mounts twice in dev: the first mount's cleanup clears its
     // interval, and its late answer is dropped.
@@ -320,7 +380,7 @@ function UsageSection({ pane }: { pane: string | null }) {
     };
   }, []);
   const shown = (accounts ?? []).filter((a) => a.inUse);
-  if (shown.length === 0) return null;
+  if (shown.length === 0 && gpus.length === 0) return null;
   const toggle = (h: Harness) =>
     setOpen((o) => (o.includes(h) ? o.filter((x) => x !== h) : [...o, h]));
   return (
@@ -343,8 +403,86 @@ function UsageSection({ pane }: { pane: string | null }) {
           }
         />
       ))}
+      {gpus.map((gpu) => (
+        <GpuRow
+          key={gpu.index}
+          gpu={gpu}
+          open={openGpus.includes(gpu.index)}
+          onToggle={() =>
+            setOpenGpus((o) =>
+              o.includes(gpu.index) ? o.filter((x) => x !== gpu.index) : [...o, gpu.index],
+            )
+          }
+          onOpenPane={() => void openGpu(pane, opensInTab("editor"))}
+        />
+      ))}
     </div>
   );
+}
+
+/** One GPU: its name and how busy it is, as an account shows its most
+ *  used window. Opens to its memory and its biggest processes. */
+function GpuRow({
+  gpu,
+  open,
+  onToggle,
+  onOpenPane,
+}: {
+  gpu: Gpu;
+  open: boolean;
+  onToggle: () => void;
+  onOpenPane: () => void;
+}) {
+  // gpu::sidebar leaves out a GPU with no reading.
+  const util = gpu.utilizationPercent ?? 0;
+  const name = gpu.name || `GPU ${gpu.index}`;
+  return (
+    <div className={`usage-row${open ? " open" : ""}`}>
+      <button className="usage-row-line" onClick={onToggle} aria-expanded={open}>
+        <span className="tab-harness" aria-hidden="true">
+          <GpuMark />
+        </span>
+        <span className="usage-row-name gpu" title={name}>
+          {name}
+        </span>
+        <span className={`agent-bar-meter usage-row-meter ${fullness(util)}`}>
+          <span style={{ "--fill": `${Math.min(100, util)}%` } as React.CSSProperties} />
+        </span>
+        <span className={`usage-row-value pct ${fullness(util)}`}>{Math.round(util)}%</span>
+      </button>
+      {open && (
+        <div className="usage-row-detail">
+          {gpu.memoryUsedBytes !== null && (
+            <div className="usage-kv">
+              <span>Memory</span>
+              <span>
+                {gpu.memoryTotalBytes === null
+                  ? `${gib(gpu.memoryUsedBytes)} GiB in use · shared memory`
+                  : `${gib(gpu.memoryUsedBytes)} / ${gib(gpu.memoryTotalBytes)} GiB`}
+              </span>
+            </div>
+          )}
+          {gpu.processes.map((p) => (
+            <div key={p.pid} className="usage-kv">
+              <span className="gpu-process" title={p.name}>
+                {p.name}
+              </span>
+              <span>{p.memoryUsedBytes === null ? "" : memory(p.memoryUsedBytes)}</span>
+            </div>
+          ))}
+          <button className="usage-open" onClick={onOpenPane}>
+            Open GPU pane
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** A process's memory: GiB from one on, where a tenth is still worth
+ *  reading, and MiB under it, where "0.0 GiB" would say nothing. */
+function memory(bytes: number): string {
+  return bytes >= 2 ** 30 ? `${gib(bytes)} GiB` : `${Math.round(bytes / 2 ** 20)} MiB`;
 }
 
 /** One account: its icon and name, then its most used window, or for an

@@ -833,6 +833,9 @@ export interface ResolvedConfig {
   externalEditor: string;
   /** The sidebar's width in pixels: mirador.json's or the default, 248. */
   sidebarWidth: number;
+  /** Whether the sidebar shows this computer's GPUs: mirador.json's
+   *  `sidebarGpu`, else true. */
+  sidebarGpu: boolean;
   /** The width of Focus's rail in pixels, or null for the default, about
    *  a third of the wall. */
   focusRailWidth: number | null;
@@ -1493,6 +1496,8 @@ export const getTrailDetail = (paneId: string, actionId: string) =>
 export const accountUsage = () => invoke<AccountUsage[]>("account_usage");
 /** This computer's GPUs, from `nvidia-smi` or `ioreg`. */
 export const gpuStatus = () => invoke<GpuReport>("gpu_status");
+/** The GPUs worth a sidebar line, each with its three biggest processes. */
+export const gpuSidebar = () => invoke<Gpu[]>("gpu_sidebar");
 /** Shows the GPU pane, or opens one beside `paneId` or in a tab. */
 export const openGpu = (paneId: string | null, tab: boolean) =>
   invoke<string>("open_gpu", { paneId, tab });

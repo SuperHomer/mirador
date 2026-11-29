@@ -112,6 +112,7 @@ pub const APP_COMMANDS: &[&str] = &[
     "account_usage",
     "open_usage",
     "gpu_status",
+    "gpu_sidebar",
     "open_gpu",
     "mark_pane_read",
     "zoom_pane",

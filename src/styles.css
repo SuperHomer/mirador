@@ -638,6 +638,18 @@ body,
   white-space: nowrap;
 }
 
+/* A GPU's name can be long ("NVIDIA RTX 6000 Ada Generation"), and the
+   meter beside it must keep its room, so it gives way, as a process's
+   name does in the row opened under it. */
+.usage-row-name.gpu,
+.usage-kv > .gpu-process {
+  flex-shrink: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .usage-row-meter {
   flex: 1;
   min-width: 24px;
