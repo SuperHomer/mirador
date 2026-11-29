@@ -1517,6 +1517,14 @@ pub async fn gpu_status() -> Result<cmux_protocol::GpuReport, String> {
     tauri::async_runtime::spawn_blocking(cmux_core::gpu::read).await.map_err(|e| e.to_string())
 }
 
+/// The GPUs the sidebar shows a line for, read as `gpu_status` reads them.
+#[tauri::command]
+pub async fn gpu_sidebar() -> Result<Vec<cmux_protocol::Gpu>, String> {
+    tauri::async_runtime::spawn_blocking(|| cmux_core::gpu::sidebar(cmux_core::gpu::read()))
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Sets the integration up: `mira` on PATH (agents and the skills call it
 /// by name), then the hooks (which call it by path) and the skills. Answers
 /// the offer either way, so a failure is not offered again unasked — the

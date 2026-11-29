@@ -525,6 +525,7 @@ pub fn run() {
             commands::account_usage,
             commands::open_usage,
             commands::gpu_status,
+            commands::gpu_sidebar,
             commands::open_gpu,
             commands::mark_pane_read,
             commands::zoom_pane,
