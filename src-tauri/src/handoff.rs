@@ -2,7 +2,7 @@
 //! and typing a message into its terminal. The rules — what may be typed
 //! into, and how — are `cmux_core::handoff`'s.
 
-use cmux_core::handoff::{Candidate, Readiness};
+use cmux_core::handoff::{Candidate, Readiness, Typed};
 
 use crate::AppState;
 
@@ -185,8 +185,11 @@ pub fn find(state: &AppState, name: &str, caller: Option<String>) -> Result<Stri
 /// Types `message` into `to`'s terminal, said to be from the caller when
 /// the caller is an agent, and logs it on `card` — a card written by hand
 /// — when given one, else on a card of its own titled `title` (or from the
-/// message). Returns the recipient's pane, and whether the message was
-/// queued instead (`Queued`).
+/// message). Returns the recipient's pane, and what became of the message
+/// ([`Sent`]): typed, or queued instead. One typed but not submitted — a
+/// Codex that never took all of it in, or kept it in its box through every
+/// Enter (`cmux_core::handoff::Typed::Unsubmitted`) — is an error, and not
+/// logged: it reached no agent.
 ///
 /// Unless `force`, a message waits in the pane's queue, to be typed by
 /// [`deliver`], when the person is in the way there — a draft in the input
@@ -208,7 +211,7 @@ pub fn send(
     now: bool,
     card: Option<String>,
     title: Option<String>,
-) -> Result<(String, Option<Queued>), String> {
+) -> Result<(String, Sent), String> {
     use tauri::Manager;
     let state = &*app.state::<AppState>();
     let card = card.map(|id| crate::tasks::written(state, &id).map(|c| c.id)).transpose()?;
@@ -280,17 +283,28 @@ pub fn send(
             drop(queues);
             // Its pane shows how many wait (`AgentInfo::queued`).
             crate::commands::broadcast_workspace(app);
-            return Ok((pane, Some(queued)));
+            return Ok((pane, Sent::Queued(queued)));
         }
     }
     // Only a Claude Code at work has the message to push in: an idle one
     // takes it with the Enter. Its status from before the Enter, which
     // starts a turn of an idle one.
     let send_now = send_now.flatten().filter(|_| status == Some(cmux_protocol::AgentStatus::Working));
-    type_message(app, state, &pane, harness, &paste, &enter, send_now.as_deref())?;
+    // `send --wait` waits from when the CLI asked, before any of this.
+    let (typed, _) = type_message(app, state, &pane, harness, &paste, &enter, send_now.as_deref())?;
+    if matches!(typed, Typed::Unsubmitted(_)) {
+        return Err(format!("{to}: {}", typed.note().unwrap_or_default()));
+    }
     let from = from.unwrap_or_else(|| "you".into());
     crate::tasks::given(app, cmux_protocol::TaskSource::AgentSend, from, &pane, message, card, title);
-    Ok((pane, None))
+    Ok((pane, Sent::Typed(typed)))
+}
+
+/// What `send` did with a message: typed it, and what came of that (never
+/// `Unsubmitted`, which is an error), or queued it.
+pub enum Sent {
+    Typed(Typed),
+    Queued(Queued),
 }
 
 /// The keys `send --now` presses after a message to `pane`'s agent, refused
@@ -410,9 +424,11 @@ fn typed_lately(state: &AppState, pane: &str) -> bool {
 /// Code runs no Stop hook when the person interrupts it with Esc, so its
 /// status stays Working, and a message queued for it (behind a draft)
 /// waits until its next turn ends. One message a look, so the
-/// next waits for the box to be empty again. Ends with the queue: emptied,
-/// or dropped once the pane is closed or runs no agent. No lock is held
-/// across a read or a sleep.
+/// next waits for the box to be empty again. A message any of which was
+/// written leaves the queue with what came of it, never typed again
+/// (`cmux_core::handoff::delivery`); one none of which was is tried on
+/// the next look. Ends with the queue: emptied, or dropped once the pane
+/// is closed or runs no agent. No lock is held across a read or a sleep.
 fn deliver(app: tauri::AppHandle, pane: String) {
     use cmux_protocol::AgentStatus;
     use tauri::Manager;
@@ -455,10 +471,19 @@ fn deliver(app: tauri::AppHandle, pane: String) {
             queues.get(&pane).and_then(|q| q.front()).map(|m| (m.id, m.paste.clone(), m.enter.clone()))
         };
         let Some((id, paste, enter)) = head else { return };
-        if type_message(&app, state, &pane, harness, &paste, &enter, send_now.as_deref()).is_err() {
+        let typed = type_message(&app, state, &pane, harness, &paste, &enter, send_now.as_deref());
+        // When its last Enter went, not when that was seen to work: the
+        // turn it started can end, and the agent say so, while the Enter
+        // is still being checked, and `send --wait` waits for a turn that
+        // ends after this time.
+        let entered = typed.as_ref().map_or(0, |(_, at)| *at);
+        let Some(typed) = cmux_core::handoff::delivery(typed.map(|(typed, _)| typed)) else {
             continue;
-        }
-        state.delivered.lock().unwrap().insert(id, crate::runs::now_ms());
+        };
+        // Left in its box unsubmitted, it reached no agent: not logged, as
+        // `send` logs none it typed so; `send --wait` says why.
+        let given = !matches!(typed, Typed::Unsubmitted(_));
+        state.delivered.lock().unwrap().insert(id, (entered, typed));
         let (message, emptied) = {
             let mut queues = state.queued.lock().unwrap();
             let Some(queue) = queues.get_mut(&pane) else { return };
@@ -470,7 +495,7 @@ fn deliver(app: tauri::AppHandle, pane: String) {
             (message, emptied)
         };
         crate::commands::broadcast_workspace(&app);
-        if let Some(m) = message {
+        if let Some(m) = message.filter(|_| given) {
             let from = m.from.unwrap_or_else(|| "you".into());
             crate::tasks::given(&app, cmux_protocol::TaskSource::AgentSend, from, &pane, &m.message, m.card, m.title);
         }
@@ -500,18 +525,22 @@ impl Drop for DropQueueOnPanic<'_> {
 }
 
 /// Where a message `send` queued is: still queued, `ahead` of it; typed,
-/// at `delivered` (ms since the epoch); or neither — dropped with its
-/// pane's queue.
-pub fn queued(state: &AppState, id: u64) -> (Option<usize>, Option<u64>) {
+/// when its last Enter went (ms since the epoch) and with what came of it;
+/// or neither — dropped with its pane's queue.
+pub fn queued(state: &AppState, id: u64) -> (Option<usize>, Option<(u64, Typed)>) {
     let ahead = state.queued.lock().unwrap().values().find_map(|q| q.iter().position(|m| m.id == id));
-    (ahead, state.delivered.lock().unwrap().get(&id).copied())
+    (ahead, state.delivered.lock().unwrap().get(&id).cloned())
 }
 
 /// Types a message into `pane`: `paste`, then `enter` on a write of its
 /// own once the paste has landed, the person's keys held in between
-/// (`Typing`). Every harness is typed into, agy too: its programmatic
-/// inputs (`agy -p` with stream-json, `agy acp`) run an agent of their
-/// own, headless, and cannot reach the TUI in the pane (#303).
+/// (`Typing`) — into a Codex as [`submit_to_codex`] does. Every harness is
+/// typed into, agy too: its programmatic inputs (`agy -p` with
+/// stream-json, `agy acp`) run an agent of their own, headless, and cannot
+/// reach the TUI in the pane (#303). `send_now`, the keys `--now` presses
+/// after the Enter, for a Claude Code at work. What came of it, and when
+/// its last Enter was written (ms since the epoch; when it ended, for one
+/// that got none); an error only when nothing of it could be written.
 fn type_message(
     app: &tauri::AppHandle,
     state: &AppState,
@@ -520,30 +549,88 @@ fn type_message(
     paste: &[u8],
     enter: &[u8],
     send_now: Option<&[u8]>,
-) -> Result<(), String> {
-    // Held from before the screen is read: Codex's read can take seconds,
-    // and a key pressed then would land under the paste.
-    let typing = Typing::start(state, pane);
-    let before = (harness == Some(cmux_protocol::Harness::Codex))
-        .then(|| crate::server::read_screen(app, pane, None, std::time::Duration::from_secs(2)).ok())
-        .flatten();
-    state.pty.write(pane, paste)?;
-    if let Some(before) = before {
-        // Characters, not bytes: Codex handles one key per character.
-        let chars = std::str::from_utf8(paste).map_or(paste.len(), |s| s.chars().count());
-        wait_pasted(app, pane, before, chars);
+) -> Result<(Typed, u64), String> {
+    // A Codex has no send-now keys: `--now` types into its turn as a steer.
+    if harness == Some(cmux_protocol::Harness::Codex) {
+        return submit_to_codex(app, state, pane, paste, enter);
     }
+    let typing = Typing::start(state, pane);
+    state.pty.write(pane, paste)?;
     // Enter on its own read: a TUI that gets it with the paste can take it
     // as part of the paste and leave the message unsent.
     std::thread::sleep(cmux_core::handoff::enter_delay(harness));
-    state.pty.write(pane, enter)?;
-    if let Some(keys) = send_now {
+    let entered = crate::runs::now_ms();
+    let typed = match state.pty.write(pane, enter) {
+        Ok(()) => Typed::Submitted,
+        Err(e) => Typed::Unsubmitted(format!("its Enter could not be written: {e}")),
+    };
+    if let Some(keys) = send_now.filter(|_| typed == Typed::Submitted) {
         // On a read of its own too, once the Enter has queued the message.
+        // The message is in by then: keys that cannot be written leave it
+        // for after the turn rather than make it an error, which would
+        // type it again.
         std::thread::sleep(cmux_core::handoff::enter_delay(harness));
-        state.pty.write(pane, keys)?;
+        if let Err(e) = state.pty.write(pane, keys) {
+            eprintln!("mirador: the send-now keys to {pane} could not be written: {e}");
+        }
     }
     drop(typing);
-    Ok(())
+    Ok((typed, entered))
+}
+
+/// Types `paste` into the Codex in `pane`, and presses `enter` when and as
+/// often as `cmux_core::handoff::SubmitWatch` says, from its screen and its
+/// output: once all of the message is in, and again while it stays in the
+/// box. The person's keys are held throughout, from before the screen is
+/// read: that read can take seconds, and a key pressed then would land
+/// under the paste. What came of it, and when its last Enter was written,
+/// as [`type_message`] says; an error only when the paste could not be
+/// written.
+fn submit_to_codex(app: &tauri::AppHandle, state: &AppState, pane: &str, paste: &[u8], enter: &[u8]) -> Result<(Typed, u64), String> {
+    use cmux_core::handoff::{Look, Next, SubmitWatch};
+    use std::time::{Duration, Instant};
+    let typing = Typing::start(state, pane);
+    let held = Instant::now();
+    // What its input box shows with nothing of the message in it yet.
+    let before = crate::server::read_screen(app, pane, None, Duration::from_secs(2)).ok();
+    let mut watch = SubmitWatch::new(paste, before.as_deref());
+    state.pty.write(pane, paste)?;
+    let written = Instant::now();
+    // Just before each Enter: the last is the one that submits.
+    let mut entered = None;
+    let typed = loop {
+        std::thread::sleep(Duration::from_millis(200));
+        if !state.pty.is_running(pane) {
+            break Typed::Unsubmitted("its terminal ended".into());
+        }
+        let screen = crate::server::read_screen(app, pane, None, Duration::from_secs(1)).ok();
+        let output = state.pty.output(pane);
+        let look = Look {
+            at: written.elapsed(),
+            quiet: output.and_then(|o| o.last).filter(|t| *t > written).map(|t| t.elapsed()),
+            paused: output.is_some_and(|o| o.paused),
+            screen: screen.as_deref(),
+        };
+        match watch.next(look) {
+            Next::Wait => {}
+            Next::Enter => {
+                entered = Some(crate::runs::now_ms());
+                if let Err(e) = state.pty.write(pane, enter) {
+                    break Typed::Unsubmitted(format!("its Enter could not be written: {e}"));
+                }
+            }
+            Next::Done(typed) => break typed,
+        }
+    };
+    drop(typing);
+    let chars = std::str::from_utf8(paste).map_or(paste.len(), |s| s.chars().count());
+    eprintln!(
+        "mirador: {chars} characters to the Codex in {pane}: {typed:?} after {:.1}s, {} Enter(s), the person's keys held {:.1}s",
+        written.elapsed().as_secs_f32(),
+        watch.enters(),
+        held.elapsed().as_secs_f32()
+    );
+    Ok((typed, entered.unwrap_or_else(crate::runs::now_ms)))
 }
 
 /// Holds the person's keystrokes to `pane` while a message is typed into
@@ -569,30 +656,6 @@ impl Drop for Typing<'_> {
         let kept = hold.release(&self.pane);
         if !kept.is_empty() {
             let _ = self.state.pty.write(&self.pane, &kept);
-        }
-    }
-}
-
-/// Reads `pane`'s screen until the paste of `chars` characters written
-/// after `before` was read shows there (`cmux_core::handoff::PasteWatch`,
-/// which says why). A screen that cannot be read, or a Codex that never
-/// shows the paste, must not hang the send, so this returns anyway once
-/// the read fails or the budget runs out, and the Enter goes as it would
-/// have. The budget grows with the paste (`cmux_core::handoff::paste_wait`,
-/// beside the measurement it comes from).
-fn wait_pasted(app: &tauri::AppHandle, pane: &str, before: String, chars: usize) {
-    use std::time::{Duration, Instant};
-    let deadline = Instant::now() + cmux_core::handoff::paste_wait(chars);
-    let mut watch = cmux_core::handoff::PasteWatch::new(before);
-    loop {
-        std::thread::sleep(Duration::from_millis(150));
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return;
-        }
-        let Ok(screen) = crate::server::read_screen(app, pane, None, left) else { return };
-        if watch.landed(&screen) {
-            return;
         }
     }
 }

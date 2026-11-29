@@ -249,23 +249,35 @@ pub fn task_add(
 
 /// Sends the card written by hand `card` to the agent in `pane_id` as its
 /// next prompt, as `agent send --card` does — refused for an agent waiting
-/// on a person — and puts the card in Doing.
+/// on a person — and puts the card in Doing. Off the main thread: a send
+/// to a Codex watches its screen until the message goes, and the screen is
+/// read through the window.
 #[tauri::command]
-pub fn task_send(app: AppHandle, state: State<'_, AppState>, card: String, pane_id: String) -> Result<String, String> {
-    let card = written(&state, &card)?;
-    send_card(&app, &card, &pane_id)
+pub async fn task_send(app: AppHandle, card: String, pane_id: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let card = written(&app.state::<AppState>(), &card)?;
+        send_card(&app, &card, &pane_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Sends the agent in `pane_id` its next task: its own first To do card,
-/// else the first in its tab that is no one's (`tasks::next_task`).
+/// else the first in its tab that is no one's (`tasks::next_task`). Off
+/// the main thread, as `task_send`.
 #[tauri::command]
-pub fn send_next_task(app: AppHandle, state: State<'_, AppState>, pane_id: String) -> Result<String, String> {
-    let tab = tab_of(&state, Some(pane_id.clone()))?;
-    let cards = cmux_core::tasks::cards(&events(&state));
-    let card = cmux_core::tasks::next_task(&cards, &pane_id, Some(&tab))
-        .cloned()
-        .ok_or("no card in To do for this agent, or for no one in its tab")?;
-    send_card(&app, &card, &pane_id)
+pub async fn send_next_task(app: AppHandle, pane_id: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let tab = tab_of(&state, Some(pane_id.clone()))?;
+        let cards = cmux_core::tasks::cards(&events(&state));
+        let card = cmux_core::tasks::next_task(&cards, &pane_id, Some(&tab))
+            .cloned()
+            .ok_or("no card in To do for this agent, or for no one in its tab")?;
+        send_card(&app, &card, &pane_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Types `card`'s title, and its description when it has one, into the

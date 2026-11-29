@@ -632,7 +632,12 @@ enum AgentAction {
     /// a role's — or `<team>/<name>` for an agent of another tab's running
     /// team, or a pane id. It says who it is from when this pane is an
     /// agent. Refused for a pane running no agent, and for an agent
-    /// waiting on a person (a permission prompt) unless --force.
+    /// waiting on a person (a permission prompt) unless --force. Exits 0
+    /// once sent, 1 when refused or typed but not submitted, 4 when Enter
+    /// was pressed but the screen could not be read to see the message go
+    /// (a Codex) — not waited on, even with --wait; with --wait, then as
+    /// `agent wait`. A message queued behind the person's draft exits so
+    /// once it has gone in, with --wait.
     Send {
         to: String,
         // Not trailing_var_arg: `--card`, `--wait` after the message are
@@ -1315,8 +1320,16 @@ fn run(cli: Cli) -> Result<(), String> {
                     title,
                 })?;
                 let queued = resp.data.as_ref().map(|d| d["queued"].clone()).filter(|q| q.is_object());
-                if !resp.ok || (!wait && (cli.json || queued.is_none())) {
-                    return render(resp, cli.json, false, None);
+                // Typed and Enter pressed, but not seen to go (a Codex whose
+                // screen could not be read): said on stderr, with a code of
+                // its own, and not waited on — it may never have started.
+                let unconfirmed = resp.data.as_ref().is_some_and(|d| d["outcome"] == "unconfirmed");
+                if !resp.ok || unconfirmed || (!wait && (cli.json || queued.is_none())) {
+                    render(resp, cli.json, false, None)?;
+                    if unconfirmed {
+                        std::process::exit(UNCONFIRMED);
+                    }
+                    return Ok(());
                 }
                 if let Some(q) = &queued {
                     println!("queued for {to}: {}", q["why"].as_str().unwrap_or_default());
@@ -2283,19 +2296,31 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Polls `pane`'s agent until it has worked and stopped since `started`,
-/// then exits with what happened: 0 idle, 2 needs a person, 3 exited, 124
-/// timed out.
+/// What `agent send` exits with when Enter was pressed but the
+/// recipient's screen could not be read to see the message go: a code
+/// `agent wait` does not use.
+const UNCONFIRMED: i32 = 4;
+
 /// Waits for a message `agent send` queued for `name` to be typed, and
-/// says when (ms since the epoch). Exits as `agent_wait` does: 3 when it
-/// was dropped with its pane's queue — the pane closed, or its agent
-/// gone — and 124, saying it is still queued, at `deadline`.
+/// says when (ms since the epoch). Typed but not seen to go, it exits 4,
+/// and not submitted it is an error, as a message typed at once would be.
+/// Exits as `agent_wait` does: 3 when it was dropped with its pane's
+/// queue — the pane closed, or its agent gone — and 124, saying it is
+/// still queued, at `deadline`.
 fn wait_delivered(name: &str, id: u64, deadline: std::time::Instant, timeout: u64) -> Result<u64, String> {
     loop {
         let resp = send_request(Request::AgentQueued { message_id: id })?;
         let data = resp.data.unwrap_or_default();
         if let Some(at) = data["deliveredMs"].as_u64() {
-            return Ok(at);
+            let note = data["note"].as_str().unwrap_or_default();
+            return match data["outcome"].as_str() {
+                Some("unconfirmed") => {
+                    eprintln!("mira: {name}: {note}");
+                    std::process::exit(UNCONFIRMED);
+                }
+                Some("unsubmitted") => Err(format!("{name}: {note}")),
+                _ => Ok(at),
+            };
         }
         if data["ahead"].is_null() {
             eprintln!("{name} is gone: the message was dropped before it went in");
@@ -2309,6 +2334,9 @@ fn wait_delivered(name: &str, id: u64, deadline: std::time::Instant, timeout: u6
     }
 }
 
+/// Polls `pane`'s agent until it has worked and stopped since `started`,
+/// then exits with what happened: 0 idle, 2 needs a person, 3 exited, 124
+/// timed out.
 fn agent_wait(name: &str, pane: &str, started: u64, timeout: u64) -> Result<(), String> {
     use cmux_core::handoff::{Wait, WaitEnd};
     let mut wait = Wait { started_ms: started, seen_working: false };

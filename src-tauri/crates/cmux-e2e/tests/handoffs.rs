@@ -777,8 +777,10 @@ fn a_message_waits_for_codexs_turn_to_end() {
             let got = sb.wait_for("the job, then the message", LONG, || Some(texts()).filter(|t| t.len() >= 2));
             assert_eq!(got.len(), 2, "{got:?}");
             assert!(got[1].ends_with("after your job"), "{got:?}");
-            // Typed once the turn was over, by the queue.
-            assert!(sb.call(Request::AgentQueued { message_id: id })["deliveredMs"].as_u64().is_some());
+            // Typed once the turn was over, by the queue. Its delivery is
+            // published once its Enter has been checked, which can end after
+            // the fake took the message.
+            sb.wait_for("its delivery", LONG, || sb.call(Request::AgentQueued { message_id: id })["deliveredMs"].as_u64());
         } else {
             // Typed at once: the fake reads it once its turn is over.
             assert!(sent.get("queued").is_none(), "Claude Code at work: {sent}");
