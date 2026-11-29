@@ -321,6 +321,15 @@ enum Command {
         /// Its session (a Codex's thread), when the harness says.
         #[arg(long)]
         session: Option<String>,
+        /// The model it runs on, when the harness says.
+        #[arg(long)]
+        model: Option<String>,
+        /// The size of its context, in tokens, when the harness says.
+        #[arg(long)]
+        context_tokens: Option<u64>,
+        /// How large its context can grow, when the harness says.
+        #[arg(long)]
+        context_window: Option<u64>,
     },
     /// Codex notify handler (given to every Codex Mirador starts): reports
     /// the turn's end for the pane, its thread with it, after starting the
@@ -1695,9 +1704,10 @@ fn run(cli: Cli) -> Result<(), String> {
             }
         }
         Command::ClaudeHook { event } => return claude_hook(&event),
-        Command::AgentHook { agent, event, session } => {
+        Command::AgentHook { agent, event, session, model, context_tokens, context_window } => {
             if let Some(harness) = cmux_core::agents::hook_harness(&agent) {
-                agent_hook(harness, &event, session, None);
+                let report = Report { model, context_tokens, context_window, ..Report::default() };
+                agent_hook(harness, &event, session, report);
             }
             return Ok(());
         }
@@ -3380,6 +3390,9 @@ fn claude_hook(event: &str) -> Result<(), String> {
             transcript_path: payload["transcript_path"].as_str().map(String::from),
             notification_type: payload["notification_type"].as_str().map(String::from),
             message: payload["message"].as_str().map(String::from),
+            model: None,
+            context_tokens: None,
+            context_window: None,
         });
     }
 
@@ -3416,6 +3429,17 @@ fn claude_hook(event: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// What a harness's hook says besides its event and session, each part
+/// only when it says it.
+#[derive(Default)]
+struct Report {
+    /// A Codex's last reply.
+    message: Option<String>,
+    model: Option<String>,
+    context_tokens: Option<u64>,
+    context_window: Option<u64>,
+}
+
 /// Reports a hook event of a harness other than Claude Code, as
 /// [`claude_hook`] does Claude Code's: its session and status to the app,
 /// and for a turn's end or a call for the person, a notification. Never
@@ -3426,7 +3450,8 @@ fn claude_hook(event: &str) -> Result<(), String> {
 /// installed for every run (Codex's notify in its config, Pi's extension),
 /// and a `Notify` with no pane goes to the focused one, which would light
 /// the wrong tab for an agent in another terminal.
-fn agent_hook(harness: cmux_protocol::Harness, event: &str, session_id: Option<String>, message: Option<String>) {
+fn agent_hook(harness: cmux_protocol::Harness, event: &str, session_id: Option<String>, report: Report) {
+    let Report { message, model, context_tokens, context_window } = report;
     let Some(pane) = own_pane() else { return };
     let (pane, tty) = (Some(pane), own_tty());
     let _ = send_request(Request::AgentSession {
@@ -3439,6 +3464,9 @@ fn agent_hook(harness: cmux_protocol::Harness, event: &str, session_id: Option<S
         transcript_path: None,
         notification_type: None,
         message,
+        model,
+        context_tokens,
+        context_window,
     });
     let body = match event {
         "stop" => "finished responding",
@@ -3474,7 +3502,8 @@ fn codex_notify(args: &[String]) {
     // The turn's last reply rides along as the message, for a Telegram
     // bridge to pass on: a stop's status ignores it.
     let message = cmux_core::codex_trail::notify_last_message(payload);
-    agent_hook(cmux_protocol::Harness::Codex, "stop", cmux_core::codex_trail::notify_thread(payload), message);
+    let report = Report { message, ..Report::default() };
+    agent_hook(cmux_protocol::Harness::Codex, "stop", cmux_core::codex_trail::notify_thread(payload), report);
 }
 
 /// The bot token for `telegram connect`: MIRA_TELEGRAM_TOKEN, else one

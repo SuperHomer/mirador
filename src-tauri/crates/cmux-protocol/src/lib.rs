@@ -578,6 +578,15 @@ pub enum Request {
         /// A Notification hook's message.
         #[serde(default)]
         message: Option<String>,
+        /// The model it runs on, from a harness that says (Pi's extension).
+        #[serde(default)]
+        model: Option<String>,
+        /// The size of its context, in tokens, and how large that can
+        /// grow, from a harness that says; absent when it does not know.
+        #[serde(default)]
+        context_tokens: Option<u64>,
+        #[serde(default)]
+        context_window: Option<u64>,
     },
     /// Starts an agent in a new pane (a split of the calling pane, or a new
     /// tab): plain Claude Code, or a role's harness, model and prompt.

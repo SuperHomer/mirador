@@ -86,8 +86,16 @@ pub struct PaneMeta {
     /// Busy or idle, as that file says: the status of an agent whose hooks
     /// have not reported one (or are not installed).
     pub agent_session_status: Option<cmux_protocol::AgentStatus>,
-    /// The `--model` the poller saw the pane's agent started with.
+    /// The model the pane's agent runs on: the `--model` the poller saw it
+    /// started with, until its own reports (Pi's extension) say which —
+    /// those know of a model changed after the start, which no command
+    /// line shows.
     pub agent_model: Option<String>,
+    /// The size of its context, and how large that can grow, as its own
+    /// reports last gave them; kept until the next report that has them.
+    /// Not persisted: the next report says again.
+    pub agent_context_tokens: Option<u64>,
+    pub agent_context_window: Option<u64>,
     /// Its role's effort, when the role sets one.
     pub agent_effort: Option<String>,
     /// What the agent's hooks last said it is doing (not persisted: a
@@ -257,6 +265,8 @@ impl PaneMeta {
         self.agent_name = None;
         self.agent_session_status = None;
         self.agent_model = None;
+        self.agent_context_tokens = None;
+        self.agent_context_window = None;
         self.agent_effort = None;
         self.agent_status = None;
         self.agent_message = None;
@@ -308,16 +318,38 @@ impl PaneMeta {
             self.agent_harness = Some(run.harness);
             changed = true;
         }
+        // The model it was started on; a role's is already there, and
+        // agrees. Only for a process not seen before: one the same process
+        // reported since (a Pi's `/model`) is newer than its command line.
+        let started = self.agent_pid != Some(run.pid);
         self.agent_live = true;
         self.agent_started_at = None;
         self.agent_pid = Some(run.pid);
-        // The model it was started on; a role's is already there, and agrees.
-        let model = crate::agents::model_flag(&run.args);
+        let model = crate::agents::model_flag(&run.args).filter(|_| started);
         if model.is_some() && self.agent_model != model {
             self.agent_model = model;
             changed = true;
         }
         changed
+    }
+
+    /// Takes what an agent's own report says of its model and context, and
+    /// says whether anything changed. A figure the report does not have
+    /// leaves the last one: a Pi just compacted does not know its context
+    /// until its next reply, and an older extension sends none at all.
+    pub fn apply_agent_report(
+        &mut self,
+        model: Option<String>,
+        context_tokens: Option<u64>,
+        context_window: Option<u64>,
+    ) -> bool {
+        let before = (self.agent_model.clone(), self.agent_context_tokens, self.agent_context_window);
+        if model.is_some() {
+            self.agent_model = model;
+        }
+        self.agent_context_tokens = context_tokens.or(self.agent_context_tokens);
+        self.agent_context_window = context_window.or(self.agent_context_window);
+        before != (self.agent_model.clone(), self.agent_context_tokens, self.agent_context_window)
     }
 
     /// Takes the name and status from the Claude Code session file found
@@ -1312,6 +1344,37 @@ mod tests {
         assert!(m.observe_agent(None, true));
         assert!(!m.is_agent());
         assert_eq!(m.agent_model, None);
+    }
+
+    #[test]
+    fn an_agent_s_report_sets_its_model_and_context_and_keeps_what_it_lacks() {
+        use cmux_protocol::Harness;
+        let mut m = PaneMeta::default();
+        m.observe_agent(Some(&running(Harness::Pi, "pi --model sonnet")), true);
+        assert_eq!(m.agent_model.as_deref(), Some("sonnet"));
+
+        assert!(m.apply_agent_report(Some("gpt-6-luna".into()), Some(12_000), Some(400_000)));
+        assert_eq!(m.agent_model.as_deref(), Some("gpt-6-luna"));
+        assert_eq!((m.agent_context_tokens, m.agent_context_window), (Some(12_000), Some(400_000)));
+        // Seen again, the same process: its command line is older news.
+        assert!(!m.observe_agent(Some(&running(Harness::Pi, "pi --model sonnet")), true));
+        assert_eq!(m.agent_model.as_deref(), Some("gpt-6-luna"));
+
+        // A report without them (just compacted, an older extension).
+        assert!(!m.apply_agent_report(None, None, None));
+        assert_eq!(m.agent_model.as_deref(), Some("gpt-6-luna"));
+        assert_eq!((m.agent_context_tokens, m.agent_context_window), (Some(12_000), Some(400_000)));
+        assert!(m.apply_agent_report(None, Some(30_000), None));
+        assert_eq!((m.agent_context_tokens, m.agent_context_window), (Some(30_000), Some(400_000)));
+
+        // A new process goes by its own command line again.
+        let mut again = running(Harness::Pi, "pi --model sonnet");
+        again.pid += 1;
+        assert!(m.observe_agent(Some(&again), true));
+        assert_eq!(m.agent_model.as_deref(), Some("sonnet"));
+        // Gone with the agent.
+        m.clear_agent();
+        assert_eq!((m.agent_context_tokens, m.agent_context_window), (None, None));
     }
 
     #[test]
