@@ -302,6 +302,49 @@ impl PaneMeta {
         self.agent_config_dir.as_deref().filter(|_| self.remote_host.is_none())
     }
 
+    /// Forgets a Claude Code conversation that is gone, as its exit would,
+    /// so a restore does not type its resume: Claude Code answers that with
+    /// "No conversation found" and exits with no `SessionEnd`, so the line
+    /// came back on every launch. Gone is a `claude-fg` session with no
+    /// transcript at `projects/*/<session>.jsonl` in the config directory
+    /// the typed resume would read: the recorded one, which the resume sets
+    /// again; else `inherited`, the `CLAUDE_CONFIG_DIR` the pane's shell
+    /// inherits from the app, when it is not empty; else `home_claude`
+    /// (`~/.claude`). A relative one is the pane's: its shell starts in the
+    /// pane's `cwd`, and without one still there the session is kept.
+    /// Forgetting cannot be undone, so it takes the transcript surely
+    /// absent (`find_transcript`); any doubt keeps the session. A remote
+    /// pane's transcripts are on the remote, and any other session is left
+    /// as it is. An id a restore would refuse is never made a path. Says
+    /// whether it forgot.
+    pub fn forget_gone_conversation(&mut self, inherited: Option<&str>, home_claude: Option<&std::path::Path>) -> bool {
+        use std::path::Path;
+        if self.remote_host.is_some() {
+            return false;
+        }
+        let session = self.agent_session.as_deref().and_then(|s| s.strip_prefix("claude-fg:"));
+        let Some(transcript) = session.filter(|s| crate::agents::is_safe_id(s)).map(|s| format!("{s}.jsonl")) else {
+            return false;
+        };
+        let configured = self.agent_config_dir.as_deref().or(inherited.filter(|d| !d.is_empty())).map(Path::new);
+        let dir = match configured {
+            Some(dir) if dir.is_relative() => match self.cwd.as_deref().map(Path::new).filter(|cwd| cwd.is_dir()) {
+                Some(cwd) => cwd.join(dir),
+                None => return false,
+            },
+            Some(dir) => dir.to_path_buf(),
+            None => match home_claude {
+                Some(home) => home.to_path_buf(),
+                None => return false,
+            },
+        };
+        if find_transcript(&dir.join("projects"), &transcript, |path| std::fs::metadata(path)) != Transcript::Absent {
+            return false;
+        }
+        self.clear_agent();
+        true
+    }
+
     /// Applies what the process table shows on the pane's terminal now —
     /// `running` is its agent, if any — and says whether anything a
     /// snapshot shows changed. `auto_resume` is
@@ -464,6 +507,52 @@ impl PaneMeta {
     pub fn status(&self) -> Option<cmux_protocol::AgentStatus> {
         self.agent_status.or(self.agent_session_status)
     }
+}
+
+/// What a look for a conversation's transcript found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Transcript {
+    Found,
+    /// Surely not there: no `projects`, or every project folder read and
+    /// none holds it.
+    Absent,
+    /// Could not be told: something could not be read, or the transcript's
+    /// name is there but is not a plain file.
+    Unknown,
+}
+
+/// Looks for `file` in each folder in `projects`, one level down and no
+/// deeper, as Claude Code keeps a conversation (`projects/<project>/<id>.jsonl`).
+/// A plain file among the folders is skipped. `stat` is
+/// `std::fs::metadata`, a parameter so a test can make a path unreadable.
+fn find_transcript(
+    projects: &std::path::Path,
+    file: &str,
+    stat: impl Fn(&std::path::Path) -> std::io::Result<std::fs::Metadata>,
+) -> Transcript {
+    use std::io::ErrorKind::NotFound;
+    let entries = match std::fs::read_dir(projects) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == NotFound => return Transcript::Absent,
+        Err(_) => return Transcript::Unknown,
+    };
+    for entry in entries {
+        let Ok(entry) = entry else { return Transcript::Unknown };
+        let project = entry.path();
+        match stat(&project) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => continue,
+            Err(e) if e.kind() == NotFound => continue,
+            Err(_) => return Transcript::Unknown,
+        }
+        match stat(&project.join(file)) {
+            Ok(meta) if meta.is_file() => return Transcript::Found,
+            Ok(_) => return Transcript::Unknown,
+            Err(e) if e.kind() == NotFound => {}
+            Err(_) => return Transcript::Unknown,
+        }
+    }
+    Transcript::Absent
 }
 
 #[derive(Debug)]
@@ -1542,6 +1631,187 @@ mod tests {
         assert_eq!(remote.local_config_dir(), None);
         assert_eq!(remote.agent_config_dir.as_deref(), Some(dir.as_str()), "still recorded");
         assert_eq!(PaneMeta::default().local_config_dir(), None);
+    }
+
+    /// A config directory of its own for one test, holding the transcripts
+    /// named, as Claude Code keeps them: `projects/<project>/<id>.jsonl`.
+    fn claude_config(name: &str, transcripts: &[&str]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("mira-gone-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (n, id) in transcripts.iter().enumerate() {
+            let project = dir.join("projects").join(format!("C--work-p{n}"));
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::write(project.join(format!("{id}.jsonl")), "{}\n").unwrap();
+        }
+        dir
+    }
+
+    fn claude_pane(session: &str, config_dir: Option<&std::path::Path>) -> PaneMeta {
+        PaneMeta {
+            agent_session: Some(session.into()),
+            agent_config_dir: config_dir.map(|d| d.to_string_lossy().into_owned()),
+            agent_role: Some("reviewer".into()),
+            ..Default::default()
+        }
+    }
+
+    /// What a restore types into the pane, after the gone check.
+    fn typed_after(m: &mut PaneMeta, inherited: Option<&str>, home_claude: &std::path::Path) -> Option<String> {
+        m.forget_gone_conversation(inherited, Some(home_claude));
+        let flags = crate::agents::ResumeFlags::default();
+        crate::agents::restore_pane(None, m.remote_host.is_some(), m.agent_session.as_deref(), flags, false).startup_input
+    }
+
+    /// A conversation Claude Code still keeps is resumed; one it does not
+    /// is forgotten as an exit would be, role and all, and the pane comes
+    /// back a plain shell rather than typing a resume Claude refuses.
+    #[test]
+    fn a_claude_conversation_is_resumed_only_while_its_transcript_exists() {
+        let home = claude_config("default", &["s1"]);
+        let mut kept = claude_pane("claude-fg:s1", None);
+        assert_eq!(typed_after(&mut kept, None, &home).as_deref(), Some("claude --resume s1"));
+        assert_eq!(kept.agent_role.as_deref(), Some("reviewer"));
+
+        let mut gone = claude_pane("claude-fg:s9", None);
+        assert_eq!(typed_after(&mut gone, None, &home), None);
+        assert!(!gone.is_agent());
+        assert_eq!((gone.agent_session, gone.agent_role), (None, None));
+
+        // A config directory with no `projects` keeps no conversation.
+        let mut empty = claude_pane("claude-fg:s1", None);
+        assert!(empty.forget_gone_conversation(None, Some(&claude_config("empty", &[]))));
+        // One that cannot be read proves nothing: here it is a file.
+        let unreadable = claude_config("unreadable", &[]);
+        std::fs::write(unreadable.join("projects"), "").unwrap();
+        assert!(!claude_pane("claude-fg:s1", None).forget_gone_conversation(None, Some(&unreadable)));
+        // Nowhere to look, no home: kept.
+        assert!(!claude_pane("claude-fg:s1", None).forget_gone_conversation(None, None));
+    }
+
+    /// A session recorded with its own config directory is looked for
+    /// there, never in `~/.claude`.
+    #[test]
+    fn a_recorded_config_dir_is_searched_instead_of_the_default() {
+        let home = claude_config("home", &["s1"]);
+        let miro = claude_config("miro", &["s2"]);
+        let mut there = claude_pane("claude-fg:s2", Some(&miro));
+        assert!(!there.forget_gone_conversation(None, Some(&home)));
+        assert_eq!(there.agent_session.as_deref(), Some("claude-fg:s2"));
+        let mut only_in_the_default = claude_pane("claude-fg:s1", Some(&miro));
+        assert!(only_in_the_default.forget_gone_conversation(None, Some(&home)));
+        assert_eq!((only_in_the_default.agent_session, only_in_the_default.agent_config_dir), (None, None));
+    }
+
+    /// With none recorded, the typed resume runs under the
+    /// `CLAUDE_CONFIG_DIR` the pane's shell inherits, so that is where its
+    /// conversation is looked for: not in `~/.claude`, and an empty one is
+    /// none. A recorded directory still comes first, as the resume sets it.
+    #[test]
+    fn an_inherited_config_dir_is_searched_when_none_is_recorded() {
+        let home = claude_config("inherit-home", &["s1"]);
+        let inherited = claude_config("inherited", &["s2"]);
+        let inherited = inherited.to_string_lossy();
+        let mut resumed = claude_pane("claude-fg:s2", None);
+        assert_eq!(typed_after(&mut resumed, Some(&inherited), &home).as_deref(), Some("claude --resume s2"));
+        assert_eq!(resumed.agent_role.as_deref(), Some("reviewer"));
+
+        let mut only_in_home = claude_pane("claude-fg:s1", None);
+        assert_eq!(typed_after(&mut only_in_home, Some(&inherited), &home), None, "the resume would not read ~/.claude");
+        let mut empty = claude_pane("claude-fg:s1", None);
+        assert_eq!(typed_after(&mut empty, Some(""), &home).as_deref(), Some("claude --resume s1"));
+
+        let miro = claude_config("inherit-miro", &["s3"]);
+        assert!(!claude_pane("claude-fg:s3", Some(&miro)).forget_gone_conversation(Some(&inherited), Some(&home)));
+        assert!(claude_pane("claude-fg:s2", Some(&miro)).forget_gone_conversation(Some(&inherited), Some(&home)));
+    }
+
+    /// Forgetting cannot be undone, so only a transcript surely absent
+    /// forgets: below `projects`, a transcript's name that is a folder
+    /// keeps the session, and a stray file among the project folders is
+    /// passed over.
+    #[test]
+    fn only_a_surely_absent_transcript_forgets() {
+        let home = claude_config("doubt", &["other"]);
+        std::fs::write(home.join("projects").join("notes.txt"), "").unwrap();
+        // A stray file is skipped: forgotten, as no folder holds s1.
+        assert!(claude_pane("claude-fg:s1", None).forget_gone_conversation(None, Some(&home)));
+        // And a folder beside it is still read.
+        std::fs::write(home.join("projects").join("C--work-p0").join("s2.jsonl"), "{}\n").unwrap();
+        assert!(!claude_pane("claude-fg:s2", None).forget_gone_conversation(None, Some(&home)));
+        // `s3.jsonl` there, but a folder, not a transcript: kept.
+        std::fs::create_dir_all(home.join("projects").join("C--work-p0").join("s3.jsonl")).unwrap();
+        let mut odd = claude_pane("claude-fg:s3", None);
+        assert!(!odd.forget_gone_conversation(None, Some(&home)));
+        assert_eq!(odd.agent_session.as_deref(), Some("claude-fg:s3"));
+    }
+
+    /// A project folder that cannot be read leaves the transcript unknown,
+    /// never absent. Windows offers no cheap way to make one unreadable, so
+    /// the read error is given through `find_transcript`'s `stat`.
+    #[test]
+    fn an_unreadable_project_folder_leaves_the_transcript_unknown() {
+        let home = claude_config("unreadable-child", &["s1"]);
+        let projects = home.join("projects");
+        std::fs::create_dir_all(projects.join("C--locked")).unwrap();
+        let locked = projects.join("C--locked");
+        let readable = |path: &std::path::Path| std::fs::metadata(path);
+        let stat = |path: &std::path::Path| {
+            if path.starts_with(&locked) {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            } else {
+                std::fs::metadata(path)
+            }
+        };
+        assert_eq!(find_transcript(&projects, "s9.jsonl", stat), Transcript::Unknown);
+        // The same folders, all readable: surely absent; and found.
+        assert_eq!(find_transcript(&projects, "s9.jsonl", readable), Transcript::Absent);
+        assert_eq!(find_transcript(&projects, "s1.jsonl", readable), Transcript::Found);
+        // No `projects` at all: absent.
+        assert_eq!(find_transcript(&projects.join("none"), "s1.jsonl", readable), Transcript::Absent);
+    }
+
+    /// A relative config directory, recorded or inherited, is where the
+    /// pane's shell starts: its `cwd`, not the app's. With no such folder
+    /// to go by, the session is kept.
+    #[test]
+    fn a_relative_config_dir_is_found_from_the_panes_cwd() {
+        let pane_cwd = claude_config("pane-cwd", &[]);
+        let config = pane_cwd.join("relative-config").join("projects").join("C--work");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("s1.jsonl"), "{}\n").unwrap();
+        let home = claude_config("relative-home", &[]);
+        let relative = std::path::Path::new("relative-config");
+        let in_cwd = |m: PaneMeta| PaneMeta { cwd: Some(pane_cwd.to_string_lossy().into_owned()), ..m };
+
+        let mut recorded = in_cwd(claude_pane("claude-fg:s1", Some(relative)));
+        assert_eq!(typed_after(&mut recorded, None, &home).as_deref(), Some("claude --resume s1"));
+        let mut inherited = in_cwd(claude_pane("claude-fg:s1", None));
+        assert_eq!(typed_after(&mut inherited, Some("relative-config"), &home).as_deref(), Some("claude --resume s1"));
+        // Looked for there, and so a conversation not there is gone.
+        assert!(in_cwd(claude_pane("claude-fg:s9", Some(relative))).forget_gone_conversation(None, Some(&home)));
+
+        // No cwd, or one that is no longer a folder: kept.
+        assert!(!claude_pane("claude-fg:s9", Some(relative)).forget_gone_conversation(None, Some(&home)));
+        let mut moved = PaneMeta { cwd: Some(pane_cwd.join("gone").to_string_lossy().into_owned()), ..claude_pane("claude-fg:s9", None) };
+        assert!(!moved.forget_gone_conversation(Some("relative-config"), Some(&home)));
+    }
+
+    /// A remote pane's transcripts are on the remote, and only a Claude
+    /// Code in the pane is looked for: a daemon job, another harness's
+    /// session, an older version's record and an id a restore would
+    /// refuse are left as they are.
+    #[test]
+    fn only_a_local_claude_conversation_is_looked_for() {
+        let home = claude_config("others", &[]);
+        let mut remote = PaneMeta { remote_host: Some("devbox".into()), ..claude_pane("claude-fg:s9", None) };
+        assert!(!remote.forget_gone_conversation(None, Some(&home)));
+        assert_eq!(remote.agent_session.as_deref(), Some("claude-fg:s9"));
+        for session in ["claude-bg:job9", "codex:t1", "pi:a1", "opencode:ses_a1", "claude:s9", "claude-fg:a;b"] {
+            let mut m = claude_pane(session, None);
+            assert!(!m.forget_gone_conversation(None, Some(&home)), "{session}");
+            assert_eq!(m.agent_session.as_deref(), Some(session), "{session}");
+        }
     }
 
     #[test]

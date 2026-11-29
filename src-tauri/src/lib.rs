@@ -301,6 +301,18 @@ pub fn run() {
             m.startup_input = None;
         }
     }
+    // A Claude Code conversation that is gone is forgotten, as its exit
+    // would be, and the pane comes back a plain shell: Claude Code refuses
+    // its resume without a `SessionEnd`, so it was typed in on every launch.
+    // Not a held pane's, whose Claude is still running. A pane's shell
+    // inherits this process's CLAUDE_CONFIG_DIR, and so does its resume.
+    let inherited = std::env::var("CLAUDE_CONFIG_DIR").ok();
+    let claude_dir = cmux_core::claude_integration::claude_dir();
+    for (id, m) in meta.iter_mut() {
+        if !held_at_launch.contains(id) && m.forget_gone_conversation(inherited.as_deref(), claude_dir.as_deref()) {
+            m.startup_input = None;
+        }
+    }
     // A role that starts something other than Claude Code, with no Codex
     // thread recorded, has no session to resume. Held, its agent is still
     // running, and is that harness from the start; otherwise the role no
