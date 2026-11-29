@@ -418,6 +418,9 @@ export interface TranscriptSummary {
   tasks: TaskProgress | null;
   startedMs: number | null;
   lastMs: number | null;
+  /** Only the model and context the agent itself reported (a Pi, an OpenCode): its
+   *  tokens, tool calls and times were never counted, so are not shown. */
+  contextOnly: boolean;
 }
 
 /** How a harness is signed in (`cmux_protocol::Login`). */

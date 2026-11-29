@@ -836,6 +836,57 @@ fn a_pi_started_by_hand_reports_its_turns_through_the_extension() {
     assert_eq!(saved, id);
 }
 
+/// A Pi agent reports its model and context through the extension `mira
+/// hooks setup` installs, and `agent activity` gives them: Pi's own
+/// figures, with the totals it does not count marked as not counted.
+#[test]
+fn a_pi_agent_reports_its_model_and_context() {
+    let Some(mut sb) = local("lmpictx", &["pi"]) else { return };
+    let (code, out, err) = sb.mira(None, &["hooks", "setup"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("installed the Pi extension"), "{out}");
+    sb.write(".mirador/roles/builder.md", "---\nharness: pi\nmodel: local/qwen\n---\nAnswer briefly.\n");
+    sb.launch();
+    let first = sb.first_pane();
+    let pane = start(&sb, "builder", &first);
+    ready(&sb, &pane, "Pi", pi_up);
+    send(&sb, &first, &pane, "Say hello.");
+    let session = sb.wait_for("Pi's context in its activity", LONG, || {
+        let activity = sb.request(Request::AgentActivity { pane_id: Some(pane.clone()) }).ok()?;
+        let session = activity["session"].clone();
+        (session["context"].as_u64() > Some(0)).then_some(session)
+    });
+    assert_eq!(session["model"], "qwen", "{session}");
+    assert!(session["contextWindow"].as_u64() > Some(0), "{session}");
+    assert_eq!(session["contextOnly"], true, "{session}");
+    assert_eq!(agent(&sb, &pane)["hasActivity"], true);
+}
+
+/// An OpenCode agent reports its model and context through the plugin
+/// `mira hooks setup` installs, as a Pi does through its extension.
+#[test]
+fn an_opencode_agent_reports_its_model_and_context() {
+    let Some(mut sb) = local("lmocctx", &["opencode"]) else { return };
+    let (code, out, err) = sb.mira(None, &["hooks", "setup"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("installed the OpenCode plugin"), "{out}");
+    sb.write(".mirador/roles/helper.md", "---\nharness: opencode\nmodel: local/qwen\n---\nAnswer briefly.\n");
+    sb.launch();
+    let first = sb.first_pane();
+    let pane = start(&sb, "helper", &first);
+    ready(&sb, &pane, "OpenCode", opencode_up);
+    send(&sb, &first, &pane, "Say hello.");
+    let session = sb.wait_for("OpenCode's context in its activity", LONG, || {
+        let activity = sb.request(Request::AgentActivity { pane_id: Some(pane.clone()) }).ok()?;
+        let session = activity["session"].clone();
+        (session["context"].as_u64() > Some(0)).then_some(session)
+    });
+    assert_eq!(session["model"], "qwen", "{session}");
+    assert!(session["contextWindow"].as_u64() > Some(0), "{session}");
+    assert_eq!(session["contextOnly"], true, "{session}");
+    assert_eq!(agent(&sb, &pane)["hasActivity"], true);
+}
+
 /// OpenCode's TUIs share a server — by default the per-user background
 /// service, which a plugin there sees with the environment of whichever
 /// pane started it. Here one `opencode serve` in a pane of its own, and two

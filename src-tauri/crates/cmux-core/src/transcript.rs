@@ -255,6 +255,7 @@ impl Stats {
             tasks: self.progress(),
             started_ms: self.started_ms,
             last_ms: self.last_ms,
+            context_only: false,
         }
     }
 

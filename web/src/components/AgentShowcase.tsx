@@ -171,8 +171,9 @@ export default function AgentShowcase() {
           whoever needs you next unless you pin one; in Grid they come in pages of 4,
           6 or 9. The tab’s other panes come too, after the agents, as Tools —
           shells, browsers, diffs, graphs, live — each drawn large in Focus when you
-          click it. Each agent’s status bar gives its model and effort, and for Claude
-          Code how full its context is, what the session has cost at API list
+          click it. Each agent’s status bar gives its model and effort, how full its
+          context is — a Codex’s too, and a Pi’s or an OpenCode’s after{" "}
+          <span className="mono">mira hooks setup</span> — and for Claude Code what the session has cost at API list
           prices (on a subscription, what it would have cost, not what is billed)
           and a sheet of the subagents it started; what a harness does not report,
           it says so. The wall is a

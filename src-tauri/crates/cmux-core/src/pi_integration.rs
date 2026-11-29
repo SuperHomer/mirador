@@ -36,7 +36,10 @@ pub fn pi_dir() -> Option<PathBuf> {
 /// claude-hook`'s words: `session_start` a session, `agent_start` work,
 /// `agent_settled` the turn's end — not `agent_end`, after which Pi may
 /// still retry or go on with queued work. Pi asks no permissions, so it
-/// has nothing for `notification`.
+/// has nothing for `notification`. Each report also carries the model and
+/// its context, as Pi counts them (`ctx.model`, `ctx.getContextUsage()`),
+/// and a model change (`model_select`) is a report of its own,
+/// `model-change`, which says nothing of what the agent is doing.
 ///
 /// Nothing outside a Mirador pane, which has no tab to light. Nothing in
 /// the factory either: Pi loads extensions for commands that start no
@@ -53,17 +56,23 @@ const MIRA = {mira};
 export default function (pi: any) {{
   if (!process.env.MIRA_PANE) return;
   let last: Promise<unknown> = Promise.resolve();
-  const report = (event: string, ctx: any) => {{
+  const report = (event: string, ctx: any, selected?: any) => {{
     try {{
-      const id = String(ctx.sessionManager.getSessionId());
-      last = last
-        .then(() => pi.exec(MIRA, ["agent-hook", "pi", event, "--session", id], {{ timeout: 5000 }}))
-        .catch(() => {{}});
+      const model = selected ?? ctx.model;
+      const args = ["agent-hook", "pi", event, "--session", String(ctx.sessionManager.getSessionId())];
+      if (model?.id) args.push("--model", String(model.id));
+      let usage: any;
+      try {{ usage = ctx.getContextUsage(); }} catch {{}}
+      if (Number.isFinite(usage?.tokens) && usage.tokens >= 0) args.push("--context-tokens", String(Math.round(usage.tokens)));
+      const window = usage?.contextWindow ?? model?.contextWindow;
+      if (Number.isFinite(window) && window > 0) args.push("--context-window", String(Math.round(window)));
+      last = last.then(() => pi.exec(MIRA, args, {{ timeout: 5000 }})).catch(() => {{}});
     }} catch {{}}
   }};
   pi.on("session_start", (_event: unknown, ctx: any) => {{ report("session-start", ctx); }});
   pi.on("agent_start", (_event: unknown, ctx: any) => {{ report("prompt-submit", ctx); }});
   pi.on("agent_settled", (_event: unknown, ctx: any) => {{ report("stop", ctx); }});
+  pi.on("model_select", (event: any, ctx: any) => {{ report("model-change", ctx, event?.model); }});
 }}
 "#
     )
@@ -138,7 +147,26 @@ mod tests {
         for (pi_event, hook_event) in [("session_start", "session-start"), ("agent_start", "prompt-submit"), ("agent_settled", "stop")] {
             assert!(text.contains(&format!("pi.on(\"{pi_event}\", (_event: unknown, ctx: any) => {{ report(\"{hook_event}\", ctx); }});")), "{pi_event}");
         }
+        assert!(text.contains("pi.on(\"model_select\", (event: any, ctx: any) => { report(\"model-change\", ctx, event?.model); });"), "{text}");
         assert!(text.contains("if (!process.env.MIRA_PANE) return;"), "nothing outside a Mirador pane");
+    }
+
+    #[test]
+    fn each_report_carries_the_model_and_its_context_when_pi_knows_them() {
+        let text = extension(&mira());
+        for call in [
+            r#"if (model?.id) args.push("--model", String(model.id));"#,
+            "try {\n      const model = selected ?? ctx.model;",
+            "try { usage = ctx.getContextUsage(); } catch {}",
+            r#"if (Number.isFinite(usage?.tokens) && usage.tokens >= 0) args.push("--context-tokens", String(Math.round(usage.tokens)));"#,
+            "const window = usage?.contextWindow ?? model?.contextWindow;",
+            r#"args.push("--context-window", String(Math.round(window)));"#,
+        ] {
+            assert!(text.contains(call), "{call}\n{text}");
+        }
+        // Still never waited on, and inside the one try.
+        assert!(text.contains("last = last.then(() => pi.exec(MIRA, args, { timeout: 5000 })).catch(() => {});"), "{text}");
+        assert!(!text.contains("await"), "{text}");
     }
 
     #[test]

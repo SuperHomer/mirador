@@ -253,15 +253,25 @@ pub fn agent_infos(state: &AppState) -> Vec<cmux_protocol::AgentInfo> {
 /// A Claude Code agent's progress and its subagents', read from its
 /// transcripts. Its hooks say where the session's transcript is; until one
 /// has, there is nothing to read. A Codex agent's, from the rollout it
-/// holds open: its model and counts, and no tasks or subagents.
+/// holds open: its model and counts, and no tasks or subagents. A Pi's or
+/// an OpenCode's, what its extension or plugin last reported: its model
+/// and context alone.
 pub fn agent_activity(
     state: &AppState,
     pane_id: &str,
 ) -> Result<cmux_protocol::AgentActivity, String> {
-    let harness = {
+    let (harness, reported) = {
         let meta = state.meta.lock().unwrap();
-        meta.get(pane_id).filter(|m| m.is_agent()).ok_or("not an agent pane")?.harness()
+        let m = meta.get(pane_id).filter(|m| m.is_agent()).ok_or("not an agent pane")?;
+        (m.harness(), m.reported_summary())
     };
+    if let Some(h @ (cmux_protocol::Harness::Pi | cmux_protocol::Harness::OpenCode)) = harness {
+        let session = reported.ok_or_else(|| {
+            let through = if h == cmux_protocol::Harness::Pi { "extension" } else { "plugin" };
+            format!("no context reported yet: {} reports it through the {through} `mira hooks setup` installs", h.label())
+        })?;
+        return Ok(cmux_protocol::AgentActivity { pane_id: pane_id.to_string(), session, subagents: Vec::new() });
+    }
     if harness == Some(cmux_protocol::Harness::Codex) {
         let TrailFile::Codex(known) = trail_file(state, pane_id)? else {
             return Err("no Codex session found".into());
@@ -279,7 +289,7 @@ pub fn agent_activity(
         let meta = state.meta.lock().unwrap();
         let m = meta.get(pane_id).filter(|m| m.is_agent()).ok_or("not an agent pane")?;
         if m.harness() != Some(cmux_protocol::Harness::Claude) {
-            return Err("only Claude Code and Codex agents report their activity".into());
+            return Err("only Claude Code, Codex, Pi and OpenCode agents report their activity".into());
         }
         let transcript = m.agent_transcript.clone().ok_or(
             "no transcript yet: Claude Code reports it with its hooks \

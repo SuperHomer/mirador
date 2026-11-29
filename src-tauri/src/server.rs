@@ -349,6 +349,9 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
             notification_type,
             message,
             transcript_path,
+            model,
+            context_tokens,
+            context_window,
         } => {
             use cmux_core::agents::{hook_fits, hook_harness, hook_record};
             let harness = hook_harness(&agent).ok_or_else(|| format!("unknown agent `{agent}`"))?;
@@ -391,6 +394,7 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
                 {
                     entry.agent_transcript = Some(path);
                 }
+                entry.apply_agent_report(model, context_tokens, context_window);
                 // A turn's end is news even with the status unchanged: a
                 // Codex reports only that, Idle again each turn, and
                 // `agent wait` ends on a status newer than its start.

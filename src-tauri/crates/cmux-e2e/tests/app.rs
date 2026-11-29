@@ -272,6 +272,9 @@ fn a_codex_reports_its_turn_through_notify_and_keeps_the_persons_own() {
         transcript_path: None,
         notification_type: None,
         message: None,
+        model: None,
+        context_tokens: None,
+        context_window: None,
     });
     assert!(refused.is_err(), "{refused:?}");
     let agents = sb.call(Request::AgentList)["agents"].as_array().cloned().unwrap_or_default();
