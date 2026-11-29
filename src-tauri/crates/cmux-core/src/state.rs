@@ -87,7 +87,7 @@ pub struct PaneMeta {
     /// have not reported one (or are not installed).
     pub agent_session_status: Option<cmux_protocol::AgentStatus>,
     /// The model the pane's agent runs on: the `--model` the poller saw it
-    /// started with, until its own reports (Pi's extension) say which —
+    /// started with, until its own reports (Pi's extension, OpenCode's plugin) say which —
     /// those know of a model changed after the start, which no command
     /// line shows.
     pub agent_model: Option<String>,
@@ -320,7 +320,7 @@ impl PaneMeta {
         }
         // The model it was started on; a role's is already there, and
         // agrees. Only for a process not seen before: one the same process
-        // reported since (a Pi's `/model`) is newer than its command line.
+        // reported since (a Pi's or an OpenCode's model change) is newer than its command line.
         let started = self.agent_pid != Some(run.pid);
         self.agent_live = true;
         self.agent_started_at = None;

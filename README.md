@@ -907,7 +907,10 @@ all of it for the focused agent in a panel. It is read from Claude Code's transc
 hooks point Mirador to, so it needs the integration set up; the CLI
 equivalent is `mira agent activity`. A Codex agent's activity is its
 model, tokens, context and time, read from the session file Codex
-writes; it has no task list or subagents to show.
+writes; it has no task list or subagents to show. A Pi's or an
+OpenCode's is its model and context alone, as the extension or plugin
+`mira hooks setup` installs reports them: no tokens, time, cost, tasks
+or subagents, and its status bar shows none.
 
 The activity panel's **Cost**, and the status bar after the tokens, is
 what the session's replies cost: each priced at its own model's list

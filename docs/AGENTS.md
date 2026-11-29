@@ -133,9 +133,15 @@ The app's first-launch offer and its repair do Claude Code only.
   change (`model_select`), which says only those. Pi asks no
   permissions, so it never needs you.
 - **OpenCode**: a plugin, `plugins/mira/` in `$XDG_CONFIG_HOME/opencode`
-  (`~/.config/opencode`): work, the turn's end, a permission asked. Every
+  (`~/.config/opencode`): work, the turn's end, a permission asked, and
+  at each step's end and on a model change, OpenCode's model and context
+  (the step's tokens, the window from the model's limit). Every
   OpenCode on a server hears every session, so each reports only the one
   its screen shows (and, once it reported work for one, that one's end).
+
+A Pi's or an OpenCode's model and context are what its status bar and
+`agent activity` show; neither reports its tokens, tool calls, cost,
+tasks, subagents or plan limits.
 
 Like the skills, these files carry a marker, and a file of your own is
 left alone.
@@ -553,13 +559,16 @@ For a Codex agent it reads the rollout its process holds open, the one
 `agent trail` reads: the model, tokens (input not from the cache, plus
 output), the last call's context, and the context window Codex itself
 reports. There are no tasks or subagents for Codex.
-For a Pi agent it gives what Pi itself last reported through the
-extension `mira hooks setup` installs: its model, context and context
-window, sent with each turn and on a model change, and kept until the
-next report that has them. Pi's tokens, tool calls and times are not
-counted: they come as 0 and null with `contextOnly: true`, which says
-to leave them out rather than show them as 0. Until a Pi has reported
-its context it has no activity.
+For a Pi or an OpenCode agent it gives what the agent itself last
+reported, through the extension or plugin `mira hooks setup` installs:
+its model, its context and the model's context window — a Pi's with
+each turn, an OpenCode's at the end of each step, both on a model
+change — kept until the next report that has them. Nothing else is
+read for them: no tokens processed, tool calls, cost, run time, tasks,
+subagents or plan limits. Those come as 0 and null with `contextOnly:
+true`, which says to leave them out rather than show them as 0, and the
+text output prints only the model and the context. Until one has
+reported its context it has no activity.
 
 Each summary in it — the session and every subagent — carries `costUsd`
 and `unpriced`. `costUsd` is what its replies cost at API list prices

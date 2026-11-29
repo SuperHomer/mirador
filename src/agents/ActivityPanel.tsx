@@ -170,10 +170,11 @@ export function ActivityPanel() {
           <div className="notif-empty">This agent has exited.</div>
         ) : !agent.hasActivity ? (
           <div className="notif-empty">
-            Only Claude Code, Codex and Pi agents have activity to show: Claude
-            Code once its hooks have reported its transcript (the palette's App:
-            Set Up Claude Code Integration installs them), Codex once its
-            session file is found, Pi once its extension has reported its
+            Only Claude Code, Codex, Pi and OpenCode agents have activity to
+            show: Claude Code once its hooks have reported its transcript (the
+            palette's App: Set Up Claude Code Integration installs them), Codex
+            once its session file is found, Pi and OpenCode once the extension
+            or plugin <code>mira hooks setup</code> installs has reported their
             context.
           </div>
         ) : !session ? (

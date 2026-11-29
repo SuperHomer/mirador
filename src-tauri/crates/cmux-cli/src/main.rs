@@ -2510,8 +2510,8 @@ fn render_agents(agents: &[serde_json::Value]) {
 
 /// An agent's activity: the session's line, then one per subagent with
 /// its state, progress, tokens, cost and how long it ran, then what they
-/// cost together. A summary of what the agent itself reported (a Pi's,
-/// `contextOnly`) is its model and context alone: it counted nothing else.
+/// cost together. A summary of what the agent itself reported (a Pi's or
+/// an OpenCode's, `contextOnly`) is its model and context alone: it counted nothing else.
 fn render_activity(data: &serde_json::Value) {
     for line in activity_lines(data) {
         println!("{line}");

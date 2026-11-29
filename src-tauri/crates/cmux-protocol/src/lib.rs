@@ -578,7 +578,7 @@ pub enum Request {
         /// A Notification hook's message.
         #[serde(default)]
         message: Option<String>,
-        /// The model it runs on, from a harness that says (Pi's extension).
+        /// The model it runs on, from a harness that says (Pi's extension, OpenCode's plugin).
         #[serde(default)]
         model: Option<String>,
         /// The size of its context, in tokens, and how large that can
@@ -1476,7 +1476,7 @@ pub struct TranscriptSummary {
     pub started_ms: Option<u64>,
     pub last_ms: Option<u64>,
     /// It is only what the agent itself reported of its model and context
-    /// (a Pi's extension), not a reading of its work: `tokens`,
+    /// (Pi's extension, OpenCode's plugin), not a reading of its work: `tokens`,
     /// `tool_calls` and the times were never counted, and are not zero but
     /// unknown, so they are not to be shown. Absent from older apps.
     #[serde(default)]
