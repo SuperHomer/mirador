@@ -114,11 +114,13 @@ export function AgentStatusBar({
                 {window ? ` / ${tokens(window)}` : ""}
               </span>
             </span>
-            <span className="agent-bar-usage" title={session.costUsd !== null ? SPENT_MEANS : undefined}>
-              {tokens(session.tokens)} tokens
-              {session.costUsd !== null ? ` · ${spentLabel(spentOf([session]))}` : ""} ·{" "}
-              {duration(session.startedMs, end)}
-            </span>
+            {!session.contextOnly && (
+              <span className="agent-bar-usage" title={session.costUsd !== null ? SPENT_MEANS : undefined}>
+                {tokens(session.tokens)} tokens
+                {session.costUsd !== null ? ` · ${spentLabel(spentOf([session]))}` : ""} ·{" "}
+                {duration(session.startedMs, end)}
+              </span>
+            )}
           </>
         )
       )}

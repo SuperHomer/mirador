@@ -1475,6 +1475,12 @@ pub struct TranscriptSummary {
     /// Unix millis of its first and latest entries.
     pub started_ms: Option<u64>,
     pub last_ms: Option<u64>,
+    /// It is only what the agent itself reported of its model and context
+    /// (a Pi's extension), not a reading of its work: `tokens`,
+    /// `tool_calls` and the times were never counted, and are not zero but
+    /// unknown, so they are not to be shown. Absent from older apps.
+    #[serde(default)]
+    pub context_only: bool,
 }
 
 /// A subagent of a Claude Code session (`Agent` tool), from its transcript.

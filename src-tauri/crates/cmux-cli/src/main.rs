@@ -2510,8 +2510,16 @@ fn render_agents(agents: &[serde_json::Value]) {
 
 /// An agent's activity: the session's line, then one per subagent with
 /// its state, progress, tokens, cost and how long it ran, then what they
-/// cost together.
+/// cost together. A summary of what the agent itself reported (a Pi's,
+/// `contextOnly`) is its model and context alone: it counted nothing else.
 fn render_activity(data: &serde_json::Value) {
+    for line in activity_lines(data) {
+        println!("{line}");
+    }
+}
+
+fn activity_lines(data: &serde_json::Value) -> Vec<String> {
+    let mut lines = Vec::new();
     // Cents from a cent up, four decimals below; "-" for none priced, and
     // a "+" when some replies had no price and are not in it.
     let dollars = |usd: f64| if usd >= 0.01 { format!("${usd:.2}") } else { format!("${usd:.4}") };
@@ -2532,6 +2540,11 @@ fn render_activity(data: &serde_json::Value) {
         None => "-".into(),
     };
     let s = &data["session"];
+    if s["contextOnly"].as_bool() == Some(true) {
+        let window = s["contextWindow"].as_u64().map_or(String::new(), |_| format!(" / {}", tokens(&s["contextWindow"])));
+        lines.push(format!("session   ctx {}{window}  {}", tokens(&s["context"]), s["model"].as_str().unwrap_or("-")));
+        return lines;
+    }
     let mut line = format!(
         "session   {:<5}  {:>6} tok  {:>8}  ctx {:>5}  {}",
         tasks(s),
@@ -2543,17 +2556,17 @@ fn render_activity(data: &serde_json::Value) {
     if let Some(current) = s["tasks"]["current"].as_str() {
         line.push_str(&format!("  — {current}"));
     }
-    println!("{line}");
+    lines.push(line);
     let subagents = data["subagents"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     if subagents.is_empty() {
-        println!("(no subagents)");
+        lines.push("(no subagents)".into());
     }
     for a in subagents {
         let secs = match (a["startedMs"].as_u64(), a["lastMs"].as_u64()) {
             (Some(start), Some(last)) => last.saturating_sub(start) / 1000,
             _ => 0,
         };
-        println!(
+        lines.push(format!(
             "{:<8}  {:<5}  {:>6} tok  {:>8}  ctx {:>5}  {:>2}:{:02}  {}  {}",
             a["state"].as_str().unwrap_or("-"),
             tasks(a),
@@ -2564,18 +2577,19 @@ fn render_activity(data: &serde_json::Value) {
             secs % 60,
             a["agentType"].as_str().unwrap_or("agent"),
             a["description"].as_str().unwrap_or(""),
-        );
+        ));
     }
     let all: Vec<&serde_json::Value> = std::iter::once(s).chain(subagents).collect();
     let priced: Vec<f64> = all.iter().filter_map(|v| v["costUsd"].as_f64()).collect();
     let unpriced = all.iter().any(|v| v["unpriced"].as_bool() == Some(true));
     let spent = if priced.is_empty() { "-".to_string() } else { dollars(priced.iter().sum()) };
-    println!(
+    lines.push(format!(
         "cost      {spent}{}  at API list prices for the tokens its transcripts record — on a Claude \
          subscription, what it would have cost, not what is billed{}",
         if unpriced && !priced.is_empty() { "+" } else { "" },
         if unpriced { "; some replies had no known price and are not in it" } else { "" },
-    );
+    ));
+    lines
 }
 
 /// `mira agent roles`: read from the config file, as the app reads it — no
@@ -3608,6 +3622,24 @@ fn install() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Pi's activity is what it reported, and nothing it never counted:
+    /// no tokens, no subagents, no cost.
+    #[test]
+    fn a_pi_s_activity_is_its_model_and_context_alone() {
+        let pi = serde_json::json!({ "session": {
+            "model": "qwen", "tokens": 0, "context": 12_345, "contextWindow": 32_768, "toolCalls": 0,
+            "costUsd": null, "unpriced": false, "tasks": null, "startedMs": null, "lastMs": null,
+            "contextOnly": true,
+        }, "subagents": [] });
+        assert_eq!(activity_lines(&pi), ["session   ctx 12k / 32k  qwen"]);
+        // A Claude Code's is as it was: its counts, its subagents, its cost.
+        let mut claude = pi.clone();
+        claude["session"]["contextOnly"] = false.into();
+        let lines = activity_lines(&claude);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[0].contains(" tok ") && lines[1] == "(no subagents)" && lines[2].starts_with("cost "), "{lines:?}");
+    }
 
     /// A role's line says only what its file sets, so an unlimited role
     /// does not read as limited to nothing.

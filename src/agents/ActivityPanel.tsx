@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   AgentActivity,
   agentLabel,
+  HARNESS_LABEL,
   SubagentInfo,
   SubagentState,
   TaskProgress,
@@ -169,13 +170,26 @@ export function ActivityPanel() {
           <div className="notif-empty">This agent has exited.</div>
         ) : !agent.hasActivity ? (
           <div className="notif-empty">
-            Only Claude Code and Codex agents have activity to show: Claude
+            Only Claude Code, Codex and Pi agents have activity to show: Claude
             Code once its hooks have reported its transcript (the palette's App:
             Set Up Claude Code Integration installs them), Codex once its
-            session file is found.
+            session file is found, Pi once its extension has reported its
+            context.
           </div>
         ) : !session ? (
           <div className="notif-empty">{error ?? "Reading its transcripts…"}</div>
+        ) : session.contextOnly ? (
+          <>
+            {/* All it reported: the rest was never counted, and is not 0. */}
+            <div className="activity-stats">
+              <Stat label="Model" value={modelName(session.model) ?? modelName(agent.model) ?? "—"} />
+              <Stat
+                label="Context"
+                value={`${tokens(session.context)}${session.contextWindow ? ` / ${tokens(session.contextWindow)}` : ""}`}
+              />
+            </div>
+            <div className="notif-empty">{HARNESS_LABEL[agent.harness]} reports no tasks or subagents.</div>
+          </>
         ) : (
           <>
             <div className="activity-stats">

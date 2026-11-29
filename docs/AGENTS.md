@@ -129,7 +129,9 @@ The app's first-launch offer and its repair do Claude Code only.
   Every Codex Mirador starts gets the same notify on its command line.
 - **Pi**: an extension, `extensions/mira.ts` in `$PI_CODING_AGENT_DIR`
   (`~/.pi/agent`): session start, work, and the turn's end
-  (`agent_settled`). Pi asks no permissions, so it never needs you.
+  (`agent_settled`), each with Pi's model and context, and a model
+  change (`model_select`), which says only those. Pi asks no
+  permissions, so it never needs you.
 - **OpenCode**: a plugin, `plugins/mira/` in `$XDG_CONFIG_HOME/opencode`
   (`~/.config/opencode`): work, the turn's end, a permission asked. Every
   OpenCode on a server hears every session, so each reports only the one
@@ -551,6 +553,13 @@ For a Codex agent it reads the rollout its process holds open, the one
 `agent trail` reads: the model, tokens (input not from the cache, plus
 output), the last call's context, and the context window Codex itself
 reports. There are no tasks or subagents for Codex.
+For a Pi agent it gives what Pi itself last reported through the
+extension `mira hooks setup` installs: its model, context and context
+window, sent with each turn and on a model change, and kept until the
+next report that has them. Pi's tokens, tool calls and times are not
+counted: they come as 0 and null with `contextOnly: true`, which says
+to leave them out rather than show them as 0. Until a Pi has reported
+its context it has no activity.
 
 Each summary in it — the session and every subagent — carries `costUsd`
 and `unpriced`. `costUsd` is what its replies cost at API list prices

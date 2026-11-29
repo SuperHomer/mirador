@@ -398,15 +398,36 @@ impl PaneMeta {
     }
 
     /// Whether its activity can be read: a Claude Code agent whose hooks
-    /// reported its transcript, or a Codex one whose rollout is known.
+    /// reported its transcript, a Codex one whose rollout is known, or a
+    /// Pi that has reported its context ([`Self::reported_summary`]).
     /// The app finds a rollout (`lsof`), not the pane, so it says whether
     /// it has: `rollout_known`.
     pub fn has_activity(&self, rollout_known: bool) -> bool {
         match self.harness() {
             Some(cmux_protocol::Harness::Claude) => self.agent_transcript.is_some(),
             Some(cmux_protocol::Harness::Codex) => rollout_known,
+            Some(cmux_protocol::Harness::Pi) => self.reported_summary().is_some(),
             _ => false,
         }
+    }
+
+    /// What the agent itself last reported of its model and context, as a
+    /// summary: none until it has reported its context. Nothing else in it
+    /// was counted, and it says so (`context_only`).
+    pub fn reported_summary(&self) -> Option<cmux_protocol::TranscriptSummary> {
+        Some(cmux_protocol::TranscriptSummary {
+            model: self.agent_model.clone(),
+            tokens: 0,
+            context: self.agent_context_tokens?,
+            context_window: self.agent_context_window,
+            tool_calls: 0,
+            cost_usd: None,
+            unpriced: false,
+            tasks: None,
+            started_ms: None,
+            last_ms: None,
+            context_only: true,
+        })
     }
 
     /// What the agent is doing: what its hooks said, else what Claude
@@ -1375,6 +1396,33 @@ mod tests {
         // Gone with the agent.
         m.clear_agent();
         assert_eq!((m.agent_context_tokens, m.agent_context_window), (None, None));
+    }
+
+    #[test]
+    fn a_pi_has_activity_once_it_reports_its_context() {
+        use cmux_protocol::Harness;
+        let mut m = PaneMeta::default();
+        m.observe_agent(Some(&running(Harness::Pi, "pi")), true);
+        assert!(!m.has_activity(false));
+        assert_eq!(m.reported_summary(), None);
+
+        // A model alone is not a context.
+        m.apply_agent_report(Some("qwen".into()), None, Some(32_768));
+        assert!(!m.has_activity(false));
+
+        m.apply_agent_report(None, Some(1_200), None);
+        assert!(m.has_activity(false));
+        let summary = m.reported_summary().unwrap();
+        assert_eq!(summary.model.as_deref(), Some("qwen"));
+        assert_eq!((summary.context, summary.context_window), (1_200, Some(32_768)));
+        // What Pi never said is marked as not counted, not shown as 0.
+        assert!(summary.context_only);
+        assert_eq!((summary.tasks, summary.cost_usd, summary.started_ms), (None, None, None));
+
+        // Only a Pi's: a Codex's comes from its rollout, a Claude's from
+        // its transcript.
+        let codex = PaneMeta { agent_context_tokens: Some(1), ..PaneMeta::default() };
+        assert!(!codex.has_activity(false));
     }
 
     #[test]
