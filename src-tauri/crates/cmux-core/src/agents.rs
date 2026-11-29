@@ -1513,6 +1513,8 @@ mod tests {
         assert_eq!(hook_status("something-new", None, None), None);
         // A Pi's model change carries figures, not news of what it does.
         assert_eq!(hook_status("model-change", None, None), None);
+        // Nor an OpenCode's step's end, which ends no turn.
+        assert_eq!(hook_status("usage", None, None), None);
     }
 
     #[test]

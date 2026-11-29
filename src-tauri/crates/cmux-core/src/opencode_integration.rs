@@ -54,6 +54,14 @@ fn server() -> String {
 /// root's end even after its screen has moved on, or the pane would read
 /// working forever.
 ///
+/// Each step's end (`session.step.ended`) is a `usage` report and a model
+/// change (`session.model.selected`) a `model-change` one, for a root this
+/// TUI reports, neither saying anything of what the agent does: the
+/// session's model, its context and the model's context window, found as
+/// OpenCode's own footer finds them — the five token counts of the step
+/// summed, and the window from the location's models
+/// (`data.location.model.list`) by provider and id.
+///
 /// Nothing outside a Mirador pane. It catches everything and never makes
 /// OpenCode wait: each report starts after the last ends, so they arrive
 /// in order.
@@ -72,7 +80,7 @@ export default {{
   setup: async (ctx: any) => {{
     if (!process.env.MIRA_PANE) return;
     let last: Promise<unknown> = Promise.resolve();
-    const report = (event: string, session: string) => {{
+    const report = (event: string, session: string, figures: string[] = []) => {{
       last = last.then(
         () =>
           new Promise((done) => {{
@@ -82,7 +90,7 @@ export default {{
               done(undefined);
             }};
             try {{
-              const child = spawn(MIRA, ["agent-hook", "opencode", event, "--session", session], {{
+              const child = spawn(MIRA, ["agent-hook", "opencode", event, "--session", session, ...figures], {{
                 stdio: "ignore",
                 windowsHide: true,
               }});
@@ -102,13 +110,31 @@ export default {{
     }};
     // Roots this TUI reported work for, until their run ends.
     const working = new Set<string>();
-    const on = (type: string, handle: (session: string) => void) =>
+    const on = (type: string, handle: (session: string, data: any) => void) =>
       ctx.data.on(type, (e: any) => {{
         try {{
           const session = e?.data?.sessionID;
-          if (session) handle(session);
+          if (session) handle(session, e.data);
         }} catch {{}}
       }});
+    // The model, the context and its window, each when OpenCode has it.
+    const figures = (session: string, tokens: any, selected?: any): string[] => {{
+      const args: string[] = [];
+      try {{
+        const info = ctx.data.session.get(session);
+        const model = selected ?? info?.model;
+        if (model?.id) args.push("--model", String(model.id));
+        const t = tokens;
+        const used = t?.input + t?.output + t?.reasoning + t?.cache?.read + t?.cache?.write;
+        if (Number.isFinite(used) && used >= 0) args.push("--context-tokens", String(Math.round(used)));
+        const window = ctx.data.location.model
+          .list(info?.location)
+          ?.find((m: any) => m.providerID === model?.providerID && m.id === model?.id)?.limit?.context;
+        if (Number.isFinite(window) && window > 0) args.push("--context-window", String(Math.round(window)));
+      }} catch {{}}
+      return args;
+    }};
+    const reported = (session: string) => rootOf(session) === session && (working.has(session) || shown() === session);
     on("session.execution.started", (session) => {{
       if (rootOf(session) !== session || shown() !== session) return;
       working.add(session);
@@ -130,6 +156,12 @@ export default {{
     on("permission.replied", (session) => {{
       const root = rootOf(session);
       if (working.has(root) || shown() === root) report("post-tool", root);
+    }});
+    on("session.step.ended", (session, data) => {{
+      if (reported(session)) report("usage", session, figures(session, data.tokens));
+    }});
+    on("session.model.selected", (session, data) => {{
+      if (reported(session)) report("model-change", session, figures(session, undefined, data.model));
     }});
   }},
 }};
@@ -231,6 +263,17 @@ mod tests {
         // A permission is the root's, whichever session asks.
         has("on(\"permission.asked\", (session) => {\n      const root = rootOf(session);\n      if (shown() !== root) return;\n      working.add(root);\n      report(\"notification\", root);");
         has("if (working.has(root) || shown() === root) report(\"post-tool\", root);");
+        // A step's end and a model change carry the figures, for a root
+        // it reports; each read caught, a number that is none left out.
+        has("on(\"session.step.ended\", (session, data) => {\n      if (reported(session)) report(\"usage\", session, figures(session, data.tokens));");
+        has("on(\"session.model.selected\", (session, data) => {\n      if (reported(session)) report(\"model-change\", session, figures(session, undefined, data.model));");
+        has("const reported = (session: string) => rootOf(session) === session && (working.has(session) || shown() === session);");
+        has("\"--session\", session, ...figures]");
+        has("const used = t?.input + t?.output + t?.reasoning + t?.cache?.read + t?.cache?.write;");
+        has("if (Number.isFinite(used) && used >= 0) args.push(\"--context-tokens\"");
+        has("?.find((m: any) => m.providerID === model?.providerID && m.id === model?.id)?.limit?.context;");
+        has("if (Number.isFinite(window) && window > 0) args.push(\"--context-window\"");
+        assert!(!text.contains("await"), "never waits:\n{text}");
         // A report never holds OpenCode up, nor a timer its exit.
         has("windowsHide: true");
         has("clearTimeout(timer);");
