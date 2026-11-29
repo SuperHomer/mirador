@@ -30,6 +30,7 @@ import {
   openInEditor,
   zoomPane,
   setView,
+  setConfigValue,
   installUpdate,
   quitEndingSessions,
   zoomTerminals,
@@ -41,7 +42,7 @@ import { startHere } from "../agents/startHere";
 import { useClaudeStore } from "../state/claudeStore";
 import { getTerminal, isLent, paneWithFocus, terminalWithFocus } from "../terminal/registry";
 import { arrangeBoard, fitBoard } from "../state/boardStore";
-import { opensInTab } from "../state/configStore";
+import { opensInTab, useConfigStore } from "../state/configStore";
 import { pasteFromClipboard } from "../terminal/pasteImage";
 
 /** The palette's groups: what an action is about. */
@@ -392,6 +393,17 @@ export const actions: ActionDef[] = [
     hint: "on the board",
     run: () => {
       if (useWorkspaceStore.getState().snapshot?.view === "board") arrangeBoard();
+    },
+  },
+  {
+    id: "toggle_sidebar_gpu",
+    title: "Sidebar: Show/Hide GPU",
+    group: "view",
+    // Kept in mirador.json as sidebarGpu; the watcher's config-changed
+    // brings the new value back to the store.
+    run: () => {
+      const current = useConfigStore.getState().config?.sidebarGpu ?? true;
+      void setConfigValue("sidebarGpu", !current).catch((e) => reportFailure("Show/Hide GPU", e));
     },
   },
   {

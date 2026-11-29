@@ -89,6 +89,9 @@ pub struct Config {
     /// The sidebar's width in pixels, set by dragging its edge or by hand:
     /// [`SIDEBAR_WIDTH`], a value outside it brought in. Unset → 248.
     pub sidebar_width: Option<u32>,
+    /// Whether the sidebar shows this computer's GPUs, under the accounts
+    /// in its Usage section. Unset → shown. Hidden, they are not read.
+    pub sidebar_gpu: Option<bool>,
     /// The width of Focus's rail, the column beside the agent shown large,
     /// in pixels: [`FOCUS_RAIL_WIDTH`], as `sidebar_width`. Unset → about
     /// a third of the wall, which a fixed width cannot say.
@@ -633,6 +636,7 @@ pub fn resolve(cfg: &Config) -> ResolvedConfig {
         sidebar_width: cfg
             .sidebar_width
             .map_or(SIDEBAR_WIDTH_DEFAULT, |w| w.clamp(*SIDEBAR_WIDTH.start(), *SIDEBAR_WIDTH.end())),
+        sidebar_gpu: cfg.sidebar_gpu.unwrap_or(true),
         focus_rail_width: cfg
             .focus_rail_width
             .map(|w| w.clamp(*FOCUS_RAIL_WIDTH.start(), *FOCUS_RAIL_WIDTH.end())),
@@ -1024,6 +1028,14 @@ mod tests {
         let cfg: Config =
             serde_json::from_str(r#"{ "agentClick": "zoom", "fontSize": 15 }"#).unwrap();
         assert_eq!(resolve(&cfg).font_size, 15.0);
+    }
+
+    #[test]
+    fn the_sidebar_shows_gpus_unless_set_to_false() {
+        let gpu = |json: &str| resolve(&serde_json::from_str(json).unwrap()).sidebar_gpu;
+        assert!(gpu("{}"));
+        assert!(!gpu(r#"{ "sidebarGpu": false }"#));
+        assert!(gpu(r#"{ "sidebarGpu": true }"#));
     }
 
     #[test]

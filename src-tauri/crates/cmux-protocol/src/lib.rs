@@ -2441,6 +2441,9 @@ pub struct ResolvedConfig {
     pub external_editor: String,
     /// The sidebar's width in pixels: mirador.json's, in range, or 248.
     pub sidebar_width: u32,
+    /// Whether the sidebar shows this computer's GPUs: mirador.json's
+    /// `sidebarGpu`, else true.
+    pub sidebar_gpu: bool,
     /// The width of Focus's rail in pixels, or `None` for the layout's
     /// default, about a third of the wall.
     pub focus_rail_width: Option<u32>,

@@ -833,6 +833,9 @@ export interface ResolvedConfig {
   externalEditor: string;
   /** The sidebar's width in pixels: mirador.json's or the default, 248. */
   sidebarWidth: number;
+  /** Whether the sidebar shows this computer's GPUs: mirador.json's
+   *  `sidebarGpu`, else true. */
+  sidebarGpu: boolean;
   /** The width of Focus's rail in pixels, or null for the default, about
    *  a third of the wall. */
   focusRailWidth: number | null;

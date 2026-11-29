@@ -109,6 +109,8 @@ pub fn settings() -> Vec<Setting> {
             "Colors that override the theme's: background, foreground, cursor, selection, palette."),
         setting("sidebarWidth", "Appearance", pixels(&SIDEBAR_WIDTH), &SIDEBAR_WIDTH_DEFAULT.to_string(),
             "The sidebar's width, in pixels. Dragging its edge sets it; a double-click on the edge clears it."),
+        setting("sidebarGpu", "Appearance", Bool, "true",
+            "Show this computer's GPUs in the sidebar's Usage section, under the accounts. Hidden, they are not read."),
         setting("scrollback", "Terminal", Number { min: 0.0, max: u32::MAX as f64 }, "10000", "Lines each terminal keeps above the screen."),
         setting("macOptionIsMeta", "Terminal", Bool, "false",
             "macOS only: Option+key sends Meta instead of typing its character, which non-US layouts need for [ ] { } |."),

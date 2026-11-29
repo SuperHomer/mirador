@@ -493,6 +493,11 @@ in that state; clicking it shows that agent large. The choice is
 `focusRailPosition` (`"right"`, `"top"` or `"bottom"`), also in
 *App: Settings*.
 
+The sidebar's Usage section shows this computer's GPUs under the accounts,
+a line each. `"sidebarGpu": false` hides them, and they are no longer
+read; it is also in *App: Settings*, and *Sidebar: Show/Hide GPU* in the
+palette flips it.
+
 ## Where the editor, diffs and the graph open
 
 Opened from the app — the palette, a frame's + menu, the wall — the roles,
