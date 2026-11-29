@@ -19,7 +19,7 @@ use portable_pty::CommandBuilder;
 
 /// How a shell wants a one-off command line handed to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     /// `sh`, `bash`, `zsh`, `fish`, … — POSIX `-lc <cmd>`.
     Posix,
     /// `pwsh` / `powershell` — `-Command <cmd>`.
@@ -471,7 +471,8 @@ fn substitutes(program: &str) -> bool {
     matches!(stem(program).as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish")
 }
 
-fn quote_for(kind: Kind, arg: &str) -> String {
+/// `arg` as one word for a `kind` shell, whatever it holds.
+pub(crate) fn quote_for(kind: Kind, arg: &str) -> String {
     match kind {
         // Inside single quotes nothing is special but the quote itself,
         // which closes, is escaped bare, and reopens. fish reads `\'`
