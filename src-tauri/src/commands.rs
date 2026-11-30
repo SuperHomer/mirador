@@ -10,6 +10,8 @@ use cmux_protocol::{
     BoardPoint, BoardRect, Camera, Direction, NotificationDto, Preset, SplitDir, View, WorkspaceSnapshot,
 };
 
+use cmux_core::teams::Place;
+
 use crate::{notify, runs, AppState};
 
 #[derive(Clone, Serialize)]
@@ -2287,11 +2289,10 @@ pub fn graph_show_commit(
     Ok(diff_pane)
 }
 
-/// Starts a Claude Code agent, as the person starts one: here, or with
-/// `on_remote` on the remote `pane_id` is on, in its directory there, as
-/// they chose in the palette's Where step (`start_where` offers it). The
-/// remote is read from the pane again here, never taken from the page. A
-/// shell pane (a split of `pane_id` — the
+/// Starts a Claude Code agent, as the person starts one: here, or at the
+/// `place` they chose in the palette's Where step (`start_places` offers
+/// them; [`start_place`] resolves it). A host is never taken from the
+/// page. A shell pane (a split of `pane_id` — the
 /// usual way, so the agent works in the tab beside you — or a new tab)
 /// with `claude` typed into it, carrying the role's model and prompt and
 /// `task` as its first message. A shell rather than a command pane, as a
@@ -2309,10 +2310,26 @@ pub fn open_agent(
     pane_id: Option<String>,
     tab: bool,
     harness: Option<cmux_protocol::Harness>,
-    on_remote: bool,
+    place: Option<cmux_protocol::StartPlace>,
 ) -> Result<String, String> {
-    let remote = if on_remote { Some(remote_of_source(&state, pane_id.as_deref())?) } else { None };
-    open_agent_from(app, state, role, task, pane_id, tab, harness, None, "you".into(), remote)
+    let (remote, folder) = match start_place(&state, pane_id.as_deref(), place)? {
+        Place::Local(folder) => (None, folder),
+        Place::Remote(host, dir) => (Some((host, dir)), None),
+    };
+    open_agent_from(app, state, role, task, pane_id, tab, harness, None, "you".into(), remote, folder)
+}
+
+/// Where the person's start from `pane_id` runs: `place` resolved
+/// ([`cmux_core::teams::resolve_place`]), here when none was chosen. The
+/// pane's remote is read from that pane ([`remote_of_source`]) and a
+/// saved computer from the app's config, both now.
+pub(crate) fn start_place(
+    state: &AppState,
+    pane_id: Option<&str>,
+    place: Option<cmux_protocol::StartPlace>,
+) -> Result<Place, String> {
+    let Some(place) = place else { return Ok(Place::Local(None)) };
+    cmux_core::teams::resolve_place(crate::settings::saved_config(), remote_of_source(state, pane_id), place)
 }
 
 /// Whether `role`, asked for from `source`, joins the team running in
@@ -2335,34 +2352,36 @@ pub(crate) fn remote_of_source(state: &AppState, pane_id: Option<&str>) -> Resul
     m.start_remote().ok_or_else(|| "the pane it was started from is on no remote: nothing was started".into())
 }
 
-/// Whether what the person is starting from `pane_id` — a role, a plain
-/// harness, or a team — could run on the remote that pane is on, and if so
-/// where: the palette then asks "This computer, or on <label>?". None
-/// asks nothing, and it starts here: a local pane; a role that joins its
-/// tab's team, which runs where the team does; Codex, or a role or team
-/// member the remote would refuse (`refuse_on_remote`), offered only
-/// where it can work. The label is the saved computer there, else the
-/// host; a mirador.json that does not parse gives the host too, rather
-/// than blocking a start that does not need the file.
+/// Where what the person is starting from `pane_id` — a role, a plain
+/// harness, or a team — could run besides this computer: every saved
+/// computer, and the remote that pane is on unless a saved computer is
+/// that remote, which then comes first. The palette asks "This computer,
+/// or …?" when there is any. None asks nothing, and it starts here: a role
+/// that joins its tab's team, which runs where the team does; Codex, or a
+/// role or team member a remote would refuse (`refuse_on_remote`),
+/// offered only where it can work. A mirador.json that does not parse
+/// offers no computers, rather than blocking a start that does not need
+/// the file; the pane's remote is then named by its host.
 #[tauri::command]
-pub fn start_where(
+pub fn start_places(
     state: State<'_, AppState>,
     pane_id: Option<String>,
     role: Option<String>,
     harness: Option<cmux_protocol::Harness>,
     team: Option<String>,
-) -> Result<Option<cmux_protocol::StartWhere>, String> {
+) -> Result<cmux_protocol::StartPlaces, String> {
+    // Where it runs here unless another folder is picked, as the start
+    // reads it: offered whatever else is.
+    let here = crate::teams::cwd_of(&state, pane_id.as_deref());
+    let none = cmux_protocol::StartPlaces { here: here.clone(), ..Default::default() };
     // Agents on a remote are not done on Windows: offering one would only
     // fail after the choice (`reach_remote`).
     if cfg!(windows) {
-        return Ok(None);
+        return Ok(none);
     }
     // The pane given, as the start will read it (`remote_of_source`):
     // never the focused one in its place.
-    let Some(source) = pane_id else { return Ok(None) };
-    let Some((host, dir)) = state.meta.lock().unwrap().get(&source).and_then(cmux_core::state::PaneMeta::start_remote) else {
-        return Ok(None);
-    };
+    let Some(source) = pane_id.filter(|p| state.meta.lock().unwrap().contains_key(p)) else { return Ok(none) };
     let role = role.filter(|r| !r.trim().is_empty());
     let can_run_there = if let Some(team) = team {
         let catalog = cmux_core::roles::catalog(crate::teams::cwd_of(&state, Some(&source)).as_deref().map(std::path::Path::new));
@@ -2376,20 +2395,34 @@ pub fn start_where(
         cmux_core::agents::plain_harness(harness)? == cmux_protocol::Harness::Claude
     };
     if !can_run_there {
-        return Ok(None);
+        return Ok(none);
     }
-    let label = crate::settings::saved_config()
-        .ok()
-        .and_then(|cfg| cmux_core::config::computer_label(&cfg, &host, &dir))
-        .unwrap_or_else(|| cmux_core::ssh::display_host(&host));
-    Ok(Some(cmux_protocol::StartWhere { label, host: cmux_core::ssh::display_host(&host), dir }))
+    let cfg = crate::settings::saved_config().unwrap_or_default();
+    let place = |label: String, host: &str, dir: String| cmux_protocol::StartWhere { label, host: cmux_core::ssh::display_host(host), dir };
+    let mut computers: Vec<_> =
+        cmux_core::config::computers_in(&cfg).into_iter().map(|c| place(c.name, &c.host, c.dir)).collect();
+    let mut pane_remote = None;
+    if let Some((host, dir)) = state.meta.lock().unwrap().get(&source).and_then(cmux_core::state::PaneMeta::start_remote) {
+        match cmux_core::config::computer_label(&cfg, &host, &dir) {
+            Some(name) => {
+                if let Some(i) = computers.iter().position(|c| c.label == name) {
+                    let here = computers.remove(i);
+                    computers.insert(0, here);
+                }
+            }
+            None => pane_remote = Some(place(cmux_core::ssh::display_host(&host), &host, dir)),
+        }
+    }
+    Ok(cmux_protocol::StartPlaces { here, computers, pane_remote })
 }
 
 /// [`open_agent`], its task logged as given by `from`: a person, from the
 /// app; whoever ran `mira agent new`, from the socket. `harness` is for an
 /// agent without a role: Claude Code, else Codex. `title` is the task's
 /// card's, instead of one made from the task. `remote` runs it on that ssh
-/// host instead, in that directory there ([`open_remote_agent`]).
+/// host instead, in that directory there ([`open_remote_agent`]); `folder`
+/// in that folder on this computer instead of the source pane's directory,
+/// with the roles it sees.
 ///
 /// A role split into a team's tab joins the running team, as `team add`
 /// would make it: an agent there that is not a member is in no `team
@@ -2410,6 +2443,7 @@ pub fn open_agent_from(
     title: Option<String>,
     from: String,
     remote: Option<(String, String)>,
+    folder: Option<String>,
 ) -> Result<String, String> {
     if role.is_some() && harness.is_some() {
         return Err("a role names its own harness: give a role or a harness, not both".into());
@@ -2421,15 +2455,23 @@ pub fn open_agent_from(
         .unwrap_or_else(|| state.workspace.lock().unwrap().focused_pane());
     if let Some(role) = role.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
         if joins_team(&state, role, &source, tab) {
+            if folder.is_some() {
+                return Err("a role in a team's tab works where the team does, not in another folder".into());
+            }
             if remote.is_some() {
                 return Err("a role on a remote in a team's tab is not done yet: start it in a tab of its own (--tab), or from another tab".into());
             }
             return crate::teams::team_add_from(app, state, role.to_string(), None, task, Some(source), title, from);
         }
     }
-    // The agent works where it was asked from, whichever way it opens, and
-    // gets the roles that directory sees: its repository's, then yours.
-    let cwd = crate::teams::cwd_of(&state, Some(&source));
+    // The agent works where it was asked from, whichever way it opens, or
+    // in the folder asked for, and gets the roles that directory sees: its
+    // repository's, then yours.
+    let cwd = match folder {
+        Some(_) if remote.is_some() => return Err("an agent on a remote works in its directory there, not in a folder here".into()),
+        Some(folder) => Some(cmux_core::teams::start_folder(&folder)?),
+        None => crate::teams::cwd_of(&state, Some(&source)),
+    };
     if let Some((host, dir)) = remote {
         if plain != cmux_protocol::Harness::Claude {
             return Err(format!("{} on a remote is not done yet: start Claude Code there", plain.label()));

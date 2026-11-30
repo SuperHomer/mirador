@@ -99,8 +99,8 @@ export function FrameMenu({
   /** An agent: here, or after the palette's Where step from a remote pane. */
   const agent = (role: string | null, label: string) => () => {
     onClose();
-    startHere(pane, { role, harness: role ? null : "claude" }, label, (remote) =>
-      openAgent(role, null, pane, false, null, remote !== null),
+    startHere(pane, { role, harness: role ? null : "claude" }, label, (place) =>
+      openAgent(role, null, pane, false, null, place),
     );
   };
 

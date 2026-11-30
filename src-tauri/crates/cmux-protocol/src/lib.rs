@@ -342,15 +342,49 @@ pub struct DiffPane {
     pub path: Option<String>,
 }
 
-/// Where an agent or a team started from a remote pane could run instead
-/// of here, for the person to choose: the pane's remote, named by the
-/// saved computer there (else its host), and the directory there.
+/// A place an agent or a team could run instead of here, for the person
+/// to choose: a saved computer, by its name, or the unsaved remote a pane
+/// is on, by its host; and the directory there.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartWhere {
     pub label: String,
     pub host: String,
     pub dir: String,
+}
+
+/// Where a start from the app could run: `here`, the directory on this
+/// computer it runs in unless another is picked; besides this computer,
+/// the saved computers (the one the pane is on first), and the remote the
+/// pane is on when no saved computer is that remote. Both empty: only
+/// here.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartPlaces {
+    pub here: Option<String>,
+    pub computers: Vec<StartWhere>,
+    pub pane_remote: Option<StartWhere>,
+}
+
+/// Where the person chose that a start from the app runs. Never a host:
+/// a saved computer is named, and the pane's remote is read from the pane
+/// again in Rust. `dir` is another directory than the place's own.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum StartPlace {
+    Local {
+        #[serde(default)]
+        dir: Option<String>,
+    },
+    PaneRemote {
+        #[serde(default)]
+        dir: Option<String>,
+    },
+    Computer {
+        name: String,
+        #[serde(default)]
+        dir: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2955,5 +2989,17 @@ mod tests {
         assert!(!format!("{req:?}").contains("ABC"), "{req:?}");
         assert!(format!("{req:?}").contains("<redacted>"));
         assert_eq!(serde_json::to_value(&req).unwrap()["token"], "123:ABC", "sent as is");
+    }
+
+    /// The places as `bindings.ts` sends them: tagged by `kind`, `dir`
+    /// left out when it is the place's own.
+    #[test]
+    fn a_start_place_reads_as_the_page_sends_it() {
+        let place = |json: &str| serde_json::from_str::<StartPlace>(json).unwrap();
+        assert_eq!(place(r#"{"kind":"local"}"#), StartPlace::Local { dir: None });
+        assert_eq!(place(r#"{"kind":"local","dir":"/w"}"#), StartPlace::Local { dir: Some("/w".into()) });
+        assert_eq!(place(r#"{"kind":"paneRemote"}"#), StartPlace::PaneRemote { dir: None });
+        assert_eq!(place(r#"{"kind":"computer","name":"box"}"#), StartPlace::Computer { name: "box".into(), dir: None });
+        assert!(serde_json::from_str::<StartPlace>(r#"{"kind":"host","host":"evil"}"#).is_err(), "never a host");
     }
 }

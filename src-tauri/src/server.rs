@@ -472,6 +472,7 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
                 title,
                 from,
                 remote,
+                None,
             )?;
             Ok(json!({ "paneId": pane_id }))
         }

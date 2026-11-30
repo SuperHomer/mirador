@@ -117,7 +117,7 @@ permissions = [
   "allow-release-image",
   "allow-open-whats-new",
   "allow-open-ssh",
-  "allow-start-where",
+  "allow-start-places",
   "allow-ssh-hosts",
   "allow-set-browser-bounds",
   "allow-browser-screenshot",

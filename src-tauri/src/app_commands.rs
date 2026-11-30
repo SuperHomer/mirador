@@ -122,7 +122,7 @@ pub const APP_COMMANDS: &[&str] = &[
     "release_image",
     "open_whats_new",
     "open_ssh",
-    "start_where",
+    "start_places",
     "ssh_hosts",
     "set_browser_bounds",
     "browser_screenshot",

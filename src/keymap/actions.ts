@@ -422,8 +422,8 @@ export const actions: ActionDef[] = [
     // Beside the focused pane, in the tab you are working in.
     run: () => {
       const pane = focusedPane() ?? null;
-      startHere(pane, { harness: "claude" }, "Start Claude Code", (remote) =>
-        openAgent(null, null, pane, false, null, remote !== null),
+      startHere(pane, { harness: "claude" }, "Start Claude Code", (place) =>
+        openAgent(null, null, pane, false, null, place),
       );
     },
   },

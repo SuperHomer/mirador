@@ -1076,17 +1076,16 @@ export const roleHint = (r: AgentRole): string =>
         .filter(Boolean)
         .join(" · ");
 
-/** Starts a team in a tab of its own; `task` goes to its lead. With
- *  `onRemote`, every member runs on the remote `paneId` is on (the Where
- *  step's choice; Rust reads the remote from that pane). With `folder`,
- *  the team that folder on this computer sees, working there. */
+/** Starts a team in a tab of its own; `task` goes to its lead. `place`
+ *  is the Where step's choice (null: here, in `paneId`'s directory): on a
+ *  remote every member runs there; in a folder here, the team that folder
+ *  sees, working there. */
 export const startTeam = (
   team: string,
   task: string | null,
   paneId: string | null,
-  onRemote = false,
-  folder: string | null = null,
-) => invoke<string>("start_team", { team, task, paneId, onRemote, folder });
+  place: StartPlace | null = null,
+) => invoke<string>("start_team", { team, task, paneId, place });
 
 /** What a team tells its members, in estimated tokens, and the least that
  *  costs per turn (`cmux_protocol::TeamWeight`). A lower bound: the
@@ -1436,26 +1435,42 @@ export const openAgent = (
   paneId: string | null,
   tab: boolean,
   harness: Harness | null = null,
-  onRemote = false,
-) => invoke<string>("open_agent", { role, task, paneId, tab, harness, onRemote });
+  place: StartPlace | null = null,
+) => invoke<string>("open_agent", { role, task, paneId, tab, harness, place });
 
-/** Where something started from a remote pane could run instead of here:
- *  the pane's remote, named by the saved computer there, else its host. */
+/** A place something could run instead of here: a saved computer, by its
+ *  name, or the unsaved remote a pane is on, by its host. */
 export interface StartWhere {
   label: string;
   host: string;
   dir: string;
 }
-/** Whether a role, a plain harness or a team started from `paneId` could
- *  run on that pane's remote, and where; null when it can only run here
- *  (a local pane, Codex, a role the remote refuses, a role joining its
- *  tab's team). `start_where`. */
-export const startWhere = (
+/** Where a start could run (`StartPlaces`): `here`, the directory on
+ *  this computer it runs in unless another is picked; besides, the saved
+ *  computers, the one the pane is on first, and the pane's remote when no
+ *  saved computer is it. */
+export interface StartPlaces {
+  here: string | null;
+  computers: StartWhere[];
+  paneRemote: StartWhere | null;
+}
+/** Where the person chose that a start runs (`StartPlace`). Never a host:
+ *  Rust reads the pane's remote from the pane, a computer from the config.
+ *  `dir` is another directory than the place's own. */
+export type StartPlace =
+  | { kind: "local"; dir?: string | null }
+  | { kind: "paneRemote"; dir?: string | null }
+  | { kind: "computer"; name: string; dir?: string | null };
+/** Where a role, a plain harness or a team started from `paneId` could
+ *  run besides here; none when it can only run here (Codex, a role a
+ *  remote refuses, a role joining its tab's team, Windows).
+ *  `start_places`. */
+export const startPlaces = (
   paneId: string | null,
   role: string | null,
   harness: Harness | null,
   team: string | null,
-) => invoke<StartWhere | null>("start_where", { paneId, role, harness, team });
+) => invoke<StartPlaces>("start_places", { paneId, role, harness, team });
 /** Shows a pane alone in its tab; `false` shows the whole tab; absent toggles. */
 export const zoomPane = (paneId: string, zoom: boolean | null = null) =>
   invoke<boolean>("zoom_pane", { paneId, zoom });

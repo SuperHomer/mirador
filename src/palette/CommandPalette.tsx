@@ -17,6 +17,7 @@ import {
   openAgent,
   roleHint,
   setActiveTab,
+  StartPlace,
 } from "../bindings";
 import { acceleratorsByAction, formatAccel } from "../keymap/accelerator";
 import { ActionGroup, actions, openComputersPane } from "../keymap/actions";
@@ -35,6 +36,9 @@ interface Entry {
   command?: boolean;
   /** Already formatted for this platform; absent when nothing is bound. */
   accel?: string;
+  /** It moves on to the next step of the same start (Where › Path)
+   *  rather than running: the palette stays open. */
+  keepOpen?: boolean;
   run: () => void;
 }
 
@@ -55,7 +59,19 @@ interface Step {
   placeholder: string;
   /** What to say when the step has nothing in it. */
   empty: string;
+  /** Its entries are made from the query (a typed path), so they are
+   *  shown as they are, not ranked against it. */
+  unranked?: boolean;
   entries: Entry[];
+}
+
+/** A place picked in Where, for its Path step: what to start with, the
+ *  remote's name ("box", null here), and the directory it means when no
+ *  other is given. */
+interface Choice {
+  place: StartPlace;
+  on: string | null;
+  dir: string | null;
 }
 
 /** `key` tells apart a row shown twice: once in RECENT, once in its group. */
@@ -149,9 +165,6 @@ export function CommandPalette() {
   const [hosts, setHosts] = useState<string[]>([]);
   const [roles, setRoles] = useState<AgentRole[]>([]);
   const [teams, setTeams] = useState<AgentTeam[]>([]);
-  // The folder "In another folder…" picked, and the teams it sees: the
-  // Start Team step again, for there. Forgotten when the palette closes.
-  const [folder, setFolder] = useState<{ path: string; teams: AgentTeam[] } | null>(null);
   const [computers, setComputers] = useState<Computer[]>([]);
   const [markdown, setMarkdown] = useState<MarkdownFiles>({ root: "", files: [] });
   const [recent, setRecent] = useState<string[]>([]);
@@ -231,8 +244,8 @@ export function CommandPalette() {
           hint: roleHint(r),
           run: () => {
             const pane = focusedPane();
-            startHere(pane, { role: r.name }, `Start ${r.name}`, (remote) =>
-              openAgent(r.name, null, pane, false, null, remote !== null),
+            startHere(pane, { role: r.name }, `Start ${r.name}`, (place) =>
+              openAgent(r.name, null, pane, false, null, place),
             );
           },
         })),
@@ -254,28 +267,9 @@ export function CommandPalette() {
           hint: teamHint(t),
           run: () => {
             const pane = focusedPane();
-            startHere(pane, { team: t.name }, `Start team ${t.name}`, (remote) => startTeam(t.name, null, pane, remote !== null));
+            startHere(pane, { team: t.name }, `Start team ${t.name}`, (place) => startTeam(t.name, null, pane, place));
           },
         })),
-        {
-          id: "team:folder",
-          title: "In another folder…",
-          hint: "pick a folder ›",
-          // The palette is closed by now, and the system's dialog has the
-          // focus: once a folder is picked, the palette opens again on
-          // that folder's teams. A cancel leaves everything as it was.
-          run: () => {
-            const start = activeTab(useWorkspaceStore.getState().snapshot)?.cwd ?? null;
-            void pickFolder(start)
-              .then(async (path) => {
-                if (!path) return;
-                const catalog = await agentRoles(null, path);
-                setFolder({ path, teams: catalog.teams });
-                useUiStore.getState().openPalette("team-folder");
-              })
-              .catch((e) => reportFailure("Start a team in another folder", e));
-          },
-        },
       ],
     };
     // ~/.ssh/config aliases.
@@ -338,16 +332,22 @@ export function CommandPalette() {
       })),
     };
     // A step with nothing in it is not offered; "Agents: New Agent…" always
-    // has plain Claude Code, Start Team its "In another folder…", and SSH
-    // to a Computer its "Add a computer…".
+    // has plain Claude Code, and SSH to a Computer its "Add a computer…".
     const steps = [agents, teamStep, ssh, computerStep, markdownStep].filter((st) => st.entries.length > 0);
     return { entries: [...base, ...custom, ...tabEntries], steps };
   }, [customCommands, roles, teams, hosts, computers, markdown, keybindings, tabs]);
 
-  // A start from a remote pane asks where it runs (`startHere`): this
-  // computer first, then the pane's remote with its host and directory.
-  // Never listed at the top: only a start opens it.
+  // A start that could run on a remote asks where it runs (`startHere`):
+  // this computer first, then the pane's remote, then each saved
+  // computer, with its host and directory; then, in Path, the directory
+  // there. Never listed at the top: only a start opens them.
   const pending = useUiStore((s) => s.where);
+  const [choice, setChoice] = useState<Choice | null>(null);
+  const toPath = (c: Choice) => {
+    setChoice(c);
+    setStepId("path");
+    setQuery("");
+  };
   const whereStep = useMemo<Step | null>(() => pending && {
     id: "where",
     title: "Where",
@@ -357,45 +357,100 @@ export function CommandPalette() {
     placeholder: "Where it runs…",
     empty: "No matching place",
     entries: [
-      { id: "where:here", title: "This computer", run: () => pending.go(false) },
       {
-        id: "where:remote",
-        title: `On ${pending.remote.label}`,
-        hint: `${pending.remote.host} · ${pending.remote.dir}`,
-        run: () => pending.go(true),
+        id: "where:here",
+        title: "This computer",
+        keepOpen: true,
+        run: () => toPath({ place: { kind: "local" }, on: null, dir: pending.places.here }),
       },
+      ...(pending.places.paneRemote ? [pending.places.paneRemote] : []).map((r) => ({
+        id: "where:remote",
+        title: `On ${r.label}`,
+        hint: `${r.host} · ${r.dir}`,
+        keepOpen: true,
+        run: () => toPath({ place: { kind: "paneRemote" }, on: r.label, dir: r.dir }),
+      })),
+      ...pending.places.computers.map((c) => ({
+        id: `where:computer:${c.label}`,
+        title: `On ${c.label}`,
+        hint: `${c.host} · ${c.dir}`,
+        keepOpen: true,
+        run: () => toPath({ place: { kind: "computer", name: c.label }, on: c.label, dir: c.dir }),
+      })),
     ],
   }, [pending]);
-  // The teams of the folder picked, each started there at once: the folder
-  // is on this computer, so there is no Where to ask. Never listed at the
-  // top: only "In another folder…" opens it.
-  const folderStep = useMemo<Step | null>(() => {
-    if (!folder) return null;
-    const { path } = folder;
-    const name = path.split(/[\\/]/).filter(Boolean).pop() ?? path;
+  // The place picked, else this computer when Path is asked first.
+  const chosen = useMemo<Choice | null>(
+    () => choice ?? (pending && { place: { kind: "local" }, on: null, dir: pending.places.here }),
+    [choice, pending],
+  );
+
+  const pathCrumb = pending && chosen ? `${pending.label}${chosen.on ? ` on ${chosen.on}` : ""}` : "";
+  // Its own directory, or another: here the system's folder dialog (the
+  // palette is closed by then, and a cancel starts nothing), on a remote
+  // a path typed in the next step.
+  const pathStep = useMemo<Step | null>(() => {
+    if (!pending || !chosen) return null;
+    const { place, on, dir } = chosen;
     return {
-      id: "team-folder",
-      title: "Start Team",
+      id: "path",
+      title: "Path",
       hint: "",
       group: "agents",
-      crumb: `Start Team in ${name}`,
-      placeholder: "Search teams…",
-      empty: `No team in ${name}`,
-      entries: folder.teams.map((t) => ({
-        id: `team-folder:${t.name}`,
-        title: t.name,
-        hint: teamHint(t),
-        run: () =>
-          void startTeam(t.name, null, focusedPane(), false, path).catch((e) => reportFailure(`Start team ${t.name}`, e)),
-      })),
+      crumb: pathCrumb,
+      placeholder: "Which directory…",
+      empty: "No matching path",
+      entries: [
+        { id: "path:current", title: "Current path", hint: dir ?? "", run: () => pending.go(place, on) },
+        place.kind === "local"
+          ? {
+              id: "path:select",
+              title: "Select a path…",
+              hint: "pick a folder",
+              run: () =>
+                void pickFolder(dir)
+                  .then((picked) => picked && pending.go({ kind: "local", dir: picked }, null))
+                  .catch((e) => reportFailure(pending.label, e)),
+            }
+          : {
+              id: "path:select",
+              title: "Select a path…",
+              hint: "type a path ›",
+              keepOpen: true,
+              run: () => {
+                setStepId("path-typed");
+                setQuery(dir ?? "");
+              },
+            },
+      ],
     };
-  }, [folder]);
+  }, [pending, chosen, pathCrumb]);
+  // A path on the remote, typed: the query is the path. Its entries are
+  // what can be run with it, so completions can join "Use".
+  const typedStep = useMemo<Step | null>(() => {
+    if (!pending || !chosen || chosen.place.kind === "local") return null;
+    const { place, on } = chosen;
+    const path = query.trim();
+    return {
+      id: "path-typed",
+      title: "Path",
+      hint: "",
+      group: "agents",
+      crumb: `${pathCrumb} › Path`,
+      placeholder: `Path on ${on}…`,
+      empty: `Type a path on ${on}`,
+      unranked: true,
+      entries: path ? [{ id: "path:use", title: `Use ${path}`, run: () => pending.go({ ...place, dir: path }, on) }] : [],
+    };
+  }, [pending, chosen, pathCrumb, query]);
   const step =
     stepId === "where"
       ? whereStep
-      : stepId === "team-folder"
-        ? folderStep
-        : (steps.find((st) => st.id === stepId) ?? null);
+      : stepId === "path"
+        ? pathStep
+        : stepId === "path-typed"
+          ? typedStep
+          : (steps.find((st) => st.id === stepId) ?? null);
 
   const sections = useMemo<Section[]>(() => {
     const rank = <T,>(items: T[], text: (t: T) => string) =>
@@ -405,7 +460,8 @@ export function CommandPalette() {
         .sort((a, b) => b.score - a.score)
         .map((x) => x.item);
     if (step) {
-      const rows = rank(step.entries, (e) => e.title).map((entry) => ({ kind: "entry" as const, entry }));
+      const shown = step.unranked ? step.entries : rank(step.entries, (e) => e.title);
+      const rows = shown.map((entry) => ({ kind: "entry" as const, entry }));
       return [{ label: null, rows }];
     }
     if (!query) {
@@ -486,7 +542,7 @@ export function CommandPalette() {
       // Focus after the overlay renders.
       requestAnimationFrame(() => inputRef.current?.focus());
     } else {
-      setFolder(null);
+      setChoice(null);
       // Hand focus back to the focused terminal.
       const textarea = document.querySelector<HTMLTextAreaElement>(
         ".pane.focused textarea",
@@ -514,12 +570,19 @@ export function CommandPalette() {
     inputRef.current?.focus();
   };
   const back = () => {
-    // Back from Where is no choice at all: the start is dropped.
+    // Back from Where is no choice at all: the start is dropped. Back
+    // from Path is back to Where when it was asked; from a typed path,
+    // back to Path.
     if (step?.id === "where") return close();
-    // Back from a folder's teams is back to Start Team, here.
-    if (step?.id === "team-folder") {
-      setFolder(null);
-      setStepId("team");
+    if (step?.id === "path") {
+      if (pending?.first !== "where") return close();
+      setChoice(null);
+      setStepId("where");
+      setQuery("");
+      return;
+    }
+    if (step?.id === "path-typed") {
+      setStepId("path");
       setQuery("");
       return;
     }
@@ -534,9 +597,14 @@ export function CommandPalette() {
     }
     // By the id it has inside its step, so a deep entry and the same
     // entry picked in its step are one recent command.
-    // Where's rows are a choice for one start, not commands to run again.
-    // Nor are a picked folder's: the folder is gone once the palette is.
-    if (step?.id !== "where" && step?.id !== "team-folder") rememberRecent(row.entry.id.replace(/^deep:/, ""));
+    if (row.entry.keepOpen) {
+      row.entry.run();
+      inputRef.current?.focus();
+      return;
+    }
+    // Where's and Path's rows are a choice for one start, not commands to
+    // run again.
+    if (!["where", "path", "path-typed"].includes(step?.id ?? "")) rememberRecent(row.entry.id.replace(/^deep:/, ""));
     close();
     row.entry.run();
   };

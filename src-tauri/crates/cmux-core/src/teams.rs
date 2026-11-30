@@ -454,22 +454,62 @@ fn heaviest(seats: &[SeatWeight], team_tokens: u64) -> Vec<PartWeight> {
     out
 }
 
-/// The folder `mira team start --cwd` asked for, if a team can start
-/// there: an absolute path (the CLI resolves a relative one against where
-/// it ran; the app's own directory is nowhere a person can reason about)
-/// to a directory that exists.
+/// The folder on this computer a start asked for (`mira team start
+/// --cwd`, or the app's), if it can start there: an absolute path (the
+/// CLI resolves a relative one against where it ran; the app's own
+/// directory is nowhere a person can reason about) to a directory that
+/// exists.
 pub fn start_folder(cwd: &str) -> Result<String, String> {
     let path = Path::new(cwd);
     if !path.is_absolute() {
-        return Err(format!("--cwd {cwd}: not an absolute path"));
+        return Err(format!("{cwd}: not an absolute path"));
     }
     if !path.exists() {
-        return Err(format!("--cwd {cwd}: no such folder"));
+        return Err(format!("{cwd}: no such folder"));
     }
     if !path.is_dir() {
-        return Err(format!("--cwd {cwd}: not a folder"));
+        return Err(format!("{cwd}: not a folder"));
     }
     Ok(cwd.to_string())
+}
+
+/// Where a start runs, once the place the person chose is resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    /// This computer: in that folder, else where it was started from.
+    Local(Option<String>),
+    /// That ssh host, in that directory there.
+    Remote(String, String),
+}
+
+/// The place `place` stands for. `cfg` names the saved computers and
+/// `pane_remote` is the remote the start's pane is on (host, directory);
+/// each is only an error when the place needs it, so a mirador.json that
+/// does not parse never blocks a start here. A directory on a remote is
+/// not checked or quoted: it reaches a shell only through
+/// `ssh::remote_dir`.
+pub fn resolve_place(
+    cfg: Result<crate::config::Config, String>,
+    pane_remote: Result<(String, String), String>,
+    place: cmux_protocol::StartPlace,
+) -> Result<Place, String> {
+    use cmux_protocol::StartPlace;
+    match place {
+        StartPlace::Local { dir: None } => Ok(Place::Local(None)),
+        StartPlace::Local { dir: Some(dir) } => Ok(Place::Local(Some(start_folder(&dir)?))),
+        StartPlace::Computer { name, dir } => {
+            let (host, dir) = crate::config::computer_at(&cfg?, &name, dir.as_deref())?;
+            Ok(Place::Remote(host, dir))
+        }
+        StartPlace::PaneRemote { dir } => {
+            let (host, own) = pane_remote?;
+            match dir.as_deref().map(str::trim) {
+                None => Ok(Place::Remote(host, own)),
+                Some("") => Err("a directory on that remote cannot be blank".into()),
+                Some(dir) => Ok(Place::Remote(host, dir.into())),
+            }
+        }
+    }
 }
 
 /// Whether a notification from `pane` reaches the person, in a tab running
@@ -524,9 +564,56 @@ mod tests {
         let folder = base.to_str().unwrap();
         assert_eq!(start_folder(folder).as_deref(), Ok(folder));
         let missing = base.join("gone");
-        assert_eq!(start_folder(missing.to_str().unwrap()), Err(format!("--cwd {}: no such folder", missing.display())));
-        assert_eq!(start_folder(file.to_str().unwrap()), Err(format!("--cwd {}: not a folder", file.display())));
-        assert_eq!(start_folder("other"), Err("--cwd other: not an absolute path".to_string()));
+        assert_eq!(start_folder(missing.to_str().unwrap()), Err(format!("{}: no such folder", missing.display())));
+        assert_eq!(start_folder(file.to_str().unwrap()), Err(format!("{}: not a folder", file.display())));
+        assert_eq!(start_folder("other"), Err("other: not an absolute path".to_string()));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// Each place the app can start in: here, in a folder here that is
+    /// there; on a saved computer, by name, in its directory or another;
+    /// on the pane's remote, in its directory or another. Each refuses
+    /// what it cannot run in, and needs only what it uses.
+    #[test]
+    fn a_place_resolves_to_here_or_a_host_and_directory() {
+        use cmux_protocol::StartPlace;
+        let base = std::env::temp_dir().join(format!("mira-place-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let folder = base.to_str().unwrap().to_string();
+        let cfg = || -> Result<crate::config::Config, String> {
+            Ok(serde_json::from_str(r#"{ "computers": [{ "name": "box", "host": "devbox", "dir": "~/work" }] }"#).unwrap())
+        };
+        let pane = || Ok(("lab".to_string(), "/srv".to_string()));
+        let broken = || Err::<crate::config::Config, _>("mirador.json: expected value".to_string());
+        let no_remote = || Err::<(String, String), _>("the pane it was started from is on no remote".to_string());
+        let remote = |h: &str, d: &str| Ok(Place::Remote(h.into(), d.into()));
+
+        // Here, needing neither the file nor a remote.
+        assert_eq!(resolve_place(broken(), no_remote(), StartPlace::Local { dir: None }), Ok(Place::Local(None)));
+        let local = StartPlace::Local { dir: Some(folder.clone()) };
+        assert_eq!(resolve_place(broken(), no_remote(), local), Ok(Place::Local(Some(folder.clone()))));
+        let gone = base.join("gone").to_str().unwrap().to_string();
+        let err = resolve_place(cfg(), pane(), StartPlace::Local { dir: Some(gone.clone()) });
+        assert_eq!(err, Err(format!("{gone}: no such folder")));
+        let err = resolve_place(cfg(), pane(), StartPlace::Local { dir: Some("rel".into()) });
+        assert_eq!(err, Err("rel: not an absolute path".into()));
+
+        // A saved computer: its directory, or the one given.
+        let on = |dir: Option<&str>| StartPlace::Computer { name: "box".into(), dir: dir.map(String::from) };
+        assert_eq!(resolve_place(cfg(), no_remote(), on(None)), remote("devbox", "~/work"));
+        assert_eq!(resolve_place(cfg(), no_remote(), on(Some("~/other"))), remote("devbox", "~/other"));
+        assert_eq!(resolve_place(cfg(), no_remote(), on(Some(" "))), Err("a directory on `box` cannot be blank".into()));
+        assert_eq!(resolve_place(broken(), pane(), on(None)), Err("mirador.json: expected value".into()));
+        let lab = StartPlace::Computer { name: "lab".into(), dir: None };
+        assert_eq!(resolve_place(cfg(), pane(), lab), Err("no computer `lab` (there are: box)".into()));
+
+        // The pane's remote: its directory, or the one given.
+        let there = |dir: Option<&str>| StartPlace::PaneRemote { dir: dir.map(String::from) };
+        assert_eq!(resolve_place(broken(), pane(), there(None)), remote("lab", "/srv"));
+        assert_eq!(resolve_place(broken(), pane(), there(Some("/opt"))), remote("lab", "/opt"));
+        assert_eq!(resolve_place(cfg(), pane(), there(Some(""))), Err("a directory on that remote cannot be blank".into()));
+        let err = resolve_place(cfg(), no_remote(), there(None));
+        assert_eq!(err, Err("the pane it was started from is on no remote".into()));
         std::fs::remove_dir_all(&base).unwrap();
     }
 

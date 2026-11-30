@@ -75,8 +75,8 @@ export function PaneMenu({
       label: "New Agent",
       hint: key("new_agent"),
       run: () =>
-        startHere(pane, { harness: "claude" }, "Start Claude Code", (remote) =>
-          openAgent(null, null, pane, false, null, remote !== null),
+        startHere(pane, { harness: "claude" }, "Start Claude Code", (place) =>
+          openAgent(null, null, pane, false, null, place),
         ),
     },
     { label: "Diff", hint: key("new_diff_pane"), run: tried("Diff", () => openDiff(pane, opensInTab("diff"), null)) },

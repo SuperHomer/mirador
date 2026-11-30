@@ -1,12 +1,17 @@
 import { create } from "zustand";
-import { AgentStatus, StartWhere } from "../bindings";
+import { AgentStatus, StartPlace, StartPlaces } from "../bindings";
 
-/** A start waiting for "here, or on the pane's remote?". */
+/** A start waiting for "here, or on a remote?" and then "in which
+ *  directory?" (`startHere`). */
 export interface PendingWhere {
   /** What is started, as the step's crumb and in a failure: "Start reviewer". */
   label: string;
-  remote: StartWhere;
-  go: (onRemote: boolean) => void;
+  places: StartPlaces;
+  /** The palette step it asks first: Where, or straight Path, on this
+   *  computer, when there is no remote to offer. */
+  first: "where" | "path";
+  /** Starts it at `place`; `on` is that place's name when it is a remote. */
+  go: (place: StartPlace, on: string | null) => void;
 }
 
 /** All of a wall's tiles, the agents in one status, or its tools. */
@@ -108,7 +113,7 @@ export const useUiStore = create<UiStore>((set) => ({
   setError: (error) => set({ error }),
   where: null,
   askWhere: (where) =>
-    set({ where, paletteOpen: true, paletteStep: "where", notificationsOpen: false, activityPane: null }),
+    set({ where, paletteOpen: true, paletteStep: where.first, notificationsOpen: false, activityPane: null }),
   computerDraft: false,
   setComputerDraft: (computerDraft) => set({ computerDraft }),
   togglePalette: () =>
