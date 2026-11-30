@@ -32,6 +32,12 @@ pub fn pi_dir() -> Option<PathBuf> {
     }
 }
 
+/// Whether Pi will load a `mira.ts` extension: ours, or one the person
+/// kept as theirs, which is never reason to offer the setup again.
+pub fn installed() -> bool {
+    pi_dir().is_some_and(|dir| dir.join("extensions").join(FILE).is_file())
+}
+
 /// The extension, calling `mira` at `mira`. Pi's events, in `mira
 /// claude-hook`'s words: `session_start` a session, `agent_start` work,
 /// `agent_settled` the turn's end — not `agent_end`, after which Pi may

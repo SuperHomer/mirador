@@ -4700,7 +4700,8 @@ button.inbox-update:hover {
   white-space: nowrap;
 }
 
-.agent-bar-subagents {
+.agent-bar-subagents,
+.agent-bar-setup {
   margin-left: auto;
   padding: 1px 9px;
   border: 1px solid var(--surface);
@@ -4712,7 +4713,8 @@ button.inbox-update:hover {
   cursor: pointer;
 }
 
-.agent-bar-subagents:hover {
+.agent-bar-subagents:hover,
+.agent-bar-setup:hover {
   color: var(--text);
 }
 

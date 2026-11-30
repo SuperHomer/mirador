@@ -1914,6 +1914,7 @@ mod tests {
             role: None,
             member: None,
             has_activity: false,
+            integration_missing: false,
             name: None,
             model: None,
             effort: None,

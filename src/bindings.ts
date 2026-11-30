@@ -366,6 +366,9 @@ export interface AgentInfo {
   /** A Claude Code agent with a known transcript, or a Codex one with a
    *  known rollout: `getAgentActivity` has something to read. */
   hasActivity: boolean;
+  /** A Pi or OpenCode agent here with no activity because the extension
+   *  or plugin that reports it is not installed: the setup fixes it. */
+  integrationMissing: boolean;
   /** The Claude Code session's name, as `claude agents` lists it. */
   name: string | null;
   model: string | null;

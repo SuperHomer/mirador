@@ -218,19 +218,33 @@ pub fn agent_infos(state: &AppState) -> Vec<cmux_protocol::AgentInfo> {
         .collect();
     let queued: std::collections::HashMap<String, u32> =
         state.queued.lock().unwrap().iter().map(|(pane, q)| (pane.clone(), q.len() as u32)).collect();
+    // Read from disk at most once a list, and only when a pane asks.
+    let pi_installed = std::cell::OnceCell::new();
+    let opencode_installed = std::cell::OnceCell::new();
     let meta = state.meta.lock().unwrap();
     panes
         .into_iter()
         .filter_map(|(tab_id, pane, member)| {
             let m = meta.get(&pane)?;
             let harness = m.harness()?;
+            let has_activity = m.has_activity(rollouts.contains(&pane));
+            let integration_missing = !has_activity
+                && m.remote_host.is_none()
+                && match harness {
+                    cmux_protocol::Harness::Pi => !*pi_installed.get_or_init(cmux_core::pi_integration::installed),
+                    cmux_protocol::Harness::OpenCode => {
+                        !*opencode_installed.get_or_init(cmux_core::opencode_integration::installed)
+                    }
+                    _ => false,
+                };
             Some(cmux_protocol::AgentInfo {
                 tab_id,
                 harness,
                 member,
                 role: m.agent_role.clone(),
                 name: m.agent_name.clone(),
-                has_activity: m.has_activity(rollouts.contains(&pane)),
+                has_activity,
+                integration_missing,
                 model: m.agent_model.clone(),
                 effort: m.agent_effort.clone(),
                 status: m.status(),
@@ -260,15 +274,30 @@ pub fn agent_activity(
     state: &AppState,
     pane_id: &str,
 ) -> Result<cmux_protocol::AgentActivity, String> {
-    let (harness, reported) = {
+    let (harness, reported, remote) = {
         let meta = state.meta.lock().unwrap();
         let m = meta.get(pane_id).filter(|m| m.is_agent()).ok_or("not an agent pane")?;
-        (m.harness(), m.reported_summary())
+        (m.harness(), m.reported_summary(), m.remote_host.is_some())
     };
     if let Some(h @ (cmux_protocol::Harness::Pi | cmux_protocol::Harness::OpenCode)) = harness {
         let session = reported.ok_or_else(|| {
-            let through = if h == cmux_protocol::Harness::Pi { "extension" } else { "plugin" };
-            format!("no context reported yet: {} reports it through the {through} `mira hooks setup` installs", h.label())
+            let (through, installed) = if h == cmux_protocol::Harness::Pi {
+                ("extension", cmux_core::pi_integration::installed as fn() -> bool)
+            } else {
+                ("plugin", cmux_core::opencode_integration::installed as fn() -> bool)
+            };
+            if !remote && !installed() {
+                format!(
+                    "the {} {through} is not installed: palette → App: Set Up Claude Code Integration, or `mira hooks setup`",
+                    h.label()
+                )
+            } else {
+                format!(
+                    "no context reported yet: {} reports it through the {through} `mira hooks setup` installs; \
+                     one started before the setup reports once restarted",
+                    h.label()
+                )
+            }
         })?;
         return Ok(cmux_protocol::AgentActivity { pane_id: pane_id.to_string(), session, subagents: Vec::new() });
     }
@@ -1541,17 +1570,20 @@ pub async fn gpu_sidebar() -> Result<Vec<cmux_protocol::Gpu>, String> {
 /// the offer either way, so a failure is not offered again unasked — the
 /// palette entry is how to retry. Returns what was done, line by line.
 #[tauri::command]
-pub async fn setup_claude_integration() -> Result<Vec<String>, String> {
+pub async fn setup_claude_integration(app: AppHandle) -> Result<Vec<String>, String> {
     use cmux_core::claude_integration as ci;
-    tauri::async_runtime::spawn_blocking(|| {
+    let done = tauri::async_runtime::spawn_blocking(|| {
         ci::mark_offer_answered();
         let mira = mira_binary().ok_or("this build has no mira binary beside it")?;
         let mut done = ci::install_on_path(&mira)?;
         done.extend(ci::all_hooks(ci::Action::Setup, &mira)?);
-        Ok(done)
+        Ok::<_, String>(done)
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+    // A Pi or OpenCode pane that offered this setup stops offering it.
+    broadcast_workspace(&app);
+    Ok(done)
 }
 
 /// "Not now": the offer is not made again. The palette entry remains.
