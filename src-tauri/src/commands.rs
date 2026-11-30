@@ -1536,7 +1536,8 @@ pub async fn gpu_sidebar() -> Result<Vec<cmux_protocol::Gpu>, String> {
 }
 
 /// Sets the integration up: `mira` on PATH (agents and the skills call it
-/// by name), then the hooks (which call it by path) and the skills. Answers
+/// by name), then the hooks (which call it by path) and the skills, and
+/// Codex's, Pi's and OpenCode's where each is installed. Answers
 /// the offer either way, so a failure is not offered again unasked — the
 /// palette entry is how to retry. Returns what was done, line by line.
 #[tauri::command]
@@ -1546,7 +1547,7 @@ pub async fn setup_claude_integration() -> Result<Vec<String>, String> {
         ci::mark_offer_answered();
         let mira = mira_binary().ok_or("this build has no mira binary beside it")?;
         let mut done = ci::install_on_path(&mira)?;
-        done.extend(ci::hooks(ci::Action::Setup, &mira)?);
+        done.extend(ci::all_hooks(ci::Action::Setup, &mira)?);
         Ok(done)
     })
     .await

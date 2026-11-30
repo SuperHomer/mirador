@@ -3589,16 +3589,7 @@ fn hooks(action: &str) -> Result<(), String> {
         other => return Err(format!("unknown hooks action `{other}` (setup|remove)")),
     };
     let mira = own_path()?;
-    for line in claude_integration::hooks(action, &mira)? {
-        println!("{line}");
-    }
-    for line in cmux_core::codex_integration::notify(action, &mira)? {
-        println!("{line}");
-    }
-    for line in cmux_core::pi_integration::extension_setup(action, &mira)? {
-        println!("{line}");
-    }
-    for line in cmux_core::opencode_integration::plugin_setup(action, &mira)? {
+    for line in claude_integration::all_hooks(action, &mira)? {
         println!("{line}");
     }
     if action == Action::Setup {

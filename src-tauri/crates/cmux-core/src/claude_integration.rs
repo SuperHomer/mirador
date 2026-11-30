@@ -187,6 +187,30 @@ pub fn hooks(action: Action, mira: &Path) -> Result<Vec<String>, String> {
     hooks_in(&claude, action, mira)
 }
 
+/// Every harness's hooks: Claude Code's, then Codex's notify, Pi's
+/// extension and OpenCode's plugin, each only where that harness is
+/// installed. What `mira hooks setup` and the app's Set up both do — the
+/// app once did Claude Code's alone, so a Pi set up from the app never
+/// reported its context (#277).
+///
+/// Only Claude Code's failing is an error. Another's is a line of what was
+/// done, and the rest still go: a broken Codex config is no reason to
+/// leave Pi without its extension, nor to hide what was already done.
+pub fn all_hooks(action: Action, mira: &Path) -> Result<Vec<String>, String> {
+    let mut done = hooks(action, mira)?;
+    for (name, result) in [
+        ("Codex", crate::codex_integration::notify(action, mira)),
+        ("Pi", crate::pi_integration::extension_setup(action, mira)),
+        ("OpenCode", crate::opencode_integration::plugin_setup(action, mira)),
+    ] {
+        match result {
+            Ok(lines) => done.extend(lines),
+            Err(e) => done.push(format!("{name}: {e}")),
+        }
+    }
+    Ok(done)
+}
+
 fn hooks_in(claude: &Path, action: Action, mira: &Path) -> Result<Vec<String>, String> {
     let mut done = Vec::new();
     for skill in &SKILLS {

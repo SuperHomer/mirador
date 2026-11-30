@@ -174,8 +174,8 @@ export function ActivityPanel() {
             show: Claude Code once its hooks have reported its transcript (the
             palette's App: Set Up Claude Code Integration installs them), Codex
             once its session file is found, Pi and OpenCode once the extension
-            or plugin <code>mira hooks setup</code> installs has reported their
-            context.
+            or plugin that same setup (or <code>mira hooks setup</code>)
+            installs has reported their context.
           </div>
         ) : !session ? (
           <div className="notif-empty">{error ?? "Reading its transcripts…"}</div>
