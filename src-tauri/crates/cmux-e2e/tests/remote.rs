@@ -509,6 +509,35 @@ fn an_agent_runs_on_a_saved_computer_named_by_on() {
     assert_eq!(listed["remoteHost"], "box", "{listed}");
 }
 
+/// `--dir` beside `--on` moves the agent off the computer's own
+/// directory and keeps its host: the agent runs on the remote in the
+/// directory given, a `~` there being the remote's home, as ever.
+#[test]
+fn an_agent_on_a_saved_computer_runs_in_the_directory_given() {
+    e2e!();
+    let mut sb = Sandbox::new("rondir");
+    sb.sshd();
+    sb.place_remote_mira(VERSION);
+    let (work, other) = (sb.home.join("work"), sb.home.join("other"));
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let path = sb.config.join("mirador/mirador.json");
+    let mut cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    cfg["computers"] = serde_json::json!([{ "name": "devbox", "host": "box", "dir": work.canonicalize().unwrap() }]);
+    std::fs::write(&path, cfg.to_string()).unwrap();
+    sb.launch();
+    let first = sb.first_pane();
+
+    let (code, _, err) = sb.mira(Some(&first), &["agent", "new", "--on", "devbox", "--dir", "~/other", "look around"]);
+    assert_eq!(code, 0, "{err}");
+    let pane = sb.panes().into_iter().find(|p| *p != first).unwrap_or_else(|| sb.fail("no agent pane"));
+    let start = sb.wait_for("the remote agent's start", LONG, || sb.events("start", &pane).into_iter().next());
+    assert_eq!(start["cwd"], other.canonicalize().unwrap().to_str().unwrap());
+    let agents = sb.call(Request::AgentList)["agents"].as_array().cloned().unwrap();
+    let listed = agents.iter().find(|a| a["paneId"] == pane.as_str()).unwrap_or_else(|| sb.fail("not in agent list"));
+    assert_eq!(listed["remoteHost"], "box", "{listed}");
+}
+
 /// The pid of the ssh this computer runs for `pane`'s attach, if any. The
 /// remote is this computer too, so its side of the attach is in the same
 /// process table: `mira attach <pane>`, and the login shell that ran it,

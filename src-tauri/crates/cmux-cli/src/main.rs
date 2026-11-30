@@ -423,6 +423,7 @@ enum Command {
 enum TeamAction {
     /// Start a team (`.mirador/teams/<team>.md`, or yours) in a tab of its
     /// own. TASK goes to its lead as its first message.
+    #[command(group(clap::ArgGroup::new("remote").args(["host", "on"])))]
     Start {
         team: String,
         /// The title of the task's card, instead of its first line.
@@ -433,13 +434,14 @@ enum TeamAction {
         /// still this computer's.
         #[arg(long, requires = "dir")]
         host: Option<String>,
-        /// With --host: the directory there the team works in.
-        #[arg(long, requires = "host")]
+        /// With --host: the directory there the team works in. With --on:
+        /// a directory there other than the computer's own.
+        #[arg(long, requires = "remote")]
         dir: Option<String>,
         /// Run every member on a saved computer (`mira computer add`, or
-        /// the Computers pane): its host and directory, instead of --host
-        /// and --dir.
-        #[arg(long, conflicts_with_all = ["host", "dir"])]
+        /// the Computers pane): its host, instead of --host, and its
+        /// directory unless --dir gives another.
+        #[arg(long, conflicts_with = "host")]
         on: Option<String>,
         /// Start the team in this folder instead of this pane's directory:
         /// the team is the one it sees, and every member works there.
@@ -578,6 +580,7 @@ enum AgentAction {
     /// Start an agent in a pane beside this one: Claude Code, or a role's
     /// harness, model and prompt (its own, then its way of working's).
     /// TASK becomes its first message.
+    #[command(group(clap::ArgGroup::new("remote").args(["host", "on"])))]
     New {
         /// A role this directory sees (`mira agent roles` lists them).
         #[arg(short, long)]
@@ -597,13 +600,14 @@ enum AgentAction {
         /// of this computer's; not Codex, Pi or OpenCode yet.
         #[arg(long, requires = "dir")]
         host: Option<String>,
-        /// With --host: the directory there it works in.
-        #[arg(long, requires = "host")]
+        /// With --host: the directory there it works in. With --on: a
+        /// directory there other than the computer's own.
+        #[arg(long, requires = "remote")]
         dir: Option<String>,
         /// Run it on a saved computer (`mira computer add`, or the
-        /// Computers pane): its host and directory, instead of --host and
-        /// --dir.
-        #[arg(long, conflicts_with_all = ["host", "dir"])]
+        /// Computers pane): its host, instead of --host, and its directory
+        /// unless --dir gives another.
+        #[arg(long, conflicts_with = "host")]
         on: Option<String>,
         #[arg(trailing_var_arg = true)]
         task: Vec<String>,
@@ -4057,8 +4061,8 @@ mod tests {
         }
     }
 
-    /// `--on` names a saved computer in place of `--host` and `--dir`:
-    /// alone, never with either.
+    /// `--on` names a saved computer in place of `--host`, never with it;
+    /// `--dir` beside it picks another directory there.
     #[test]
     fn on_a_saved_computer_stands_for_host_and_directory() {
         let Command::Agent { action: AgentAction::New { host, dir, on, task, .. } } = parse(&["agent", "new", "--on", "box", "look"]) else {
@@ -4069,12 +4073,32 @@ mod tests {
             panic!()
         };
         assert_eq!((host, dir, on.as_deref()), (None, None, Some("box")));
-        for with in [&["--host", "box"][..], &["--dir", "/srv"], &["--host", "box", "--dir", "/srv"]] {
+        for with in [&["--host", "box"][..], &["--host", "box", "--dir", "/srv"]] {
             let agent = [&["mira", "agent", "new", "--on", "box"][..], with, &["look"]].concat();
             assert!(Cli::try_parse_from(agent).is_err(), "{with:?}");
             let team = [&["mira", "team", "start", "squad", "--on", "box"][..], with, &["go"]].concat();
             assert!(Cli::try_parse_from(team).is_err(), "{with:?}");
         }
+    }
+
+    /// `--on` with `--dir` runs on the saved computer's host in that other
+    /// directory; `--dir` still never goes alone.
+    #[test]
+    fn on_a_saved_computer_takes_another_directory_there() {
+        let Command::Agent { action: AgentAction::New { host, dir, on, .. } } =
+            parse(&["agent", "new", "--on", "box", "--dir", "/srv", "look"])
+        else {
+            panic!()
+        };
+        assert_eq!((host, dir.as_deref(), on.as_deref()), (None, Some("/srv"), Some("box")));
+        let Command::Team { action: TeamAction::Start { host, dir, on, .. } } =
+            parse(&["team", "start", "squad", "--on", "box", "--dir", "/srv", "go"])
+        else {
+            panic!()
+        };
+        assert_eq!((host, dir.as_deref(), on.as_deref()), (None, Some("/srv"), Some("box")));
+        assert!(Cli::try_parse_from(["mira", "agent", "new", "--dir", "/srv", "look"]).is_err());
+        assert!(Cli::try_parse_from(["mira", "team", "start", "squad", "--dir", "/srv", "go"]).is_err());
     }
 
     /// `ssh forward` takes a port, or --app for the app's socket: not both,

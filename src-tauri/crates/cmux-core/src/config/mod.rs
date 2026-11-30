@@ -722,6 +722,19 @@ pub fn computer_named(cfg: &Config, name: &str) -> Result<Computer, String> {
     })
 }
 
+/// Where `--on <name>` runs, as (host, directory): the computer's host,
+/// in `dir` when `--dir` gives one, else in the computer's own directory.
+/// The directory is not quoted here; it reaches a shell only through
+/// `ssh::remote_dir`, as the saved one does.
+pub fn computer_at(cfg: &Config, name: &str, dir: Option<&str>) -> Result<(String, String), String> {
+    let computer = computer_named(cfg, name)?;
+    match dir.map(str::trim) {
+        None => Ok((computer.host, computer.dir)),
+        Some("") => Err(format!("a directory on `{}` cannot be blank", computer.name)),
+        Some(dir) => Ok((computer.host, dir.into())),
+    }
+}
+
 /// The usable `agentRoles`, read from the config on disk now. Only part
 /// of the roles a pane sees — `roles::catalog` adds the role files.
 pub fn agent_roles() -> Vec<AgentRole> {
@@ -855,6 +868,20 @@ mod tests {
         assert_eq!(computer_label(&cfg, "gpu.lan", "/srv").as_deref(), Some("gpu"));
         assert_eq!(computer_label(&cfg, "devbox", "/elsewhere"), None, "the host alone could name the wrong one");
         assert_eq!(computer_label(&cfg, "lab", "~"), None, "no computer saved there: the host says it");
+    }
+
+    /// `--on` alone runs in the computer's saved directory; `--dir` with it
+    /// moves only the directory, never the host.
+    #[test]
+    fn a_computer_runs_in_its_own_directory_unless_another_is_given() {
+        let cfg: Config =
+            serde_json::from_str(r#"{ "computers": [{ "name": "box", "host": "devbox", "dir": "~/work" }] }"#).unwrap();
+        let at = |dir| computer_at(&cfg, "box", dir);
+        assert_eq!(at(None), Ok(("devbox".into(), "~/work".into())));
+        assert_eq!(at(Some(" ~/other ")), Ok(("devbox".into(), "~/other".into())));
+        assert_eq!(at(Some("-odd")), Ok(("devbox".into(), "-odd".into())), "kept literal, for ssh::remote_dir");
+        assert_eq!(at(Some("  ")), Err("a directory on `box` cannot be blank".into()));
+        assert_eq!(computer_at(&cfg, "lab", Some("/srv")), Err("no computer `lab` (there are: box)".into()));
     }
 
     #[test]

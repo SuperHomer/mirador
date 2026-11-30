@@ -110,8 +110,8 @@ export function NewMenu({ pane, onClose }: { pane: string; onClose: () => void }
     acted.current = true;
     onClose();
     const task = message.trim() || null;
-    startHere(pane, { role, harness }, `Start ${role ?? HARNESS_LABEL[harness ?? "claude"]}`, (remote) =>
-      openAgent(role, task, pane, false, harness, remote !== null),
+    startHere(pane, { role, harness }, `Start ${role ?? HARNESS_LABEL[harness ?? "claude"]}`, (place) =>
+      openAgent(role, task, pane, false, harness, place),
     );
   };
   const edit = () => {

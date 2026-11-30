@@ -14,8 +14,8 @@ export function EmptyWall({ tab }: { tab: TabSnapshot }) {
   const roles = catalog?.roles ?? [];
   const teams = catalog?.teams ?? [];
   const start = (role: string | null, harness: Harness | null) =>
-    startHere(pane, { role, harness }, `Start ${role ?? HARNESS_LABEL[harness ?? "claude"]}`, (remote) =>
-      openAgent(role, null, pane, false, harness, remote !== null),
+    startHere(pane, { role, harness }, `Start ${role ?? HARNESS_LABEL[harness ?? "claude"]}`, (place) =>
+      openAgent(role, null, pane, false, harness, place),
     );
   return (
     <div className="empty-wall">
@@ -59,8 +59,8 @@ export function EmptyWall({ tab }: { tab: TabSnapshot }) {
                 <button
                   className="empty-wall-link"
                   onClick={() =>
-                    startHere(pane, { team: t.name }, `Start team ${t.name}`, (remote) =>
-                      startTeam(t.name, null, pane, remote !== null),
+                    startHere(pane, { team: t.name }, `Start team ${t.name}`, (place) =>
+                      startTeam(t.name, null, pane, place),
                     )
                   }
                 >

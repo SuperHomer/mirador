@@ -593,6 +593,7 @@ hook. `--json` adds the cwd, branch and when the status last changed.
 mira team list --defined                 # teams this directory can start
 mira team start squad "add OAuth"        # a tab of its own; the task goes to the lead
 mira team start squad --host prod --dir /srv/app "add OAuth"   # every member on prod (see section 8)
+mira team start squad --on prod --dir ~/api "add OAuth"   # a saved computer, in another directory there
 mira team start squad --cwd ../api "add OAuth"   # in another folder here, with the team it sees
 mira team list                           # running teams: each member's state and pane
 mira team add reviewer [--name gate] [task…]  # another member, beside this pane; the task is its first message
@@ -614,7 +615,8 @@ instead: the team is looked up in the catalog that folder sees (its
 `.mirador/teams/` counts), and every member's pane works in it. A
 relative folder is from where `mira` runs, as for any path you type; a
 folder that is not there is refused and opens nothing. It is a folder on
-this computer, so it goes with none of `--host`, `--dir` or `--on`.
+this computer, so it goes with none of `--host`, `--dir` or `--on`; a
+directory on a saved computer is `--on <name> --dir <path>`.
 
 `team cost` estimates, before a team starts, what its prompts cost — the
 team the calling pane's directory sees, refused as `team start` would
@@ -1440,19 +1442,23 @@ mira agent new --host prod --dir /srv/app "look at the failing job"             
 mira agent new --host prod --dir /srv/app --role reviewer "review the auth change"
 mira team start squad --host prod --dir /srv/app "add OAuth"                       # every member there
 mira agent new --on prod "look at the failing job"                                  # a saved computer's host and dir
+mira agent new --on prod --dir ~/api "look at the failing job"                      # its host, in another directory
 ```
 
 `--host` is an alias from `~/.ssh/config` or a destination, and `--dir`
 the directory there the agents work in; the two go together. `--on
-<name>` stands for both: a computer saved in mirador.json's `computers`
-(*Saved computers*, above; `{ "name": "prod", "host": "prod", "dir":
+<name>` stands for the host and, unless `--dir` gives another, the
+directory: a computer saved in mirador.json's `computers` (*Saved
+computers*, above; `{ "name": "prod", "host": "prod", "dir":
 "/srv/app" }`), looked up by the app in its own config, since a `mira`
-on a remote has none. It is refused with `--host` or `--dir`, and an
-unknown name is refused with the names there are; neither opens a pane.
-`agent new` and `team start` ask nothing and follow no pane: without
-`--host` or `--on` they run here, even when run from a remote pane. (In
-the app, starting one from a remote pane asks *This computer* or *On
-<name>*; that is the person's question, not the socket's.) The remote
+on a remote has none. `--dir` with it is a directory there, read as the
+saved one is (a leading `~` is the home there). `--on` is refused with
+`--host`, `--dir` alone is refused, and an unknown name is refused with
+the names there are; none opens a pane. `agent new` and `team start` ask
+nothing and follow no pane: without `--host` or `--on` they run here,
+even when run from a remote pane. (In the app, a start asks *Where* —
+*This computer*, the pane's remote, or a saved computer by name — and
+then *Path*; that is the person's question, not the socket's.) The remote
 needs Linux on x86_64 or aarch64 (other systems: see its `mira`, below),
 ssh by key or agent (nothing answers a password prompt), and Claude
 Code, installed and signed in (`claude setup-token` for agents nobody

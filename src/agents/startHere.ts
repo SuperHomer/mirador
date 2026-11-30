@@ -1,4 +1,4 @@
-import { Harness, StartWhere, startWhere } from "../bindings";
+import { Harness, StartPlace, startPlaces } from "../bindings";
 import { reportFailure, useUiStore } from "../state/uiStore";
 
 /** What is started: a role, a plain harness, or a team. */
@@ -9,25 +9,33 @@ export interface StartWhat {
 }
 
 /**
- * Starts an agent or a team from `pane`, as the person asked: at once when
- * it can only run here — a local pane, Codex, a role the remote refuses, a
- * role joining its tab's team (`start_where` says) — else after the
- * palette's Where step, here or on the pane's remote. `label` ("Start
- * reviewer") is the step's crumb and names a failure in the error bar.
- * `run` starts it, given the remote chosen (null: here; the command is
- * told only "on the remote", Rust reads which from the pane); a failure it
- * does not handle itself goes to the error bar.
+ * Starts an agent or a team from `pane`, as the person asked. The
+ * palette's Where step asks here, on the pane's remote or on a saved
+ * computer, when there is any remote to offer (`start_places` says:
+ * not for Codex, a role a remote refuses, a role joining its tab's
+ * team); its Path step then asks the directory there, the place's own or
+ * another. A team always gets the Path step, Where or not: it is how a
+ * team starts in another folder. An agent with no remote to offer starts
+ * at once, here, as a shortcut means it to. `label` ("Start reviewer")
+ * is the step's crumb and names a failure in the error bar. `run` starts
+ * it at the place chosen (Rust resolves it: a host never comes from the
+ * page), and `on` names that place when it is a remote ("on box"); a
+ * failure it does not handle itself goes to the error bar.
  */
 export function startHere(
   pane: string | null,
   what: StartWhat,
   label: string,
-  run: (remote: StartWhere | null) => Promise<unknown>,
+  run: (place: StartPlace, on: string | null) => Promise<unknown>,
 ) {
-  const start = (remote: StartWhere | null) => void run(remote).catch((e) => reportFailure(label, e));
-  startWhere(pane, what.role ?? null, what.harness ?? null, what.team ?? null).then(
-    (remote) =>
-      remote ? useUiStore.getState().askWhere({ label, remote, go: (on) => start(on ? remote : null) }) : start(null),
+  const start = (place: StartPlace, on: string | null = null) =>
+    void run(place, on).catch((e) => reportFailure(label, e));
+  startPlaces(pane, what.role ?? null, what.harness ?? null, what.team ?? null).then(
+    (places) => {
+      const remote = places.paneRemote !== null || places.computers.length > 0;
+      if (!remote && !what.team) return start({ kind: "local" });
+      useUiStore.getState().askWhere({ label, pane, places, first: remote ? "where" : "path", go: start });
+    },
     (e) => reportFailure(label, e),
   );
 }
