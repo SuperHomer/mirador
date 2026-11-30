@@ -48,6 +48,7 @@ pub mod tasks;
 pub mod team_bundle;
 pub mod teams;
 pub mod telegram;
+pub mod term_paths;
 pub mod trail;
 pub mod transcript;
 pub mod transport;
