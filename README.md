@@ -724,9 +724,13 @@ until gate has read the diff.
 
 `mira team start squad "add OAuth"` (or the palette's *Agents: Start Team…* ›
 *squad*) opens the tab with every member in an even grid, its `⚑` mark in
-the sidebar. To start one in another folder, `mira team start squad --cwd
-../api`, or *Start Team…* › *In another folder…*, which asks for the folder
-and lists the teams it sees: every member works there. Each member gets its role's prompt, then the charter, the
+the sidebar. The palette then asks *Path*: *Current path*, or *Select a
+path…*, a folder dialog here (`mira team start squad --cwd ../api`):
+every member works there, with the team that folder sees. When there is
+a remote to offer — a computer saved, or the remote pane it was started
+from — *Where* comes first (*This computer*, that pane's host, or a
+computer by name; *Remote terminals*, below), and a path there is typed,
+its directories completed as you go. Each member gets its role's prompt, then the charter, the
 team's way of working, and its teammates by name with the commands that
 show their panes and screens; each Claude session is named after its
 member. The task goes to the lead. Every member's launch is worked out
@@ -986,11 +990,13 @@ and tests them, and keeps them in mirador.json:
 ```
 
 A name is letters, digits, `-`, `_` and `.`, and no two computers share
-one. From the app, an agent or a team runs on a computer when you start
-it from a pane there (*Remote terminals*, below). From `mira`, `mira
-agent new --on <name>` and `mira team start --on <name>` run it on a
-saved computer, its host and directory standing in for `--host` and
-`--dir` (*Teams on a remote computer*, below).
+one. From the app, once one is saved, starting an agent or a team from
+any pane asks where it runs, a saved computer among the places
+(*Remote terminals*, below). From `mira`, `mira agent new --on <name>`
+and `mira team start --on <name>` run it on a saved computer, its host
+and directory standing in for `--host` and `--dir`; `--on <name> --dir
+<path>` picks another directory there (*Teams on a remote computer*,
+below).
 
 In the pane, *+ Add a computer* — or the palette's *Pane: Add a Remote
 Computer* — starts a new one: a name, the SSH host (your `~/.ssh/config`
@@ -1047,19 +1053,24 @@ remote agent's pane is a shell on its host, in the directory the agent
 works in. A split with a command (`mira split --command`, `mira run`)
 runs here, and a new tab is local.
 
-Starting an agent or a team from a remote pane asks where it runs, in
-the palette: *This computer*, or *On devbox* — the saved computer with
-that host and directory, else the host — with the directory beside it.
-It is asked wherever the app starts one: the palette, *+ New*, the
-empty wall and the board's frame menu. Esc starts nothing. There is no
-question, and it starts here, when there is no choice:
+Starting an agent or a team asks where it runs, in the palette, when
+there is somewhere else to run it: *Where* lists *This computer*, *On
+<host>* for the remote pane it was started from (unless a saved
+computer is that remote), and *On <name>* for each saved computer, the
+one the pane is on first, each with its host and directory. Then *Path*
+asks in which directory: *Current path*, the place's own, or *Select a
+path…* — a folder dialog here; on a remote, a path you type, its
+directories there completed as you go. It is asked wherever the app
+starts one: the palette, *+ New*, the empty wall, the role and team
+editor and the board's frame menu. Esc starts nothing. A team always
+gets *Path*, so it can start in another folder. There is no *Where*,
+and an agent starts here at once, when there is no choice:
 
-- from a local pane;
-- for Codex, Pi or OpenCode, a role the remote cannot take (one that
+- from a local pane, with no computer saved;
+- for Codex, Pi or OpenCode, a role a remote cannot take (one that
   keeps only some skills or plugins), or a team with such a member;
 - for a role started in a team's tab: it joins that team, and runs
   where the team runs;
-- from the role and team editor, whose own pane is never remote;
 - on Windows, where agents on a remote are not done yet.
 
 `mira` asks nothing: `mira agent new` and `mira team start` run where
@@ -1086,11 +1097,15 @@ mira agent new --host prod --dir /srv/app "look at the failing job"             
 mira agent new --host prod --dir /srv/app --role reviewer "review the auth change"
 mira team start squad --host prod --dir /srv/app "add OAuth"                       # every member there
 mira team start squad --on prod "add OAuth"                                         # a saved computer's host and dir
+mira team start squad --on prod --dir ~/api "add OAuth"                             # its host, in another directory
 ```
 
 `--host` is an alias from `~/.ssh/config` or a destination; `--dir` is the
 directory there the agents work in. `--on` names a computer saved in
-mirador.json (*Computers*, above) instead, and stands for both. A team
+mirador.json (*Computers*, above) instead, and stands for both, or for
+the host alone with a `--dir` of another directory there. `--on` with
+`--host`, or `--dir` alone, is refused; `--cwd` is a folder here, with
+none of them. A team
 started there stays there: `mira team list` names its host, and
 `team add` starts the new member on that computer, in that directory.
 `team restart` starts a member whose agent ended there again, in a
