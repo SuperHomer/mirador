@@ -123,6 +123,7 @@ pub const APP_COMMANDS: &[&str] = &[
     "open_whats_new",
     "open_ssh",
     "start_places",
+    "remote_dirs",
     "ssh_hosts",
     "set_browser_bounds",
     "browser_screenshot",

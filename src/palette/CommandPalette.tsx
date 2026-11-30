@@ -18,6 +18,7 @@ import {
   roleHint,
   setActiveTab,
   StartPlace,
+  remoteDirs,
 } from "../bindings";
 import { acceleratorsByAction, formatAccel } from "../keymap/accelerator";
 import { ActionGroup, actions, openComputersPane } from "../keymap/actions";
@@ -384,7 +385,23 @@ export function CommandPalette() {
     () => choice ?? (pending && { place: { kind: "local" }, on: null, dir: pending.places.here }),
     [choice, pending],
   );
-
+  // The directories listed on the remote for a typed path, by what was
+  // asked: the path up to its last `/`, and a `.` when hidden ones are
+  // wanted. Typing on in a name filters what was listed; a listing that
+  // failed is kept as none, so it is not asked again at each keystroke.
+  const [listed, setListed] = useState<Map<string, string[]>>(new Map());
+  const slash = query.lastIndexOf("/") + 1;
+  const begun = query.slice(slash);
+  const asked = query.slice(0, slash) + (begun.startsWith(".") ? "." : "");
+  const listKey = chosen ? `${JSON.stringify(chosen.place)}|${asked}` : "";
+  useEffect(() => {
+    if (stepId !== "path-typed" || !pending || !chosen || listed.has(listKey)) return;
+    const timer = setTimeout(() => {
+      const keep = (dirs: string[]) => setListed((m) => new Map(m).set(listKey, dirs));
+      remoteDirs(pending.pane, chosen.place, asked).then(keep, () => keep([]));
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [stepId, pending, chosen, listKey, asked, listed]);
   const pathCrumb = pending && chosen ? `${pending.label}${chosen.on ? ` on ${chosen.on}` : ""}` : "";
   // Its own directory, or another: here the system's folder dialog (the
   // palette is closed by then, and a cancel starts nothing), on a remote
@@ -425,8 +442,8 @@ export function CommandPalette() {
       ],
     };
   }, [pending, chosen, pathCrumb]);
-  // A path on the remote, typed: the query is the path. Its entries are
-  // what can be run with it, so completions can join "Use".
+  // A path on the remote, typed: the query is the path. "Use" it, or
+  // pick a directory listed there, which goes into the query to go on.
   const typedStep = useMemo<Step | null>(() => {
     if (!pending || !chosen || chosen.place.kind === "local") return null;
     const { place, on } = chosen;
@@ -440,9 +457,19 @@ export function CommandPalette() {
       placeholder: `Path on ${on}…`,
       empty: `Type a path on ${on}`,
       unranked: true,
-      entries: path ? [{ id: "path:use", title: `Use ${path}`, run: () => pending.go({ ...place, dir: path }, on) }] : [],
+      entries: [
+        ...(path ? [{ id: "path:use", title: `Use ${path}`, run: () => pending.go({ ...place, dir: path }, on) }] : []),
+        ...(listed.get(listKey) ?? [])
+          .filter((dir) => (dir.slice(0, -1).split("/").pop() ?? "").startsWith(begun))
+          .map((dir) => ({
+            id: `path:dir:${dir}`,
+            title: dir,
+            keepOpen: true,
+            run: () => setQuery(dir),
+          })),
+      ],
     };
-  }, [pending, chosen, pathCrumb, query]);
+  }, [pending, chosen, pathCrumb, query, listed, listKey, begun]);
   const step =
     stepId === "where"
       ? whereStep
@@ -543,6 +570,7 @@ export function CommandPalette() {
       requestAnimationFrame(() => inputRef.current?.focus());
     } else {
       setChoice(null);
+      setListed(new Map());
       // Hand focus back to the focused terminal.
       const textarea = document.querySelector<HTMLTextAreaElement>(
         ".pane.focused textarea",

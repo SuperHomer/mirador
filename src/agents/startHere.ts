@@ -34,7 +34,7 @@ export function startHere(
     (places) => {
       const remote = places.paneRemote !== null || places.computers.length > 0;
       if (!remote && !what.team) return start({ kind: "local" });
-      useUiStore.getState().askWhere({ label, places, first: remote ? "where" : "path", go: start });
+      useUiStore.getState().askWhere({ label, pane, places, first: remote ? "where" : "path", go: start });
     },
     (e) => reportFailure(label, e),
   );

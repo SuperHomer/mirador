@@ -536,6 +536,7 @@ pub fn run() {
             whatsnew::open_whats_new,
             commands::open_ssh,
             commands::start_places,
+            commands::remote_dirs,
             commands::ssh_hosts,
             commands::set_browser_bounds,
             commands::browser_screenshot,

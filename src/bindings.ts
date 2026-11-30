@@ -1461,6 +1461,11 @@ export type StartPlace =
   | { kind: "local"; dir?: string | null }
   | { kind: "paneRemote"; dir?: string | null }
   | { kind: "computer"; name: string; dir?: string | null };
+/** The directories on the remote `place` stands for that go on from
+ *  `typed`, each a whole path ending in `/`; Rust resolves the host from
+ *  the place, as a start does. `remote_dirs`. */
+export const remoteDirs = (paneId: string | null, place: StartPlace, typed: string) =>
+  invoke<string[]>("remote_dirs", { paneId, place, typed });
 /** Where a role, a plain harness or a team started from `paneId` could
  *  run besides here; none when it can only run here (Codex, a role a
  *  remote refuses, a role joining its tab's team, Windows).

@@ -496,6 +496,75 @@ pub fn remote_home(host: &str) -> Result<String, String> {
     Ok(home)
 }
 
+/// The directories in the one a typed path is in, on `host`, that go on
+/// from what was typed: each the whole path, ending in `/`, so picking
+/// one goes deeper. `own` is the place's directory, listed when nothing
+/// typed has a `/`. At most [`MAX_COMPLETIONS`], within
+/// [`LIST_TIMEOUT`]; the typed name is matched here, never sent.
+#[cfg(not(windows))]
+pub fn remote_dirs(host: &str, own: &str, typed: &str) -> Result<Vec<String>, String> {
+    let (parent, partial) = completion_parts(typed, own);
+    let child = remote_sh(host).map_err(|e| e.to_string())?;
+    let output = output_within(child, list_dirs_script(&parent), LIST_TIMEOUT).map_err(|e| e.to_string())?;
+    let output = output.ok_or_else(|| format!("{host} did not list {parent} within {}s", LIST_TIMEOUT.as_secs()))?;
+    let listed = remote_answer(host, &output)?;
+    Ok(dir_names(&listed, &partial).into_iter().map(|name| format!("{parent}{name}/")).collect())
+}
+
+/// How long a listing for completions may take: one is asked as the
+/// person types, and one that does not come is no answer.
+#[cfg_attr(windows, allow(dead_code))]
+const LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The most directories a listing completes to.
+#[cfg_attr(windows, allow(dead_code))]
+const MAX_COMPLETIONS: usize = 200;
+
+/// A typed path as the directory to list, up to and including its last
+/// `/`, and the start of the name after it. With no `/`, the directory is
+/// `own`, the place's, so a completion is a whole path there rather than
+/// one a start would read from the home. A `~` alone is the home.
+#[cfg_attr(windows, allow(dead_code))]
+fn completion_parts(typed: &str, own: &str) -> (String, String) {
+    let typed = if typed == "~" { "~/" } else { typed };
+    match typed.rfind('/') {
+        Some(i) => (typed[..=i].to_string(), typed[i + 1..].to_string()),
+        None => (format!("{}/", own.trim_end_matches('/')), typed.to_string()),
+    }
+}
+
+/// The script that lists `parent`'s subdirectories there, one per line,
+/// each ending in `/`. Into it as a start goes ([`remote_dir`]), so `~`
+/// and a leading `-` mean what they mean there; one it cannot enter is
+/// cd's error. Globs that match nothing stay as written and are no
+/// directory.
+#[cfg_attr(windows, allow(dead_code))]
+fn list_dirs_script(parent: &str) -> String {
+    format!(
+        "cd {} || exit 1\nfor d in */ .*/; do [ -d \"$d\" ] && printf '%s\\n' \"$d\"; done\nexit 0\n",
+        remote_dir(parent)
+    )
+}
+
+/// The names in a [`list_dirs_script`] listing that start with `partial`:
+/// only lines ending in `/`, so what a remote's rc files print is not one;
+/// never `.` or `..`; hidden ones only when `partial` starts with `.`, as
+/// a shell completes them. Sorted, at most [`MAX_COMPLETIONS`].
+#[cfg_attr(windows, allow(dead_code))]
+fn dir_names(listing: &str, partial: &str) -> Vec<String> {
+    let mut names: Vec<String> = listing
+        .lines()
+        .filter_map(|l| l.strip_suffix('/'))
+        .filter(|n| !n.is_empty() && *n != "." && *n != ".." && !n.contains('/'))
+        .filter(|n| n.starts_with(partial) && (partial.starts_with('.') || !n.starts_with('.')))
+        .map(String::from)
+        .collect();
+    names.sort();
+    names.dedup();
+    names.truncate(MAX_COMPLETIONS);
+    names
+}
+
 /// Whether `path` is one every shell reads as one word, unquoted.
 pub fn is_plain_path(path: &str) -> bool {
     !path.is_empty() && path.chars().all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c))
@@ -765,6 +834,69 @@ pub fn config_hosts() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A typed path splits at its last `/`; with none, the place's own
+    /// directory is listed, and `~` alone is the home.
+    #[test]
+    fn a_typed_path_is_the_directory_to_list_and_a_name_begun() {
+        let parts = |typed| completion_parts(typed, "~/work");
+        assert_eq!(parts("~"), ("~/".into(), "".into()));
+        assert_eq!(parts("~/x/"), ("~/x/".into(), "".into()));
+        assert_eq!(parts("~/x/sr"), ("~/x/".into(), "sr".into()));
+        assert_eq!(parts("/srv/a"), ("/srv/".into(), "a".into()));
+        assert_eq!(parts("sr"), ("~/work/".into(), "sr".into()));
+        assert_eq!(parts("-x"), ("~/work/".into(), "-x".into()));
+        assert_eq!(completion_parts("", "/"), ("/".into(), "".into()));
+    }
+
+    /// The script goes into the directory as a start does, and never
+    /// holds the name begun: it is matched in Rust.
+    #[test]
+    fn the_listing_script_enters_the_directory_as_a_start_does() {
+        assert!(list_dirs_script("~/").starts_with(r#"cd "$HOME"/'' || exit 1"#));
+        assert!(list_dirs_script("-x/").starts_with("cd './-x/' || exit 1"));
+        assert!(list_dirs_script("/it's/").starts_with(r"cd '/it'\''s/' || exit 1"));
+    }
+
+    /// Only lines ending in `/` are names, never `.` or `..`; hidden ones
+    /// when asked for by a leading `.`; matched, sorted and capped.
+    #[test]
+    fn a_listing_gives_the_names_that_go_on() {
+        let listing = "welcome to box\nsrc/\nscripts/\n./\n../\n.git/\ndocs/\n*/\n";
+        assert_eq!(dir_names(listing, ""), ["*", "docs", "scripts", "src"]);
+        assert_eq!(dir_names(listing, "s"), ["scripts", "src"]);
+        assert_eq!(dir_names(listing, "."), [".git"]);
+        let many: String = (0..300).map(|i| format!("d{i:03}/\n")).collect();
+        let names = dir_names(&many, "d");
+        assert_eq!((names.len(), names[0].as_str(), names[199].as_str()), (200, "d000", "d199"));
+    }
+
+    /// The script run by a real `sh`, its home a scratch one: `~`, a
+    /// leading `-`, and a quote in the path all reach the directory meant.
+    #[cfg(unix)]
+    #[test]
+    fn the_listing_script_lists_subdirectories_in_sh() {
+        let home = std::env::temp_dir().join(format!("mira-list-dirs-{}", std::process::id()));
+        for d in ["a/one", "a/two", "a/.hid", "-x/in", "it's/q"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        std::fs::write(home.join("a/file"), "").unwrap();
+        let list = |parent: &str| {
+            let out = std::process::Command::new("sh")
+                .args(["-c", &list_dirs_script(parent)])
+                .env("HOME", &home)
+                .current_dir(&home)
+                .output()
+                .unwrap();
+            (out.status.success(), dir_names(&String::from_utf8_lossy(&out.stdout), ""))
+        };
+        assert_eq!(list("~/a/"), (true, vec!["one".to_string(), "two".into()]));
+        assert_eq!(list("~/"), (true, vec!["-x".to_string(), "a".into(), "it's".into()]));
+        assert_eq!(list("-x/"), (true, vec!["in".to_string()]));
+        assert_eq!(list(&format!("{}/it's/", home.display())), (true, vec!["q".to_string()]));
+        assert!(!list("~/gone/").0, "a directory it cannot enter is an error");
+        std::fs::remove_dir_all(&home).unwrap();
+    }
 
     /// The app's socket on a remote: in its runtime directory, named for
     /// the local socket — the same name after a restart, another for

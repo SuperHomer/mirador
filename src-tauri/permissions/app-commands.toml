@@ -118,6 +118,7 @@ permissions = [
   "allow-open-whats-new",
   "allow-open-ssh",
   "allow-start-places",
+  "allow-remote-dirs",
   "allow-ssh-hosts",
   "allow-set-browser-bounds",
   "allow-browser-screenshot",

@@ -6,6 +6,8 @@ import { AgentStatus, StartPlace, StartPlaces } from "../bindings";
 export interface PendingWhere {
   /** What is started, as the step's crumb and in a failure: "Start reviewer". */
   label: string;
+  /** The pane it is started from, as the start reads its remote. */
+  pane: string | null;
   places: StartPlaces;
   /** The palette step it asks first: Where, or straight Path, on this
    *  computer, when there is no remote to offer. */

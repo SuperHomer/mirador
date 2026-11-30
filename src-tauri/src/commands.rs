@@ -2416,6 +2416,30 @@ pub fn start_places(
     Ok(cmux_protocol::StartPlaces { here, computers, pane_remote })
 }
 
+/// The directories on the remote `place` stands for that complete what
+/// the person `typed` in the palette's Path step
+/// ([`cmux_core::ssh::remote_dirs`]). The host is resolved here as a
+/// start's is ([`start_place`]): a saved computer by its name, the pane's
+/// remote from the pane, never one from the page.
+#[tauri::command(async)]
+pub fn remote_dirs(
+    state: State<'_, AppState>,
+    pane_id: Option<String>,
+    place: cmux_protocol::StartPlace,
+    typed: String,
+) -> Result<Vec<String>, String> {
+    let Place::Remote(host, dir) = start_place(&state, pane_id.as_deref(), Some(place))? else {
+        return Err("a folder on this computer is picked in the system's dialog".into());
+    };
+    #[cfg(windows)]
+    return {
+        let _ = (host, dir, typed);
+        Ok(Vec::new())
+    };
+    #[cfg(not(windows))]
+    cmux_core::ssh::remote_dirs(&host, &dir, &typed)
+}
+
 /// [`open_agent`], its task logged as given by `from`: a person, from the
 /// app; whoever ran `mira agent new`, from the socket. `harness` is for an
 /// agent without a role: Claude Code, else Codex. `title` is the task's
