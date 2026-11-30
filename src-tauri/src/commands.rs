@@ -220,6 +220,7 @@ pub fn agent_infos(state: &AppState) -> Vec<cmux_protocol::AgentInfo> {
         .collect();
     let queued: std::collections::HashMap<String, u32> =
         state.queued.lock().unwrap().iter().map(|(pane, q)| (pane.clone(), q.len() as u32)).collect();
+    let mut claude_accounts = claude_agent_accounts(state);
     // Read from disk at most once a list, and only when a pane asks.
     let pi_installed = std::cell::OnceCell::new();
     let opencode_installed = std::cell::OnceCell::new();
@@ -260,6 +261,8 @@ pub fn agent_infos(state: &AppState) -> Vec<cmux_protocol::AgentInfo> {
                 branch: m.branch.clone(),
                 remote_host: m.remote_host.clone(),
                 queued: queued.get(&pane).copied().unwrap_or(0),
+                account: claude_accounts.get(&pane).and_then(|(_, label)| label.clone()),
+                claude_config_dir: claude_accounts.remove(&pane).and_then(|(dir, _)| Some(dir?.display().to_string())),
                 pane_id: pane,
             })
         })
@@ -1515,9 +1518,57 @@ pub fn open_usage(
 /// transcripts, so off the main thread; later ones read what was appended.
 #[tauri::command]
 pub async fn account_usage(app: AppHandle) -> Result<Vec<cmux_protocol::AccountUsage>, String> {
-    tauri::async_runtime::spawn_blocking(move || app.state::<AppState>().usage.lock().unwrap().accounts())
-        .await
-        .map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let seen = seen_claude_dirs(&state);
+        let accounts = state.usage.lock().unwrap().accounts(&seen);
+        accounts
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Each Claude Code agent on this computer, by pane: its process and the
+/// transcript its hooks reported, which say the account it runs on. An
+/// agent on a remote has its account there, never one of this machine's.
+fn local_claude_agents(
+    meta: &std::collections::HashMap<String, cmux_core::state::PaneMeta>,
+) -> Vec<(String, Option<u32>, Option<std::path::PathBuf>)> {
+    meta.iter()
+        .filter(|(_, m)| m.harness() == Some(cmux_protocol::Harness::Claude) && m.remote_host.is_none())
+        .map(|(pane, m)| (pane.clone(), m.agent_pid, m.agent_transcript.clone()))
+        .collect()
+}
+
+/// The config directories this computer's Claude Code agents run with:
+/// the accounts usage shows beside the default and the configured ones.
+pub fn seen_claude_dirs(state: &AppState) -> Vec<std::path::PathBuf> {
+    let agents: Vec<_> =
+        local_claude_agents(&state.meta.lock().unwrap()).into_iter().map(|(_, pid, t)| (pid, t)).collect();
+    state.agent_accounts.lock().unwrap().seen(&agents)
+}
+
+/// Each local Claude Code agent's account, by pane: its config directory,
+/// None for the default account, and the label its usage row has.
+fn claude_agent_accounts(
+    state: &AppState,
+) -> std::collections::HashMap<String, (Option<std::path::PathBuf>, Option<String>)> {
+    let agents = local_claude_agents(&state.meta.lock().unwrap());
+    if agents.is_empty() {
+        return Default::default();
+    }
+    let mut accounts = state.agent_accounts.lock().unwrap();
+    let pairs: Vec<_> = agents.iter().map(|(_, pid, t)| (*pid, t.clone())).collect();
+    let homes = cmux_core::usage::claude_homes_here(&accounts.seen(&pairs));
+    agents
+        .into_iter()
+        .filter_map(|(pane, pid, transcript)| {
+            let dir = accounts.config_dir(pid, transcript.as_deref());
+            let (dir, label) = accounts.account(&homes, dir.as_deref())?;
+            let default = homes.first().is_some_and(|h| h.dir == dir);
+            Some((pane, ((!default).then_some(dir), label)))
+        })
+        .collect()
 }
 
 /// Shows the GPU pane if one is open, in whatever tab: it shows every GPU

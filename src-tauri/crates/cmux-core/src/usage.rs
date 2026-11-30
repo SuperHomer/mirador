@@ -11,8 +11,11 @@
 //! list holding a suffix of a key approved or rejected. Only how many
 //! entries each list has is read, never an entry. Claude Code writes its
 //! limits nowhere on disk of its own: they come from what it pipes to its
-//! status line, which `mira claude-statusline` keeps as a snapshot
-//! (`claude-limits.json` in Mirador's data directory). `ANTHROPIC_BASE_URL`
+//! status line, which `mira claude-statusline` keeps as a snapshot, one
+//! per config directory (`claude-limits*.json` in Mirador's data
+//! directory). Each config directory is its own account, with its own
+//! `.claude.json`, settings and transcripts: [`claude_homes`] says which
+//! are shown. `ANTHROPIC_BASE_URL`
 //! set is a gateway it sends to instead of Anthropic's API, shown by host.
 //!
 //! Codex keeps its login in `$CODEX_HOME/auth.json` (`~/.codex`):
@@ -90,6 +93,9 @@ struct OauthAccount {
     /// it is paid, not which plan, and `userRateLimitTier` is often null.
     organization_type: Option<String>,
     email_address: Option<String>,
+    /// The organization signed in to; a personal plan's is named after
+    /// its email, `<email>'s Organization`.
+    organization_name: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -163,20 +169,164 @@ fn read_json<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
     std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
 }
 
+/// One Claude Code account to read: its config directory (settings and
+/// transcripts), its `.claude.json`, and the name `claudeAccounts` gives
+/// it, if any.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClaudeHome {
+    pub json: PathBuf,
+    pub dir: PathBuf,
+    pub name: Option<String>,
+}
+
+impl ClaudeHome {
+    /// The account with its `.claude.json` at `json`, its files in `dir`.
+    pub fn new(json: &Path, dir: &Path) -> Self {
+        Self { json: json.into(), dir: dir.into(), name: None }
+    }
+}
+
+/// Every Claude Code account to show, each directory once: the default
+/// one (`env_dir`, `$CLAUDE_CONFIG_DIR` as the app sees it, else `~/.claude`
+/// beside `~/.claude.json`), then the `configured` ones, then those `seen`
+/// on agents. Any directory named explicitly keeps its `.claude.json`
+/// inside it, as Claude Code does. A configured name names its directory
+/// wherever it comes in the list, the default's included.
+pub fn claude_homes(
+    home: &Path,
+    env_dir: Option<&Path>,
+    configured: &[crate::config::ClaudeAccount],
+    seen: &[PathBuf],
+) -> Vec<ClaudeHome> {
+    let at = |dir: &Path| ClaudeHome::new(&dir.join(".claude.json"), dir);
+    let default = env_dir.map_or_else(|| ClaudeHome::new(&home.join(".claude.json"), &home.join(".claude")), at);
+    let named = configured.iter().map(|a| ClaudeHome {
+        name: Some(a.name.clone()).filter(|n| !n.is_empty()),
+        ..at(Path::new(&a.config_dir))
+    });
+    let mut homes: Vec<ClaudeHome> = Vec::new();
+    for h in std::iter::once(default).chain(named).chain(seen.iter().map(|d| at(d))) {
+        match homes.iter_mut().find(|k| same_dir(&k.dir, &h.dir)) {
+            Some(k) => k.name = k.name.take().or(h.name),
+            None => homes.push(h),
+        }
+    }
+    homes
+}
+
+/// [`claude_homes`] on this machine: the home directory, the app's own
+/// `CLAUDE_CONFIG_DIR` (empty is unset), the `claudeAccounts` in
+/// mirador.json, and `seen`.
+pub fn claude_homes_here(seen: &[PathBuf]) -> Vec<ClaudeHome> {
+    let home = crate::config::home_dir().map(PathBuf::from).unwrap_or_default();
+    let env_dir = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
+    let configured = crate::config::claude_accounts_in(&crate::config::load().0);
+    claude_homes(&home, env_dir.as_deref(), &configured, seen)
+}
+
+/// Whether two paths name one directory as written: `a/b/` is `a/b`. Not
+/// through links, which would need the directory to exist.
+pub(crate) fn same_dir(a: &Path, b: &Path) -> bool {
+    a.components().eq(b.components())
+}
+
+/// What a Claude row is called: its configured `name`; else the
+/// organization it is signed in to, unless that is a personal plan's
+/// (`<email>'s Organization`); else its email's domain; else its
+/// directory's name. Never the whole email, which the sidebar would show.
+pub fn claude_label(name: Option<&str>, org: Option<&str>, email: Option<&str>, dir: &Path) -> Option<String> {
+    let nonblank = |s: &&str| !s.trim().is_empty();
+    name.filter(nonblank)
+        .or(org.filter(nonblank).filter(|o| !o.ends_with("'s Organization")))
+        .or(email.and_then(|e| e.rsplit_once('@')).map(|(_, domain)| domain).filter(nonblank))
+        .map(|s| s.trim().to_string())
+        .or_else(|| dir.file_name().map(|n| n.to_string_lossy().into_owned()))
+}
+
+/// Which account each Claude Code agent runs on, kept between reads: the
+/// agent list is built on every change of the workspace, so a process's
+/// environment is read once per process, and a `.claude.json` (megabytes
+/// of project history, some of them) again only once it changed.
+#[derive(Default)]
+pub struct AgentAccounts {
+    /// Each agent process's `CLAUDE_CONFIG_DIR`, if set.
+    env: std::collections::HashMap<u32, Option<String>>,
+    /// Each `.claude.json`'s organization and email, as of its mtime.
+    signed_in: std::collections::HashMap<PathBuf, SignedIn>,
+}
+
+/// Who a `.claude.json` is signed in as, and when the file was written.
+struct SignedIn {
+    modified: Option<std::time::SystemTime>,
+    org: Option<String>,
+    email: Option<String>,
+}
+
+impl AgentAccounts {
+    /// The config directory an agent runs with ([`crate::agents::claude_config_dir`]),
+    /// its process `pid` and the transcript its hooks reported; None for
+    /// the default account.
+    pub fn config_dir(&mut self, pid: Option<u32>, transcript: Option<&Path>) -> Option<PathBuf> {
+        let env = pid.and_then(|pid| {
+            self.env
+                .entry(pid)
+                .or_insert_with(|| crate::proc_env::process_env_var(pid, "CLAUDE_CONFIG_DIR"))
+                .clone()
+        });
+        crate::agents::claude_config_dir(env.as_deref(), transcript)
+    }
+
+    /// Every distinct config directory of `agents`, each a process and a
+    /// transcript: the accounts seen in use, for [`UsageCache::accounts`].
+    /// Forgets the processes not among them.
+    pub fn seen(&mut self, agents: &[(Option<u32>, Option<PathBuf>)]) -> Vec<PathBuf> {
+        self.env.retain(|pid, _| agents.iter().any(|(p, _)| *p == Some(*pid)));
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for (pid, transcript) in agents {
+            if let Some(dir) = self.config_dir(*pid, transcript.as_deref()) {
+                if !dirs.iter().any(|d| same_dir(d, &dir)) {
+                    dirs.push(dir);
+                }
+            }
+        }
+        dirs
+    }
+
+    /// The account an agent on `dir` (None: the default) is shown under:
+    /// that directory, as one of `homes` names it, and its label, as its
+    /// usage row has it ([`claude_label`]). None when `homes` has no such
+    /// directory, which [`claude_homes`] given it as seen always does.
+    pub fn account(&mut self, homes: &[ClaudeHome], dir: Option<&Path>) -> Option<(PathBuf, Option<String>)> {
+        let home = match dir {
+            None => homes.first()?,
+            Some(dir) => homes.iter().find(|h| same_dir(&h.dir, dir))?,
+        };
+        let modified = std::fs::metadata(&home.json).and_then(|m| m.modified()).ok();
+        let fresh = self.signed_in.get(&home.json).is_some_and(|s| s.modified == modified);
+        if !fresh {
+            let account = read_json::<ClaudeJson>(&home.json).oauth_account;
+            let (org, email) = account.map_or((None, None), |a| (a.organization_name, a.email_address));
+            self.signed_in.insert(home.json.clone(), SignedIn { modified, org, email });
+        }
+        let s = &self.signed_in[&home.json];
+        let label = claude_label(home.name.as_deref(), s.org.as_deref(), s.email.as_deref(), &home.dir);
+        Some((home.dir.clone(), label))
+    }
+}
+
 /// Claude Code's account, from its `.claude.json`, and its settings and
-/// transcripts under `claude_dir`, `api_key_in_env` being whether
+/// transcripts under `home`'s directory, `api_key_in_env` being whether
 /// `ANTHROPIC_API_KEY` is set, `base_url` `ANTHROPIC_BASE_URL`'s value and
 /// `now_ms` the time the windows end. The plan's windows come from the
 /// status line's snapshot at `limits`.
 pub fn claude_usage(
-    claude_json: &Path,
-    claude_dir: &Path,
+    home: &ClaudeHome,
     api_key_in_env: bool,
     base_url: Option<&str>,
     now_ms: u64,
     limits: &Path,
 ) -> AccountUsage {
-    UsageCache::default().claude(claude_json, claude_dir, api_key_in_env, base_url, now_ms, limits)
+    UsageCache::default().claude(home, api_key_in_env, base_url, now_ms, limits)
 }
 
 /// Codex's account, from `config.toml` and `auth.json` under `codex_home`
@@ -197,12 +347,12 @@ pub struct UsageCache {
 }
 
 impl UsageCache {
-    /// Every harness's account, from where each keeps it on this machine.
-    pub fn accounts(&mut self) -> Vec<AccountUsage> {
+    /// Every harness's account, from where each keeps it on this machine:
+    /// a Claude Code one for each of [`claude_homes`], `seen` being the
+    /// config directories agents were seen running in.
+    pub fn accounts(&mut self, seen: &[PathBuf]) -> Vec<AccountUsage> {
         let home = crate::config::home_dir().map(PathBuf::from).unwrap_or_default();
-        let claude_config = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
-        let claude_json = claude_config.as_deref().unwrap_or(&home).join(".claude.json");
-        let claude_dir = claude_config.unwrap_or_else(|| home.join(".claude"));
+        let homes = claude_homes_here(seen);
         // The key Claude Code sees is its pane's: the interactive shell's
         // environment, which a Dock-launched app does not inherit, or the
         // app's own, which its panes do. On Windows the shell's is never
@@ -213,30 +363,62 @@ impl UsageCache {
         let is_set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
         let value = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
         let now_ms = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-        vec![
-            self.claude(
-                &claude_json,
-                &claude_dir,
-                api_key_in_env,
-                value("ANTHROPIC_BASE_URL").as_deref(),
-                now_ms,
-                &claude_limits_path(),
-            ),
-            self.codex(&codex_home, &is_set, value("OPENAI_BASE_URL").as_deref(), now_ms),
-        ]
+        let limits = |dir: &Path| claude_limits_path_for(Some(dir));
+        let mut accounts =
+            self.claudes(&homes, api_key_in_env, value("ANTHROPIC_BASE_URL").as_deref(), now_ms, &limits);
+        accounts.push(self.codex(&codex_home, &is_set, value("OPENAI_BASE_URL").as_deref(), now_ms));
+        accounts
+    }
+
+    /// Each of `homes`' accounts, as [`UsageCache::claude`] reads one,
+    /// `limits` giving a config directory's snapshot.
+    pub fn claudes(
+        &mut self,
+        homes: &[ClaudeHome],
+        api_key_in_env: bool,
+        base_url: Option<&str>,
+        now_ms: u64,
+        limits: &dyn Fn(&Path) -> PathBuf,
+    ) -> Vec<AccountUsage> {
+        let mut accounts = Vec::new();
+        let mut transcripts = Vec::new();
+        for h in homes {
+            let (usage, read) = self.claude_read(h, api_key_in_env, base_url, now_ms, &limits(&h.dir));
+            accounts.push(usage);
+            transcripts.extend(read);
+        }
+        // Once, over every account's: one cache holds them all.
+        self.claude.retain(|p| transcripts.iter().any(|t| t == p));
+        accounts
     }
 
     /// [`claude_usage`], reading only what changed since the last call.
     pub fn claude(
         &mut self,
-        claude_json: &Path,
-        claude_dir: &Path,
+        home: &ClaudeHome,
         api_key_in_env: bool,
         base_url: Option<&str>,
         now_ms: u64,
         limits: &Path,
     ) -> AccountUsage {
-        let json = read_json::<ClaudeJson>(claude_json);
+        let (usage, transcripts) = self.claude_read(home, api_key_in_env, base_url, now_ms, limits);
+        // A file last written before the window counts nothing any more.
+        self.claude.retain(|p| transcripts.iter().any(|t| t == p));
+        usage
+    }
+
+    /// [`UsageCache::claude`], and the transcripts it read, leaving the
+    /// cache's other files for the caller to forget.
+    fn claude_read(
+        &mut self,
+        home: &ClaudeHome,
+        api_key_in_env: bool,
+        base_url: Option<&str>,
+        now_ms: u64,
+        limits: &Path,
+    ) -> (AccountUsage, Vec<PathBuf>) {
+        let claude_dir = home.dir.as_path();
+        let json = read_json::<ClaudeJson>(&home.json);
         let account = json.oauth_account;
         let helper = read_json::<ClaudeSettings>(&claude_dir.join("settings.json")).api_key_helper.is_some();
         let answers = json.custom_api_key_responses.unwrap_or_default();
@@ -259,7 +441,9 @@ impl UsageCache {
             // yes. A guess at the next answer.
             (false, true, false, false) => Login::ApiKey,
         };
-        let (plan, email) = account.map_or((None, None), |a| (a.organization_type, a.email_address));
+        let (plan, email, org) =
+            account.map_or((None, None, None), |a| (a.organization_type, a.email_address, a.organization_name));
+        let label = claude_label(home.name.as_deref(), org.as_deref(), email.as_deref(), claude_dir);
         // On a plan the list price is not what is paid: no cost, not a cost
         // that reads as a bill.
         let mut totals = Totals::new(now_ms, login == Login::ApiKey);
@@ -274,8 +458,6 @@ impl UsageCache {
                 keep_newest(&mut refused, *r);
             }
         }
-        // A file last written before the window counts nothing any more.
-        self.claude.retain(|p| transcripts.iter().any(|t| t == p));
         // The windows are the plan's: an API key has none.
         let on_plan = matches!(login, Login::Subscription | Login::PlanOrApiKey);
         let (limits, as_of) =
@@ -284,12 +466,14 @@ impl UsageCache {
         let limits_setup =
             no_limits && !crate::claude_integration::status_line_installed(&claude_dir.join("settings.json"));
         let limits_note = no_limits.then(|| no_limits_note(limits_setup));
-        AccountUsage {
+        let usage = AccountUsage {
             harness: Harness::Claude,
             login,
             // A plan that is not what usage is billed to would mislead.
             plan: plan.filter(|_| matches!(login, Login::Subscription | Login::PlanOrApiKey)),
             email,
+            label,
+            config_dir: Some(claude_dir.display().to_string()),
             note,
             provider: provider(None, base_url),
             limits,
@@ -299,7 +483,8 @@ impl UsageCache {
             in_use: in_use(login, &totals),
             five_hours: totals.five_hours,
             seven_days: totals.seven_days,
-        }
+        };
+        (usage, transcripts)
     }
 
     /// [`codex_usage`], reading only what changed since the last call.
@@ -376,6 +561,8 @@ impl UsageCache {
             login,
             plan,
             email: None,
+            label: None,
+            config_dir: None,
             note,
             provider,
             limits,
@@ -748,9 +935,39 @@ pub struct ClaudeLimits {
     pub saved_at: u64,
 }
 
-/// Where the snapshot is kept.
-pub fn claude_limits_path() -> PathBuf {
-    crate::session::data_dir().join("claude-limits.json")
+/// Where the snapshot of the account in `config_dir` is kept: None, or
+/// an empty one, for the one Claude Code runs on with no
+/// `CLAUDE_CONFIG_DIR`. The status line writing it passes the variable as
+/// it finds it, and the app reading it the directory it reads the
+/// account from: both come through here, so a `~` or a trailing
+/// separator on either side is the same file.
+pub fn claude_limits_path_for(config_dir: Option<&Path>) -> PathBuf {
+    let home = crate::config::home_dir().map(PathBuf::from).unwrap_or_default();
+    let expanded = config_dir
+        .and_then(|d| crate::config::expand_tilde(d.to_string_lossy().trim()))
+        .map(PathBuf::from);
+    limits_file(&crate::session::data_dir(), &home.join(".claude"), expanded.as_deref())
+}
+
+/// The snapshot for `config_dir` in `data_dir`. The default account,
+/// `default_dir`, keeps `claude-limits.json`, the one file there was
+/// before there were accounts, so a snapshot from then still shows; any
+/// other directory a file named by a hash of its path, so one account's
+/// limits never show on another's row.
+fn limits_file(data_dir: &Path, default_dir: &Path, config_dir: Option<&Path>) -> PathBuf {
+    match config_dir.filter(|d| !same_dir(d, default_dir)) {
+        None => data_dir.join("claude-limits.json"),
+        Some(dir) => {
+            // FNV-1a over the path as written, components rejoined so a
+            // trailing separator does not make another file. Stable
+            // across runs, unlike std's hasher.
+            let key: PathBuf = dir.components().collect();
+            let hash = key.to_string_lossy().bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+                (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+            });
+            data_dir.join(format!("claude-limits-{hash:016x}.json"))
+        }
+    }
 }
 
 /// The plan windows in a status line's JSON, five hours first; none for
@@ -885,7 +1102,7 @@ mod tests {
     fn claude_totals_count_each_reply_once_by_its_own_time() {
         let dir = temp_dir("claude-totals");
         claude_projects(&dir);
-        let usage = claude_usage(&write(&dir, ".claude.json", OAUTH), &dir, false, None, now(), &no_snapshot());
+        let usage = claude_usage(&ClaudeHome::new(&write(&dir, ".claude.json", OAUTH), &dir), false, None, now(), &no_snapshot());
         let (five, seven) = (&usage.five_hours, &usage.seven_days);
         // The repeated reply at its last entry's usage, and the subagent's.
         assert_eq!((five.input, five.output), (105, 10));
@@ -900,7 +1117,7 @@ mod tests {
     fn claude_totals_on_an_api_key_cost_the_priced_replies() {
         let dir = temp_dir("claude-cost");
         claude_projects(&dir);
-        let usage = claude_usage(&write(&dir, ".claude.json", OAUTH), &dir, true, None, now(), &no_snapshot());
+        let usage = claude_usage(&ClaudeHome::new(&write(&dir, ".claude.json", OAUTH), &dir), true, None, now(), &no_snapshot());
         let opus = crate::pricing::rates("claude-opus-5-5").unwrap();
         let priced = crate::pricing::cost(opus, Usage { input: 105, output: 10, ..Default::default() });
         // The unknown model's tokens are counted, with no cost.
@@ -945,7 +1162,7 @@ mod tests {
 
     /// One session's five-hour input, read through `cache`.
     fn input_5h(cache: &mut UsageCache, dir: &Path, now_ms: u64) -> (u64, u64) {
-        let usage = cache.claude(&dir.join(".claude.json"), dir, false, None, now_ms, &no_snapshot());
+        let usage = cache.claude(&ClaudeHome::new(&dir.join(".claude.json"), dir), false, None, now_ms, &no_snapshot());
         (usage.five_hours.input, usage.seven_days.input)
     }
 
@@ -1007,10 +1224,152 @@ mod tests {
         assert_eq!(cache.claude.consumed(&path), None);
     }
 
+    /// A config directory signed in to `org`'s plan `plan` as `email`,
+    /// with one reply of `input` tokens an hour ago.
+    fn account(name: &str, plan: &str, org: &str, email: &str, input: u64) -> ClaudeHome {
+        let dir = temp_dir(name);
+        let json = serde_json::json!({ "oauthAccount": {
+            "organizationType": plan, "organizationName": org, "emailAddress": email,
+        } });
+        write(&dir, ".claude.json", &json.to_string());
+        let line = reply("2026-11-02T11:00:00.000Z", &format!("msg_{name}"), "claude-opus-5-5", input, 0);
+        write_at(&dir, "projects/-repo/s1.jsonl", &format!("{line}\n"), now());
+        ClaudeHome::new(&dir.join(".claude.json"), &dir)
+    }
+
+    #[test]
+    fn two_config_dirs_are_two_accounts_each_with_its_own_plan_and_totals() {
+        let work = account("acct-work", "claude_team", "Acme Corp", "me@acme.example", 300);
+        let mine = account("acct-mine", "claude_max", "me@mail.example's Organization", "me@mail.example", 40);
+        let data = temp_dir("acct-data");
+        let limits = |dir: &Path| limits_file(&data, &std::env::temp_dir().join("nowhere/.claude"), Some(dir));
+        let homes = [work.clone(), mine.clone()];
+        let files = homes.each_ref().map(|h| h.dir.join("projects/-repo/s1.jsonl"));
+        let mut cache = UsageCache::default();
+        for _ in 0..2 {
+            let rows = cache.claudes(&homes, false, None, now(), &limits);
+            // One cache holds both: reading one never forgets the other's.
+            assert!(files.iter().all(|f| cache.claude.consumed(f).is_some()));
+            let shown: Vec<_> = rows
+                .iter()
+                .map(|u| (u.plan.as_deref(), u.label.as_deref(), u.five_hours.input))
+                .collect();
+            assert_eq!(shown, [(Some("claude_team"), Some("Acme Corp"), 300), (Some("claude_max"), Some("mail.example"), 40)]);
+            assert_eq!(rows[0].config_dir, Some(work.dir.display().to_string()));
+        }
+        // And `claude`, which forgets what it did not read itself, still
+        // counts the account it reads.
+        assert_eq!(cache.claude(&mine, false, None, now(), &limits(&mine.dir)).five_hours.input, 40);
+    }
+
+    #[test]
+    fn one_accounts_limits_never_show_on_another() {
+        let a = account("limits-a", "claude_max", "", "a@a.example", 1);
+        let b = account("limits-b", "claude_max", "", "b@b.example", 1);
+        let data = temp_dir("limits-data");
+        let default = a.dir.clone();
+        let path_a = limits_file(&data, &default, Some(&a.dir));
+        let path_b = limits_file(&data, &default, Some(&b.dir));
+        // The default account keeps the file from before accounts.
+        assert_eq!(path_a, data.join("claude-limits.json"));
+        assert_eq!(limits_file(&data, &default, None), path_a);
+        assert_ne!(path_b, path_a);
+        // A trailing separator is the same directory, the same file.
+        let b_slash = PathBuf::from(format!("{}/", b.dir.display()));
+        assert_eq!(limits_file(&data, &default, Some(&b_slash)), path_b);
+        assert!(save_claude_limits(&path_a, STATUSLINE.as_bytes(), now() - HOUR_MS).unwrap());
+        assert_eq!(claude_usage(&a, false, None, now(), &path_a).limits.len(), 2);
+        let other = claude_usage(&b, false, None, now(), &path_b);
+        assert_eq!((other.limits.len(), other.as_of), (0, None));
+    }
+
+    #[test]
+    fn a_claude_row_is_labelled_without_its_whole_email() {
+        let dir = std::env::temp_dir().join(".claude-work");
+        let label = |name, org, email| claude_label(name, org, email, &dir);
+        let email = Some("me@acme.example");
+        assert_eq!(label(Some(" Work "), Some("Acme"), email).as_deref(), Some("Work"));
+        assert_eq!(label(None, Some("Acme"), email).as_deref(), Some("Acme"));
+        assert_eq!(label(Some("  "), Some("me@acme.example's Organization"), email).as_deref(), Some("acme.example"));
+        assert_eq!(label(None, Some(""), Some("no-at-sign")).as_deref(), Some(".claude-work"));
+        assert_eq!(label(None, None, None).as_deref(), Some(".claude-work"));
+    }
+
+    #[test]
+    fn each_config_dir_is_listed_once_default_then_configured_then_seen() {
+        let root = std::env::temp_dir().join("mira-homes");
+        let home = root.join("me");
+        let work = root.join("work");
+        let side = root.join("side");
+        let configured = [
+            crate::config::ClaudeAccount { name: "Work".into(), config_dir: work.display().to_string() },
+            crate::config::ClaudeAccount { name: "Mine".into(), config_dir: home.join(".claude").display().to_string() },
+        ];
+        let seen = [side.clone(), PathBuf::from(format!("{}/", work.display())), home.join(".claude")];
+        let homes = claude_homes(&home, None, &configured, &seen);
+        let listed: Vec<_> = homes.iter().map(|h| (h.json.clone(), h.dir.clone(), h.name.as_deref())).collect();
+        assert_eq!(
+            listed,
+            [
+                // Without CLAUDE_CONFIG_DIR its .claude.json is the home's,
+                // and the name configured for its directory is its own.
+                (home.join(".claude.json"), home.join(".claude"), Some("Mine")),
+                (work.join(".claude.json"), work.clone(), Some("Work")),
+                (side.join(".claude.json"), side.clone(), None),
+            ]
+        );
+        // With it, the default's .claude.json is inside that directory.
+        let homes = claude_homes(&home, Some(&work), &[], std::slice::from_ref(&work));
+        assert_eq!(homes, [ClaudeHome::new(&work.join(".claude.json"), &work)]);
+    }
+
+    #[test]
+    fn an_agent_is_on_the_account_of_its_config_dir() {
+        let work = account("agent-work", "claude_team", "Acme Corp", "me@acme.example", 1);
+        let mine = account("agent-mine", "claude_max", "", "me@mail.example", 1);
+        let transcript = work.dir.join("projects/-repo/s1.jsonl");
+        let mut accounts = AgentAccounts::default();
+        // No process to read here: the transcript decides, and an agent
+        // with neither is on the default account, seen as nothing.
+        let seen = accounts.seen(&[(None, Some(transcript.clone())), (None, None), (None, Some(transcript))]);
+        assert_eq!(seen, std::slice::from_ref(&work.dir));
+        let homes = claude_homes(&mine.dir, Some(&mine.dir), &[], &seen);
+        assert_eq!(
+            accounts.account(&homes, Some(&work.dir)),
+            Some((work.dir.clone(), Some("Acme Corp".into())))
+        );
+        assert_eq!(accounts.account(&homes, None), Some((mine.dir.clone(), Some("mail.example".into()))));
+        // A changed sign-in is read again.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let json = serde_json::json!({ "oauthAccount": { "organizationName": "Acme Labs" } });
+        write(&work.dir, ".claude.json", &json.to_string());
+        assert_eq!(accounts.account(&homes, Some(&work.dir)).unwrap().1.as_deref(), Some("Acme Labs"));
+        assert_eq!(accounts.account(&homes, Some(Path::new("/elsewhere"))), None);
+    }
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn an_agent_process_s_own_config_dir_wins_and_is_read_once() {
+        let dir = temp_dir("agent-env");
+        let mut child = crate::proc_env::sleeping_child("CLAUDE_CONFIG_DIR", &dir);
+        let pid = child.id();
+        let mut accounts = AgentAccounts::default();
+        let elsewhere = std::env::temp_dir().join("other/projects/-repo/s1.jsonl");
+        let seen = accounts.seen(&[(Some(pid), Some(elsewhere))]);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(seen, std::slice::from_ref(&dir));
+        // Gone now, and still known: its environment was read once.
+        assert_eq!(accounts.config_dir(Some(pid), None), Some(dir));
+        // Forgotten once it is no agent's.
+        accounts.seen(&[]);
+        assert!(accounts.env.is_empty());
+    }
+
     #[test]
     fn a_claude_sign_in_is_a_subscription_with_its_plan() {
         let dir = temp_dir("claude-sub");
-        let usage = claude_usage(&write(&dir, ".claude.json", OAUTH), &dir, false, None, now(), &no_snapshot());
+        let usage = claude_usage(&ClaudeHome::new(&write(&dir, ".claude.json", OAUTH), &dir), false, None, now(), &no_snapshot());
         assert_eq!(usage.login, Login::Subscription);
         assert_eq!(usage.plan.as_deref(), Some("claude_max"));
         assert_eq!(usage.email.as_deref(), Some("dev@example.com"));
@@ -1028,17 +1387,17 @@ mod tests {
     fn an_approved_env_key_wins_over_a_claude_sign_in() {
         let dir = temp_dir("claude-key");
         let json = write(&dir, ".claude.json", &oauth_with(r#""abcdefghij0123456789""#, ""));
-        let usage = claude_usage(&json, &dir, true, None, now(), &no_snapshot());
+        let usage = claude_usage(&ClaudeHome::new(&json, &dir), true, None, now(), &no_snapshot());
         assert_eq!((usage.login, usage.plan, usage.note), (Login::ApiKey, None, None));
         // Without the key in the environment, the approval is moot.
-        assert_eq!(claude_usage(&json, &dir, false, None, now(), &no_snapshot()).login, Login::Subscription);
+        assert_eq!(claude_usage(&ClaudeHome::new(&json, &dir), false, None, now(), &no_snapshot()).login, Login::Subscription);
     }
 
     #[test]
     fn a_declined_env_key_leaves_the_plan_with_a_note() {
         let dir = temp_dir("claude-declined");
         let json = write(&dir, ".claude.json", &oauth_with("", r#""abcdefghij0123456789""#));
-        let usage = claude_usage(&json, &dir, true, None, now(), &no_snapshot());
+        let usage = claude_usage(&ClaudeHome::new(&json, &dir), true, None, now(), &no_snapshot());
         assert_eq!(usage.login, Login::Subscription);
         assert_eq!(usage.plan.as_deref(), Some("claude_max"));
         assert_eq!(usage.note.as_deref(), Some("API key in env, declined"));
@@ -1046,14 +1405,14 @@ mod tests {
         assert_eq!(usage.five_hours.cost, None);
         // Declined with no sign-in: nothing is billed at all.
         let alone = write(&dir, "alone.json", r#"{"customApiKeyResponses":{"approved":[],"rejected":["x"]}}"#);
-        assert_eq!(claude_usage(&alone, &dir, true, None, now(), &no_snapshot()).login, Login::None);
+        assert_eq!(claude_usage(&ClaudeHome::new(&alone, &dir), true, None, now(), &no_snapshot()).login, Login::None);
     }
 
     #[test]
     fn a_key_both_approved_and_rejected_is_plan_or_key() {
         let dir = temp_dir("claude-both");
         let json = write(&dir, ".claude.json", &oauth_with(r#""a""#, r#""b""#));
-        let usage = claude_usage(&json, &dir, true, None, now(), &no_snapshot());
+        let usage = claude_usage(&ClaudeHome::new(&json, &dir), true, None, now(), &no_snapshot());
         assert_eq!((usage.login, usage.plan.as_deref()), (Login::PlanOrApiKey, Some("claude_max")));
         assert_eq!(usage.five_hours.cost, None);
     }
@@ -1062,9 +1421,9 @@ mod tests {
     fn a_key_never_asked_about_is_taken_as_a_key() {
         let dir = temp_dir("claude-unasked");
         let json = write(&dir, ".claude.json", OAUTH);
-        assert_eq!(claude_usage(&json, &dir, true, None, now(), &no_snapshot()).login, Login::ApiKey);
+        assert_eq!(claude_usage(&ClaudeHome::new(&json, &dir), true, None, now(), &no_snapshot()).login, Login::ApiKey);
         let empty = write(&dir, "empty.json", &oauth_with("", ""));
-        assert_eq!(claude_usage(&empty, &dir, true, None, now(), &no_snapshot()).login, Login::ApiKey);
+        assert_eq!(claude_usage(&ClaudeHome::new(&empty, &dir), true, None, now(), &no_snapshot()).login, Login::ApiKey);
     }
 
     #[test]
@@ -1072,17 +1431,17 @@ mod tests {
         let dir = temp_dir("claude-helper");
         let json = write(&dir, ".claude.json", &oauth_with("", r#""b""#));
         write(&dir, "settings.json", r#"{"apiKeyHelper":"~/bin/key.sh"}"#);
-        assert_eq!(claude_usage(&json, &dir, false, None, now(), &no_snapshot()).login, Login::ApiKey);
-        assert_eq!(claude_usage(&json, &dir, true, None, now(), &no_snapshot()).login, Login::ApiKey);
+        assert_eq!(claude_usage(&ClaudeHome::new(&json, &dir), false, None, now(), &no_snapshot()).login, Login::ApiKey);
+        assert_eq!(claude_usage(&ClaudeHome::new(&json, &dir), true, None, now(), &no_snapshot()).login, Login::ApiKey);
     }
 
     #[test]
     fn claude_signed_out_or_missing_is_no_login() {
         let dir = temp_dir("claude-none");
-        let out = claude_usage(&write(&dir, ".claude.json", r#"{"hasCompletedOnboarding":true}"#), &dir, false, None, now(), &no_snapshot());
+        let out = claude_usage(&ClaudeHome::new(&write(&dir, ".claude.json", r#"{"hasCompletedOnboarding":true}"#), &dir), false, None, now(), &no_snapshot());
         assert_eq!((out.login, out.plan, out.email), (Login::None, None, None));
-        assert_eq!(claude_usage(&dir.join("missing.json"), &dir, false, None, now(), &no_snapshot()).login, Login::None);
-        assert_eq!(claude_usage(&write(&dir, "bad.json", "{not json"), &dir, false, None, now(), &no_snapshot()).login, Login::None);
+        assert_eq!(claude_usage(&ClaudeHome::new(&dir.join("missing.json"), &dir), false, None, now(), &no_snapshot()).login, Login::None);
+        assert_eq!(claude_usage(&ClaudeHome::new(&write(&dir, "bad.json", "{not json"), &dir), false, None, now(), &no_snapshot()).login, Login::None);
     }
 
     #[test]
@@ -1120,13 +1479,13 @@ mod tests {
         let dir = temp_dir("in-use");
         let none = dir.join("missing.json");
         // Signed out, nothing used: a harness never used here.
-        assert!(!claude_usage(&none, &dir, false, None, now(), &no_snapshot()).in_use);
+        assert!(!claude_usage(&ClaudeHome::new(&none, &dir), false, None, now(), &no_snapshot()).in_use);
         // Signed in, nothing used yet.
-        assert!(claude_usage(&write(&dir, ".claude.json", OAUTH), &dir, false, None, now(), &no_snapshot()).in_use);
+        assert!(claude_usage(&ClaudeHome::new(&write(&dir, ".claude.json", OAUTH), &dir), false, None, now(), &no_snapshot()).in_use);
         // Signed out, but used lately: a key since removed.
         let line = reply("2026-11-02T11:00:00.000Z", "msg_a", "claude-opus-5-5", 10, 0);
         write_at(&dir, "projects/-repo/s1.jsonl", &format!("{line}\n"), now());
-        assert!(claude_usage(&none, &dir, false, None, now(), &no_snapshot()).in_use);
+        assert!(claude_usage(&ClaudeHome::new(&none, &dir), false, None, now(), &no_snapshot()).in_use);
     }
 
     #[test]
@@ -1204,7 +1563,7 @@ mod tests {
         if !transcript.is_empty() {
             write_at(&dir, "projects/-repo/s1.jsonl", &format!("{}\n", transcript.join("\n")), now());
         }
-        claude_usage(&write(&dir, ".claude.json", OAUTH), &dir, false, None, now(), &limits)
+        claude_usage(&ClaudeHome::new(&write(&dir, ".claude.json", OAUTH), &dir), false, None, now(), &limits)
     }
 
     const HOUR_MS: u64 = 3600 * 1000;
@@ -1230,7 +1589,7 @@ mod tests {
         let limits = dir.join("claude-limits.json");
         save_claude_limits(&limits, STATUSLINE.as_bytes(), now()).unwrap();
         write(&dir, "settings.json", r#"{"apiKeyHelper":"~/bin/key.sh"}"#);
-        let usage = claude_usage(&write(&dir, ".claude.json", OAUTH), &dir, false, None, now(), &limits);
+        let usage = claude_usage(&ClaudeHome::new(&write(&dir, ".claude.json", OAUTH), &dir), false, None, now(), &limits);
         assert_eq!(
             (usage.login, usage.limits.len(), usage.as_of, usage.limits_note, usage.limits_setup),
             (Login::ApiKey, 0, None, None, false)
@@ -1280,7 +1639,7 @@ mod tests {
         let dir = temp_dir("limits-two-files");
         write_at(&dir, "projects/-repo/a.jsonl", &format!("{}\n", both[0]), now());
         write_at(&dir, "projects/-repo/b.jsonl", &format!("{}\n", both[1]), now());
-        let across = claude_usage(&write(&dir, ".claude.json", OAUTH), &dir, false, None, now(), &no_snapshot());
+        let across = claude_usage(&ClaudeHome::new(&write(&dir, ".claude.json", OAUTH), &dir), false, None, now(), &no_snapshot());
         assert_eq!(across.limits.iter().filter(|w| w.limit_reached).count(), 2);
         // A snapshot between the two beats only the older, weekly refusal.
         let between = plan_with("limits-between", Some((STATUSLINE, now() - 2 * HOUR_MS)), &both);
@@ -1298,12 +1657,12 @@ mod tests {
         // The user's own status line is not ours: setup would wrap it.
         let dir = temp_dir("limits-note-theirs");
         write(&dir, "settings.json", r#"{"statusLine":{"type":"command","command":"~/bin/my-status"}}"#);
-        assert!(claude_usage(&write(&dir, ".claude.json", OAUTH), &dir, false, None, now(), &no_snapshot()).limits_setup);
+        assert!(claude_usage(&ClaudeHome::new(&write(&dir, ".claude.json", OAUTH), &dir), false, None, now(), &no_snapshot()).limits_setup);
         let dir = temp_dir("limits-note-ours");
         let ours = format!("\"{}\" claude-statusline", dir.join("mira").display());
         let ours = serde_json::json!({ "statusLine": { "type": "command", "command": ours } });
         write(&dir, "settings.json", &ours.to_string());
-        let usage = claude_usage(&write(&dir, ".claude.json", OAUTH), &dir, false, None, now(), &no_snapshot());
+        let usage = claude_usage(&ClaudeHome::new(&write(&dir, ".claude.json", OAUTH), &dir), false, None, now(), &no_snapshot());
         assert_eq!(
             (usage.limits_note.as_deref(), usage.limits_setup),
             (Some("Limits appear after Claude Code's next reply."), false)
@@ -1529,9 +1888,9 @@ requires_openai_auth = true
     fn claude_names_the_host_of_its_base_url() {
         let dir = temp_dir("claude-base-url");
         let json = write(&dir, ".claude.json", OAUTH);
-        let usage = claude_usage(&json, &dir, false, Some("https://gateway.example/anthropic"), now(), &no_snapshot());
+        let usage = claude_usage(&ClaudeHome::new(&json, &dir), false, Some("https://gateway.example/anthropic"), now(), &no_snapshot());
         assert_eq!((usage.login, usage.provider.as_deref()), (Login::Subscription, Some("gateway.example")));
-        assert_eq!(claude_usage(&json, &dir, false, None, now(), &no_snapshot()).provider, None);
+        assert_eq!(claude_usage(&ClaudeHome::new(&json, &dir), false, None, now(), &no_snapshot()).provider, None);
     }
 
     #[test]

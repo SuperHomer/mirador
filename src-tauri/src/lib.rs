@@ -104,6 +104,9 @@ pub struct AppState {
     /// What every recent transcript and rollout counted, for the accounts'
     /// usage: read on from where it stopped each time it is asked.
     pub usage: Mutex<cmux_core::usage::UsageCache>,
+    /// Which account each Claude Code agent runs on, for the agent list
+    /// and the accounts usage shows. Never held with `meta`.
+    pub agent_accounts: Mutex<cmux_core::usage::AgentAccounts>,
     /// The file each pane's agent last wrote its trail to, by pane: kept
     /// after the agent exits, until another starts there or the pane
     /// closes.
@@ -365,6 +368,7 @@ pub fn run() {
             codex_trails: Mutex::new(Default::default()),
             codex_stats: Mutex::new(Default::default()),
             usage: Mutex::new(Default::default()),
+            agent_accounts: Mutex::new(Default::default()),
             trail_files: Mutex::new(Default::default()),
             codex_tails: Mutex::new(Default::default()),
             task_log: Mutex::new(task_log),

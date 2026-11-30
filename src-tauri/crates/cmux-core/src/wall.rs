@@ -136,6 +136,8 @@ mod tests {
             branch: None,
             remote_host: None,
             queued: 0,
+            account: None,
+            claude_config_dir: None,
         }
     }
 

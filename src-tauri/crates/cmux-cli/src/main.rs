@@ -3361,12 +3361,16 @@ fn own_job() -> Option<String> {
 /// hands the same bytes to the user's own status line command, its output
 /// and exit code passed through. Nothing here may break the status line:
 /// a failure to read, parse or save is silent, and the user's command
-/// runs whatever happened. No socket, no network: one file write.
+/// runs whatever happened. No socket, no network: one file write, to the
+/// snapshot of the account Claude Code runs on: the `CLAUDE_CONFIG_DIR` it
+/// runs us with, as its child.
 fn claude_statusline(run: Option<&str>) -> ! {
     use std::io::Read;
     let mut input = Vec::new();
     let _ = std::io::stdin().read_to_end(&mut input);
-    let _ = cmux_core::usage::save_claude_limits(&cmux_core::usage::claude_limits_path(), &input, now_ms());
+    let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(std::path::PathBuf::from);
+    let snapshot = cmux_core::usage::claude_limits_path_for(config_dir.as_deref());
+    let _ = cmux_core::usage::save_claude_limits(&snapshot, &input, now_ms());
     std::process::exit(run.map_or(0, |command| run_statusline(command, &input)))
 }
 
@@ -3776,6 +3780,8 @@ mod tests {
             login: Login::Subscription,
             plan: Some("claude_max".into()),
             email: Some("you@example.com".into()),
+            label: None,
+            config_dir: None,
             note: None,
             provider: None,
             limits: vec![],
@@ -3795,6 +3801,8 @@ mod tests {
             login: Login::ApiKey,
             plan: None,
             email: None,
+            label: None,
+            config_dir: None,
             note: None,
             provider: None,
             as_of: None,
