@@ -21,6 +21,8 @@ pub const APP_COMMANDS: &[&str] = &[
     "rename_tab",
     "set_tab_color",
     "open_in_editor",
+    "terminal_path_links",
+    "reveal_terminal_path",
     "set_menu_actions",
     "move_tab",
     "split_pane",

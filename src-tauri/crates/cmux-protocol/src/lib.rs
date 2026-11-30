@@ -2756,6 +2756,15 @@ pub struct FileTreePane {
     pub root: String,
 }
 
+/// A path in a line of a terminal's output that exists on this computer:
+/// where it is in the line, in chars (`end` exclusive), and what it names.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TerminalPathLink {
+    pub start: usize,
+    pub end: usize,
+    pub path: String,
+}
+
 /// The files under a directory: a repository's root, or the directory
 /// itself outside one. `truncated` when there were more than a tree shows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

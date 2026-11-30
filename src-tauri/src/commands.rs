@@ -722,6 +722,61 @@ pub async fn open_in_editor(app: AppHandle, pane_id: String) -> Result<(), Strin
     .map_err(|e| e.to_string())?
 }
 
+/// The pane's directory and home, to resolve a path its output printed
+/// against. A remote pane's paths are on another computer: none is ever
+/// looked up here.
+fn local_path_base(state: &AppState, pane_id: &str) -> Result<(Option<std::path::PathBuf>, Option<std::path::PathBuf>), String> {
+    let meta = state.meta.lock().unwrap();
+    let m = meta.get(pane_id).ok_or("that pane is gone")?;
+    if let Some(host) = &m.remote_host {
+        return Err(format!("this pane is on {host}: its paths are not on this computer"));
+    }
+    Ok((m.cwd.clone().map(std::path::PathBuf::from), cmux_core::config::home_dir().map(std::path::PathBuf::from)))
+}
+
+/// The paths in one line of a terminal pane's output that exist, for the
+/// page to underline. None for a remote pane. Off the main thread: each
+/// word of the line is a lookup on disk.
+#[tauri::command]
+pub async fn terminal_path_links(
+    app: AppHandle,
+    pane_id: String,
+    line: String,
+) -> Result<Vec<cmux_protocol::TerminalPathLink>, String> {
+    let Ok((cwd, home)) = local_path_base(&app.state::<AppState>(), &pane_id) else {
+        return Ok(Vec::new());
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        cmux_core::term_paths::links_in_line(&line, cwd.as_deref(), home.as_deref())
+            .into_iter()
+            .map(|l| cmux_protocol::TerminalPathLink { start: l.start, end: l.end, path: l.path })
+            .collect()
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Shows a path a terminal pane printed in Finder or Explorer. `text` is
+/// the word as the page saw it, resolved again here against the pane's
+/// directory: the page never names a path the app acts on. A file, or a
+/// bundle, is only revealed — opening something terminal output named
+/// could run it; a plain folder is opened.
+#[tauri::command]
+pub async fn reveal_terminal_path(app: AppHandle, pane_id: String, text: String) -> Result<(), String> {
+    let (cwd, home) = local_path_base(&app.state::<AppState>(), &pane_id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = cmux_core::term_paths::resolve(&text, cwd.as_deref(), home.as_deref())
+            .ok_or_else(|| format!("{text} is not a path on this computer"))?;
+        match cmux_core::term_paths::reveal_or_open(&path) {
+            cmux_core::term_paths::Action::Reveal => tauri_plugin_opener::reveal_item_in_dir(&path),
+            cmux_core::term_paths::Action::OpenFolder => tauri_plugin_opener::open_path(&path, None::<&str>),
+        }
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Opens a file tree pane's row in the person's editor. `path` is relative
 /// to the root the pane was opened on, read from its meta; the page names
 /// only a row, and `file_tree::resolve` refuses one outside the tree.
