@@ -336,7 +336,9 @@ const total = (t: TokenTotals) => t.input + t.cacheWrite + t.cacheRead + t.outpu
  */
 function UsageSection({ pane }: { pane: string | null }) {
   const [accounts, setAccounts] = useState<AccountUsage[] | null>(null);
-  const [open, setOpen] = useState<Harness[]>([]);
+  // Open rows by account: a harness and its config directory, since two
+  // Claude Code accounts are two rows.
+  const [open, setOpen] = useState<string[]>([]);
   const showGpus = useConfigStore((s) => s.config?.sidebarGpu ?? true);
   const [gpus, setGpus] = useState<Gpu[]>([]);
   const [openGpus, setOpenGpus] = useState<number[]>([]);
@@ -381,17 +383,19 @@ function UsageSection({ pane }: { pane: string | null }) {
   }, []);
   const shown = (accounts ?? []).filter((a) => a.inUse);
   if (shown.length === 0 && gpus.length === 0) return null;
-  const toggle = (h: Harness) =>
-    setOpen((o) => (o.includes(h) ? o.filter((x) => x !== h) : [...o, h]));
+  const toggle = (k: string) =>
+    setOpen((o) => (o.includes(k) ? o.filter((x) => x !== k) : [...o, k]));
+  const rowKey = (a: AccountUsage) => `${a.harness}:${a.configDir ?? ""}`;
   return (
     <div className="usage-section">
       <div className="usage-section-head">Usage</div>
       {shown.map((a) => (
         <UsageRow
-          key={a.harness}
+          key={rowKey(a)}
           account={a}
-          open={open.includes(a.harness)}
-          onToggle={() => toggle(a.harness)}
+          labelled={shown.filter((b) => b.harness === a.harness).length > 1}
+          open={open.includes(rowKey(a))}
+          onToggle={() => toggle(rowKey(a))}
           onOpenPane={() => void openUsage(pane, opensInTab("editor"))}
           onSetUpLimits={() =>
             void useClaudeStore
@@ -489,12 +493,15 @@ function memory(bytes: number): string {
  *  account with none its tokens in the last five hours. Opens to the rest. */
 function UsageRow({
   account: a,
+  labelled,
   open,
   onToggle,
   onOpenPane,
   onSetUpLimits,
 }: {
   account: AccountUsage;
+  /** Another account of its harness is shown too: its label says which. */
+  labelled: boolean;
   open: boolean;
   onToggle: () => void;
   onOpenPane: () => void;
@@ -509,7 +516,9 @@ function UsageRow({
         <span className="tab-harness" aria-hidden="true">
           <HarnessMark harness={a.harness} />
         </span>
-        <span className="usage-row-name">{HARNESS_LABEL[a.harness]}</span>
+        <span className="usage-row-name" title={labelled ? (a.configDir ?? undefined) : undefined}>
+          {labelled && a.label ? a.label : HARNESS_LABEL[a.harness]}
+        </span>
         {a.login === "none" ? (
           <span className="usage-row-value muted">not signed in</span>
         ) : worst ? (
