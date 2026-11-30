@@ -724,8 +724,10 @@ until gate has read the diff.
 
 `mira team start squad "add OAuth"` (or the palette's *Agents: Start Team…* ›
 *squad*) opens the tab with every member in an even grid, its `⚑` mark in
-the sidebar. The palette then asks *Path*: *Current path*, or *Select a
-path…*, a folder dialog here (`mira team start squad --cwd ../api`):
+the sidebar. The palette then asks *Path*: *Default folder* first, your
+`defaultCwd` unless it is the pane's own (Enter takes it), *Current
+path*, or *Select a path…*, a folder dialog here
+(`mira team start squad --cwd ../api`):
 every member works there, with the team that folder sees. When there is
 a remote to offer — a computer saved, or the remote pane it was started
 from — *Where* comes first (*This computer*, that pane's host, or a
@@ -1058,7 +1060,9 @@ there is somewhere else to run it: *Where* lists *This computer*, *On
 <host>* for the remote pane it was started from (unless a saved
 computer is that remote), and *On <name>* for each saved computer, the
 one the pane is on first, each with its host and directory. Then *Path*
-asks in which directory: *Current path*, the place's own, or *Select a
+asks in which directory: on this computer *Default folder* first, your
+`defaultCwd` when it is another folder; then *Current path*, the
+place's own, or *Select a
 path…* — a folder dialog here; on a remote, a path you type, its
 directories there completed as you go. It is asked wherever the app
 starts one: the palette, *+ New*, the empty wall, the role and team

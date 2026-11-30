@@ -1451,6 +1451,8 @@ export interface StartWhere {
  *  saved computer is it. */
 export interface StartPlaces {
   here: string | null;
+  /** The person's `defaultCwd` folder, offered first here, when it is not `here`. */
+  defaultDir: string | null;
   computers: StartWhere[];
   paneRemote: StartWhere | null;
 }

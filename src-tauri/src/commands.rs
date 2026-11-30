@@ -2373,7 +2373,10 @@ pub fn start_places(
     // Where it runs here unless another folder is picked, as the start
     // reads it: offered whatever else is.
     let here = crate::teams::cwd_of(&state, pane_id.as_deref());
-    let none = cmux_protocol::StartPlaces { here: here.clone(), ..Default::default() };
+    // The person's own default, offered first: the active pane is often
+    // unrelated to the work about to start.
+    let default_dir = cmux_core::teams::default_folder(cmux_core::config::default_cwd(), here.as_deref());
+    let none = cmux_protocol::StartPlaces { here, default_dir, ..Default::default() };
     // Agents on a remote are not done on Windows: offering one would only
     // fail after the choice (`reach_remote`).
     if cfg!(windows) {
@@ -2413,7 +2416,7 @@ pub fn start_places(
             None => pane_remote = Some(place(cmux_core::ssh::display_host(&host), &host, dir)),
         }
     }
-    Ok(cmux_protocol::StartPlaces { here, computers, pane_remote })
+    Ok(cmux_protocol::StartPlaces { computers, pane_remote, ..none })
 }
 
 /// The directories on the remote `place` stands for that complete what
