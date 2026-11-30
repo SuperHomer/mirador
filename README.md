@@ -14,6 +14,12 @@ downloads, the feature tour and the keybinding reference.
 
 - **Terminal core**: tabs, horizontal/vertical splits, WebGL rendering with
   fallback, flow-controlled PTY streaming (fast `cat`s can't freeze the UI)
+- **Clickable paths**: a path a terminal prints — absolute, `~/…`, or
+  relative to the pane's directory, `src/main.rs:42:7` included — is a
+  link when it exists. A click shows a file selected in Finder, Explorer
+  or the file manager, never opens or runs it, and opens a folder. OSC 8
+  `file://` links (`ls --hyperlink`) do the same. Not in SSH panes: their
+  paths are on the other computer
 - **Vertical sidebar** with per-tab git branch, PR status (`gh`), listening
   port chips, cwd, and notifications
 - **Agent notifications**: panes get an attention ring and tabs light up on
