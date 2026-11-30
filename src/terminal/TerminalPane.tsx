@@ -164,7 +164,7 @@ export const TerminalPane = memo(function TerminalPane({
     let retryDelay = RETRY_FIRST_MS;
     let attachedAt = 0;
 
-    const term = createTerminal(cfg);
+    const term = createTerminal(cfg, paneId);
     termRef.current = term;
     const serialize = new SerializeAddon();
     term.loadAddon(serialize);
