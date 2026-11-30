@@ -860,6 +860,27 @@ fn a_pi_agent_reports_its_model_and_context() {
     assert!(session["contextWindow"].as_u64() > Some(0), "{session}");
     assert_eq!(session["contextOnly"], true, "{session}");
     assert_eq!(agent(&sb, &pane)["hasActivity"], true);
+    assert_eq!(agent(&sb, &pane)["integrationMissing"], false);
+}
+
+/// A Pi installed here without Mirador's extension never reports its
+/// context, and says why: its agent shows the integration missing, which
+/// the app offers to set up, and `agent activity` names what to run (#277).
+#[test]
+fn a_pi_without_the_extension_says_it_is_missing() {
+    let Some(mut sb) = local("lmpinoext", &["pi"]) else { return };
+    assert!(sb.home.join(".pi/agent").is_dir(), "Pi is installed, its extension is not");
+    sb.write(".mirador/roles/builder.md", "---\nharness: pi\nmodel: local/qwen\n---\nAnswer briefly.\n");
+    sb.launch();
+    let first = sb.first_pane();
+    let pane = start(&sb, "builder", &first);
+    ready(&sb, &pane, "Pi", pi_up);
+    let me = agent(&sb, &pane);
+    assert_eq!(me["hasActivity"], false, "{me}");
+    assert_eq!(me["integrationMissing"], true, "{me}");
+    let (code, out, err) = sb.mira(Some(&first), &["agent", "activity", "--pane", &pane]);
+    assert_ne!(code, 0, "{out}");
+    assert!(err.contains("the Pi extension is not installed") && err.contains("mira hooks setup"), "{err}");
 }
 
 /// An OpenCode agent reports its model and context through the plugin

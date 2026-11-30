@@ -9,6 +9,7 @@ import {
   getAgentActivity,
   zoomPane,
 } from "../bindings";
+import { useClaudeStore } from "../state/claudeStore";
 import { useConfigStore } from "../state/configStore";
 import { useUiStore } from "../state/uiStore";
 import { useWorkspaceStore } from "../state/workspaceStore";
@@ -168,14 +169,23 @@ export function ActivityPanel() {
         </div>
         {!agent ? (
           <div className="notif-empty">This agent has exited.</div>
+        ) : agent.integrationMissing ? (
+          <div className="notif-empty">
+            The {HARNESS_LABEL[agent.harness]}{" "}
+            {agent.harness === "pi" ? "extension" : "plugin"} that reports its
+            context is not installed.{" "}
+            <button className="agent-bar-setup" onClick={() => void useClaudeStore.getState().run()}>
+              Set up
+            </button>
+          </div>
         ) : !agent.hasActivity ? (
           <div className="notif-empty">
             Only Claude Code, Codex, Pi and OpenCode agents have activity to
             show: Claude Code once its hooks have reported its transcript (the
             palette's App: Set Up Claude Code Integration installs them), Codex
             once its session file is found, Pi and OpenCode once the extension
-            or plugin <code>mira hooks setup</code> installs has reported their
-            context.
+            or plugin that same setup (or <code>mira hooks setup</code>)
+            installs has reported their context.
           </div>
         ) : !session ? (
           <div className="notif-empty">{error ?? "Reading its transcripts…"}</div>

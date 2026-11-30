@@ -1,4 +1,5 @@
 import { AgentActivity, AgentInfo, HARNESS_LABEL } from "../bindings";
+import { useClaudeStore } from "../state/claudeStore";
 import { duration, modelName, tokens } from "./ActivityPanel";
 import { SPENT_MEANS, spentLabel, spentOf } from "./teamWeight";
 
@@ -93,8 +94,19 @@ export function AgentStatusBar({
           <span className="agent-bar-chip outline">effort {agent.effort}</span>
         )}
       </span>
-      {!agent.hasActivity ? (
-        <span className="agent-bar-context">Context not reported</span>
+      {agent.integrationMissing ? (
+        <span className="agent-bar-context">
+          {HARNESS_LABEL[agent.harness]} integration not installed
+          <button className="agent-bar-setup" onClick={() => void useClaudeStore.getState().run()}>
+            Set up
+          </button>
+        </span>
+      ) : !agent.hasActivity ? (
+        <span className="agent-bar-context">
+          {agent.harness === "pi" || agent.harness === "openCode"
+            ? `Context not reported — restart ${HARNESS_LABEL[agent.harness]} to load the integration`
+            : "Context not reported"}
+        </span>
       ) : (
         session && (
           <>

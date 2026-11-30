@@ -145,13 +145,14 @@ downloads, the feature tour and the keybinding reference.
   line with). Mirador offers to set it up on first launch when it finds
   Claude Code (or: palette → *Set Up Claude Code Integration*, or
   `mira install && mira hooks setup`)
-- **Codex, Pi and OpenCode**: `mira hooks setup` also lights their tabs
+- **Codex, Pi and OpenCode**: the same setup also lights their tabs
   when a turn ends, for each one installed — a `notify` in
   `~/.codex/config.toml` (yours still runs), an extension at
   `~/.pi/agent/extensions/mira.ts`, a plugin in
   `~/.config/opencode/plugins/mira/` — and `mira hooks remove` puts each
   back. Codex says only when a turn ends, never that it waits on you; Pi
-  asks no permissions. The first-launch offer sets up Claude Code only
+  asks no permissions. The app's own repair, when it has moved, re-points
+  Claude Code's hooks alone
 - **Updates**: checks on launch and offers an in-app install; payloads are
   signed, so a tampered release cannot install even though the app carries
   no Apple signature. After one lands, a **What's New** pane opens itself

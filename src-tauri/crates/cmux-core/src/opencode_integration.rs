@@ -33,6 +33,13 @@ pub fn opencode_dir() -> Option<PathBuf> {
     }
 }
 
+/// Whether OpenCode has a `mira` plugin to load: ours, or one the person
+/// kept as theirs, which is never reason to offer the setup again. Its
+/// TUI entrypoint is the half that reports.
+pub fn installed() -> bool {
+    opencode_dir().is_some_and(|dir| dir.join("plugins/mira/tui.ts").is_file())
+}
+
 /// The plugin's server entrypoint: nothing, but without one OpenCode
 /// does not load the directory.
 fn server() -> String {

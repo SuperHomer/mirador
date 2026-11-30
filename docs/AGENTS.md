@@ -119,7 +119,8 @@ exit, the pane waits for a keypress instead.
 installed — its directory exists; none is created — so a turn's end
 lights its tab and its session is recorded, all through `mira agent-hook`
 (nothing outside a Mirador pane). `mira hooks remove` takes each out.
-The app's first-launch offer and its repair do Claude Code only.
+The app's first-launch offer (and its palette entry) does all of them
+too; its repair, when the app has moved, re-points Claude Code's alone.
 
 - **Codex**: a top-level `notify` in `$CODEX_HOME/config.toml`
   (`~/.codex`), `mira codex-notify`, which still runs yours; remove
