@@ -3165,7 +3165,8 @@ button.inbox-update:hover {
   white-space: nowrap;
 }
 
-.graph-refresh {
+/* Whichever button comes first pushes the group right: the GPU pane has no ⟳. */
+.graph-chrome > button:first-of-type {
   margin-left: auto;
 }
 
