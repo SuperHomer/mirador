@@ -1493,6 +1493,22 @@ export const zoomPane = (paneId: string, zoom: boolean | null = null) =>
 /** Opens the pane's directory in `externalEditor`; refused for a pane on
  *  a remote computer, or whose directory is not known yet. */
 export const openInEditor = (paneId: string) => invoke<void>("open_in_editor", { paneId });
+/** A path in a line of a terminal's output that exists on this computer;
+ *  `start`/`end` count chars (code points), `end` exclusive. */
+export interface TerminalPathLink {
+  start: number;
+  end: number;
+  path: string;
+}
+/** The paths in `line` of a terminal pane's output that exist; none for a
+ *  pane on a remote computer. `terminal_path_links`. */
+export const terminalPathLinks = (paneId: string, line: string) =>
+  invoke<TerminalPathLink[]>("terminal_path_links", { paneId, line });
+/** Shows the path a terminal pane printed as `text` (the word as seen, or
+ *  a `file://` URI) in Finder/Explorer; Rust resolves it again and only
+ *  reveals a file, never opens it. `reveal_terminal_path`. */
+export const revealTerminalPath = (paneId: string, text: string) =>
+  invoke<void>("reveal_terminal_path", { paneId, text });
 /** One entry of the palette's actions, as the menu bar lists it. */
 export interface MenuAction {
   id: string;

@@ -438,6 +438,8 @@ pub fn run() {
             commands::rename_tab,
             commands::set_tab_color,
             commands::open_in_editor,
+            commands::terminal_path_links,
+            commands::reveal_terminal_path,
             commands::set_menu_actions,
             commands::move_tab,
             commands::split_pane,

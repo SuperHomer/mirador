@@ -16,6 +16,8 @@ permissions = [
   "allow-rename-tab",
   "allow-set-tab-color",
   "allow-open-in-editor",
+  "allow-terminal-path-links",
+  "allow-reveal-terminal-path",
   "allow-set-menu-actions",
   "allow-move-tab",
   "allow-split-pane",
