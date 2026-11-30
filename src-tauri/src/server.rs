@@ -109,17 +109,15 @@ fn sender(state: &AppState, pane_id: Option<&str>) -> String {
 }
 
 /// Where `agent new` and `team start` run: on `host` in `dir`, on the
-/// saved computer `on` names, or here. The app's own config names the
-/// computers, read now: a `mira` on a remote has no mirador.json.
+/// saved computer `on` names (in `dir` if given, else its own), or here.
+/// The app's own config names the computers, read now: a `mira` on a
+/// remote has no mirador.json.
 fn remote_of(host: Option<String>, dir: Option<String>, on: Option<String>) -> Result<Option<(String, String)>, String> {
     match (host, dir, on) {
         (None, None, None) => Ok(None),
         (Some(host), Some(dir), None) => Ok(Some((host, dir))),
-        (None, None, Some(on)) => {
-            let computer = cmux_core::config::computer_named(&crate::settings::saved_config()?, &on)?;
-            Ok(Some((computer.host, computer.dir)))
-        }
-        (_, _, Some(_)) => Err("a saved computer stands for a host and a directory: give it, or them, not both".into()),
+        (None, dir, Some(on)) => cmux_core::config::computer_at(&crate::settings::saved_config()?, &on, dir.as_deref()).map(Some),
+        (Some(_), _, Some(_)) => Err("a saved computer stands for a host: give --on or --host, not both".into()),
         _ => Err("a host and a directory there go together: give both, or neither".into()),
     }
 }
