@@ -1,8 +1,9 @@
-//! The Claude Code integration: the hooks in `~/.claude/settings.json` that
-//! light up Mirador tabs, the `/mira-diff` and `mira` skills beside them,
-//! and putting `mira` on PATH. Both the CLI (`mira hooks setup`, `mira
-//! install`) and the app (its first-launch offer, and the repair when the
-//! app has moved) do this, so it lives here and reports what it did instead
+//! The Claude Code integration: the hooks in `~/.claude/settings.json`
+//! (and every other account's config directory) that light up Mirador
+//! tabs, the `/mira-diff` and `mira` skills beside them, and putting
+//! `mira` on PATH. Both the CLI (`mira hooks setup`, `mira install`) and
+//! the app (its first-launch offer, and the repair when the app has
+//! moved) do this, so it lives here and reports what it did instead
 //! of printing.
 //!
 //! Hooks call `mira` by its absolute path, so they work whether or not
@@ -180,11 +181,67 @@ pub enum Action {
     Repair,
 }
 
-/// Installs (or removes) the hooks and the skills under `~/.claude`, the
-/// hooks calling `mira` at `mira`. Returns what it did, a line per change.
-pub fn hooks(action: Action, mira: &Path) -> Result<Vec<String>, String> {
+/// Installs (or removes) the hooks and the skills in every Claude Code
+/// account's config directory ([`account_dirs`]), the hooks calling `mira`
+/// at `mira`, and in each of `seen` too, the config directories agents
+/// were seen running with. Returns what it did, a line per change.
+pub fn hooks(action: Action, mira: &Path, seen: &[PathBuf]) -> Result<Vec<String>, String> {
     let claude = claude_dir().ok_or("could not find your home directory")?;
-    hooks_in(&claude, action, mira)
+    let env = std::env::var("CLAUDE_CONFIG_DIR").ok();
+    let configured = crate::config::claude_accounts_in(&crate::config::load().0);
+    hooks_in_each(&account_dirs(&claude, env.as_deref(), &configured, seen), action, mira)
+}
+
+/// The config directories of every Claude Code account here, each once:
+/// `default` (`~/.claude`) first, always, since it is the one [`status`]
+/// and the app's offer read; then `env_dir`, `CLAUDE_CONFIG_DIR` as this
+/// process has it; then each of `configured`; then each of `seen`. Each
+/// has its own settings.json, so its own hooks and status line: without
+/// them an agent on that account lights nothing up, and its limits are
+/// never kept.
+pub fn account_dirs(
+    default: &Path,
+    env_dir: Option<&str>,
+    configured: &[crate::config::ClaudeAccount],
+    seen: &[PathBuf],
+) -> Vec<PathBuf> {
+    let env_dir = env_dir.and_then(|d| crate::config::expand_tilde(d.trim())).map(PathBuf::from);
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let all = std::iter::once(default.to_path_buf())
+        .chain(env_dir)
+        .chain(configured.iter().map(|a| PathBuf::from(&a.config_dir)))
+        .chain(seen.iter().cloned());
+    for dir in all {
+        if !dirs.iter().any(|d| crate::usage::same_dir(d, &dir)) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+/// [`hooks_in`] for each of `dirs`, the default first. Only the default's
+/// failing is an error, as only Claude Code's is in [`all_hooks`]: a
+/// broken settings.json in another account is no reason to leave the rest
+/// undone. Another account's directory that is not there yet is left
+/// alone rather than made, so a mistyped one creates nothing. With more
+/// than one, each line says which directory it was done in.
+fn hooks_in_each(dirs: &[PathBuf], action: Action, mira: &Path) -> Result<Vec<String>, String> {
+    let named = |dir: &Path, line: String| {
+        if dirs.len() > 1 { format!("{}: {line}", dir.display()) } else { line }
+    };
+    let mut done = Vec::new();
+    for (i, dir) in dirs.iter().enumerate() {
+        if i > 0 && !dir.is_dir() {
+            done.push(named(dir, "skipped, no such directory".into()));
+            continue;
+        }
+        match hooks_in(dir, action, mira) {
+            Ok(lines) => done.extend(lines.into_iter().map(|l| named(dir, l))),
+            Err(e) if i == 0 => return Err(e),
+            Err(e) => done.push(named(dir, e)),
+        }
+    }
+    Ok(done)
 }
 
 /// Every harness's hooks: Claude Code's, then Codex's notify, Pi's
@@ -196,8 +253,8 @@ pub fn hooks(action: Action, mira: &Path) -> Result<Vec<String>, String> {
 /// Only Claude Code's failing is an error. Another's is a line of what was
 /// done, and the rest still go: a broken Codex config is no reason to
 /// leave Pi without its extension, nor to hide what was already done.
-pub fn all_hooks(action: Action, mira: &Path) -> Result<Vec<String>, String> {
-    let mut done = hooks(action, mira)?;
+pub fn all_hooks(action: Action, mira: &Path, seen: &[PathBuf]) -> Result<Vec<String>, String> {
+    let mut done = hooks(action, mira, seen)?;
     for (name, result) in [
         ("Codex", crate::codex_integration::notify(action, mira)),
         ("Pi", crate::pi_integration::extension_setup(action, mira)),
@@ -1004,6 +1061,59 @@ mod tests {
             assert!(skill_at(&skills, skill, Action::Remove).unwrap().is_empty());
             assert!(!skill_path(&skills, skill).exists());
         }
+    }
+
+    #[test]
+    fn setup_wraps_the_status_line_of_every_account() {
+        let root = temp_dir("accounts");
+        let mira = fake_mira(&root);
+        let (work, mine, missing) = (root.join("work"), root.join("mine"), root.join("typo"));
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&mine).unwrap();
+        with_line(&mine.join("settings.json"), serde_json::json!({ "type": "command", "command": "~/bin/mine" }));
+        let dirs = [work.clone(), mine.clone(), missing.clone()];
+        let done = hooks_in_each(&dirs, Action::Setup, &mira).unwrap();
+        assert!(done.contains(&format!("{}: installed statusLine", work.display())), "{done:?}");
+        assert!(done.contains(&format!("{}: wrapped statusLine", mine.display())), "{done:?}");
+        assert!(done.contains(&format!("{}: skipped, no such directory", missing.display())), "{done:?}");
+        for dir in [&work, &mine] {
+            assert!(status_line_installed(&dir.join("settings.json")), "{}", dir.display());
+            assert_eq!(status_at(dir).hooks, HookState::Installed);
+        }
+        assert!(!missing.exists(), "a directory not there is not made");
+
+        // Another account's broken settings are a line; the default's an error.
+        std::fs::write(mine.join("settings.json"), "{not json").unwrap();
+        let done = hooks_in_each(&dirs, Action::Remove, &mira).unwrap();
+        assert!(done.iter().any(|l| l.starts_with(&format!("{}: ", mine.display())) && l.contains("settings.json")), "{done:?}");
+        assert!(!status_line_installed(&work.join("settings.json")));
+        assert!(hooks_in_each(&[mine.clone(), work.clone()], Action::Setup, &mira).is_err());
+    }
+
+    #[test]
+    fn setup_covers_each_account_directory_once() {
+        let root = std::env::temp_dir().join("mira-setup-dirs");
+        let default = root.join(".claude");
+        let work = root.join("work");
+        let account = |dir: &Path| crate::config::ClaudeAccount { name: "".into(), config_dir: dir.display().to_string() };
+        let configured = [account(&work), account(&default), account(&root.join("work/"))];
+        assert_eq!(account_dirs(&default, None, &configured, &[]), [default.clone(), work.clone()]);
+        // CLAUDE_CONFIG_DIR, when set, comes after ~/.claude, still first.
+        let side = root.join("side");
+        let configured = [account(&work), account(&default)];
+        assert_eq!(
+            account_dirs(&default, Some(&side.display().to_string()), &configured, &[]),
+            [default.clone(), side.clone(), work.clone()]
+        );
+        let env = format!("{}/", work.display());
+        assert_eq!(account_dirs(&default, Some(&env), &configured, &[]), [default.clone(), PathBuf::from(&env)]);
+        // The directories agents run with, which the app's setup adds.
+        let seen = [side.clone(), root.join("seen")];
+        assert_eq!(
+            account_dirs(&default, None, &configured, &seen),
+            [default.clone(), work.clone(), side.clone(), root.join("seen")]
+        );
+        assert_eq!(account_dirs(&default, Some(""), &[], &[]), [default]);
     }
 
     #[test]

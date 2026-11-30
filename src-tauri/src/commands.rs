@@ -1625,11 +1625,14 @@ pub async fn gpu_sidebar() -> Result<Vec<cmux_protocol::Gpu>, String> {
 #[tauri::command]
 pub async fn setup_claude_integration(app: AppHandle) -> Result<Vec<String>, String> {
     use cmux_core::claude_integration as ci;
-    let done = tauri::async_runtime::spawn_blocking(|| {
+    // The accounts agents run on too, configured or not: the limits a
+    // usage row asks to set up are that row's directory's.
+    let seen = seen_claude_dirs(&app.state::<AppState>());
+    let done = tauri::async_runtime::spawn_blocking(move || {
         ci::mark_offer_answered();
         let mira = mira_binary().ok_or("this build has no mira binary beside it")?;
         let mut done = ci::install_on_path(&mira)?;
-        done.extend(ci::all_hooks(ci::Action::Setup, &mira)?);
+        done.extend(ci::all_hooks(ci::Action::Setup, &mira, &seen)?);
         Ok::<_, String>(done)
     })
     .await
@@ -1666,7 +1669,7 @@ pub fn repair_claude_hooks() {
     let Some(mira) = mira else { return };
     // Repair, not Setup: a status line of the user's is wrapped only by an
     // explicit setup, whose offer says so.
-    match ci::hooks(ci::Action::Repair, &mira) {
+    match ci::hooks(ci::Action::Repair, &mira, &[]) {
         Ok(_) => eprintln!("mirador: Claude Code hooks updated to call {}", mira.display()),
         Err(e) => eprintln!("mirador: could not repair the Claude Code hooks: {e}"),
     }

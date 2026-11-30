@@ -3585,10 +3585,11 @@ fn own_path() -> Result<std::path::PathBuf, String> {
     }
 }
 
-/// Idempotently installs (or removes) the Mirador hooks in
-/// ~/.claude/settings.json and the `/mira-diff` and `mira` skills beside
-/// them, then Mirador's notify in Codex's config.toml, its Pi extension and
-/// its OpenCode plugin.
+/// Idempotently installs (or removes) the Mirador hooks in each Claude
+/// Code account's settings.json (`~/.claude`, `$CLAUDE_CONFIG_DIR` and the
+/// `claudeAccounts`) and the `/mira-diff` and `mira` skills beside them,
+/// then Mirador's notify in Codex's config.toml, its Pi extension and its
+/// OpenCode plugin.
 fn hooks(action: &str) -> Result<(), String> {
     use cmux_core::claude_integration::{self, Action};
     let action = match action {
@@ -3597,7 +3598,7 @@ fn hooks(action: &str) -> Result<(), String> {
         other => return Err(format!("unknown hooks action `{other}` (setup|remove)")),
     };
     let mira = own_path()?;
-    for line in claude_integration::all_hooks(action, &mira)? {
+    for line in claude_integration::all_hooks(action, &mira, &[])? {
         println!("{line}");
     }
     if action == Action::Setup {
