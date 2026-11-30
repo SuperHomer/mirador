@@ -310,14 +310,29 @@ pub fn claude_sessions(dir: &std::path::Path) -> Vec<ClaudeSession> {
 /// config directory the session uses, whatever this app's own home is;
 /// without one, the default `~/.claude`.
 pub fn sessions_dir(transcript: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
-    let from_transcript = transcript.and_then(|t| {
-        let mut up = t.ancestors().skip(2);
-        let projects = up.next()?;
-        (projects.file_name()? == "projects").then(|| up.next())?
-    });
-    match from_transcript {
+    match transcript.and_then(transcript_config_dir) {
         Some(config) => Some(config.join("sessions")),
         None => crate::claude_integration::claude_dir().map(|d| d.join("sessions")),
+    }
+}
+
+/// The config directory a transcript lies under, when it is where Claude
+/// Code writes one: `<config>/projects/<project>/<session>.jsonl`.
+fn transcript_config_dir(transcript: &std::path::Path) -> Option<&std::path::Path> {
+    let mut up = transcript.ancestors().skip(2);
+    let projects = up.next()?;
+    (projects.file_name()? == "projects").then(|| up.next())?
+}
+
+/// The config directory a Claude Code agent runs with, so the account it
+/// is on: `env`, its process's `CLAUDE_CONFIG_DIR`, when set to anything;
+/// else the one the transcript its hooks reported lies under; else None,
+/// the default account. The process's is first: it is what Claude Code
+/// was started with, and it is known before the first hook fires.
+pub fn claude_config_dir(env: Option<&str>, transcript: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    match env.map(str::trim).filter(|e| !e.is_empty()) {
+        Some(env) => crate::config::expand_tilde(env).map(Into::into),
+        None => transcript.and_then(transcript_config_dir).map(Into::into),
     }
 }
 
@@ -1879,6 +1894,21 @@ mod tests {
     }
 
     #[test]
+    fn an_agents_config_dir_is_its_processs_else_its_transcripts() {
+        let root = std::env::temp_dir();
+        let work = root.join(".claude-work");
+        let transcript = root.join(".claude-mine/projects/-repo/s1.jsonl");
+        let work_env = work.display().to_string();
+        assert_eq!(claude_config_dir(Some(&work_env), Some(&transcript)), Some(work.clone()));
+        assert_eq!(claude_config_dir(None, Some(&transcript)), Some(root.join(".claude-mine")));
+        assert_eq!(claude_config_dir(Some(""), Some(&transcript)), Some(root.join(".claude-mine")));
+        // Nothing to go by, or a transcript not where Claude Code writes
+        // one: the default account.
+        assert_eq!(claude_config_dir(Some(" "), None), None);
+        assert_eq!(claude_config_dir(None, Some(&root.join("abc.jsonl"))), None);
+    }
+
+    #[test]
     fn finds_the_sessions_directory() {
         use std::path::Path;
         let t = Path::new("/Users/u/.claude/projects/-Users-u-w/abc.jsonl");
@@ -1927,6 +1957,8 @@ mod tests {
             branch: None,
             remote_host: None,
             queued: 0,
+            account: None,
+            claude_config_dir: None,
         }
     }
 

@@ -1424,6 +1424,15 @@ pub struct AgentInfo {
     /// or cleared.
     #[serde(default)]
     pub queued: u32,
+    /// The Claude Code account it runs on, as its usage row is labelled
+    /// (`AccountUsage::label`); None for another harness or a remote.
+    #[serde(default)]
+    pub account: Option<String>,
+    /// That account's config directory, its process's `CLAUDE_CONFIG_DIR`
+    /// or else the one its transcript is under; None on the default
+    /// account (the app's own `CLAUDE_CONFIG_DIR`, else `~/.claude`).
+    #[serde(default)]
+    pub claude_config_dir: Option<String>,
 }
 
 /// How far an agent is through the task list it keeps (`TaskCreate` /
@@ -2909,6 +2918,16 @@ pub struct AccountUsage {
     /// The plan as the harness names it (`claude_max`, `plus`).
     pub plan: Option<String>,
     pub email: Option<String>,
+    /// What tells this account from another of the same harness: for
+    /// Claude Code, the name given it in `claudeAccounts`, else its
+    /// organization or email domain, else its directory's name — never
+    /// the whole email. None for a harness with one account.
+    #[serde(default)]
+    pub label: Option<String>,
+    /// The directory the account's files are in: Claude Code's config
+    /// directory (`CLAUDE_CONFIG_DIR`, else `~/.claude`).
+    #[serde(default)]
+    pub config_dir: Option<String>,
     /// What else the login says: "API key in env, declined".
     #[serde(default)]
     pub note: Option<String>,

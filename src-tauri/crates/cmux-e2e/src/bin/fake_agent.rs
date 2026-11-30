@@ -209,7 +209,7 @@ const TURN_USAGE: &str = r#"{"input_tokens":10,"cache_creation_input_tokens":100
 fn transcript_turn(path: &std::path::Path, n: u32, message: &str) {
     let first = message.lines().next().unwrap_or_default();
     let id = format!("toolu_{}_{n}", std::process::id());
-    let at = timestamp();
+    let at = cmux_e2e::timestamp();
     let lines = [
         serde_json::json!({ "type": "user", "timestamp": at, "message": { "role": "user", "content": message } }),
         serde_json::json!({ "type": "assistant", "timestamp": at, "message": {
@@ -243,7 +243,7 @@ fn open_rollout(seq: u32) -> Option<std::fs::File> {
         return None;
     }
     let home = std::path::PathBuf::from(std::env::var("HOME").ok()?);
-    let at = timestamp();
+    let at = cmux_e2e::timestamp();
     let dir = home.join(".codex/sessions").join(at[..10].replace('-', "/"));
     std::fs::create_dir_all(&dir).ok()?;
     let name = format!("rollout-{}-{}.jsonl", at[..19].replace(':', "-"), thread(seq));
@@ -290,7 +290,7 @@ fn notify(args: &[String], seq: u32, n: u32, message: &str) {
 /// then an `echo` of its first line as the one command it ran, and its end.
 fn rollout_turn(file: &mut std::fs::File, n: u32, message: &str, took: Duration) {
     let first = message.lines().next().unwrap_or_default();
-    let (at, turn) = (timestamp(), format!("turn-{n}"));
+    let (at, turn) = (cmux_e2e::timestamp(), format!("turn-{n}"));
     let event = |payload: serde_json::Value| serde_json::json!({ "timestamp": at, "type": "event_msg", "payload": payload });
     let mut write = |lines: &[serde_json::Value]| {
         let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
@@ -326,24 +326,6 @@ fn command(first: &str) -> String {
 /// with its exit code.
 fn result(first: &str) -> String {
     if failing(first) { format!("Exit code 1\n{first}") } else { first.to_string() }
-}
-
-/// Now, as Claude Code writes it: `2026-10-25T09:00:00.000Z`.
-fn timestamp() -> String {
-    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
-    let (days, rem) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000));
-    // The civil date of a day count (Howard Hinnant's algorithm).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    let (h, min, sec, milli) = (rem / 3_600_000, rem / 60_000 % 60, rem / 1000 % 60, rem % 1000);
-    format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{sec:02}.{milli:03}Z")
 }
 
 /// The settings file it was started with (`--settings`), read once.

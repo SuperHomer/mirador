@@ -655,7 +655,10 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
         // Every connection has its own thread, so reading the files here
         // holds up no one else; the cache makes all but the first read
         // only what was appended.
-        Request::Usage => Ok(json!({ "accounts": state.usage.lock().unwrap().accounts() })),
+        Request::Usage => {
+            let seen = crate::commands::seen_claude_dirs(&state);
+            Ok(json!({ "accounts": state.usage.lock().unwrap().accounts(&seen) }))
+        }
         // A tool that hangs is killed after a few seconds, and only this
         // connection's thread waits on it.
         Request::Gpu => Ok(json!(cmux_core::gpu::read())),

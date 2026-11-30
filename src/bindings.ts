@@ -388,6 +388,11 @@ export interface AgentInfo {
   remoteHost: string | null;
   /** Messages `mira agent send` queued for it behind the person's draft. */
   queued: number;
+  /** The Claude Code account it runs on, as its usage row is labelled. */
+  account: string | null;
+  /** That account's config directory (`CLAUDE_CONFIG_DIR`); null on the
+   *  default account. */
+  claudeConfigDir: string | null;
 }
 
 /** How far an agent is through its task list (`cmux_protocol::TaskProgress`). */
@@ -459,6 +464,12 @@ export interface AccountUsage {
   /** As the harness names it: `claude_max`, `plus`. */
   plan: string | null;
   email: string | null;
+  /** What tells two accounts of one harness apart: a Claude Code
+   *  account's configured name, organization, email domain or directory
+   *  name, never the whole email. */
+  label: string | null;
+  /** Claude Code's config directory for this account. */
+  configDir: string | null;
   /** What else the login says: "API key in env, declined". */
   note: string | null;
   /** Where it sends when not to its maker's own API: the provider's name

@@ -585,7 +585,9 @@ subagents together.
 
 For Claude Code, `agent list` reads what the hooks reported: `working`, `needs-you` (with the
 message, e.g. the tool awaiting permission), `idle`, or `-` before the first
-hook. `--json` adds the cwd, branch and when the status last changed.
+hook. `--json` adds the cwd, branch and when the status last changed,
+and for a Claude Code agent here the account it runs on: `account`, its
+usage row's label, and `claudeConfigDir`, null on the default account.
 
 ### Teams
 
@@ -1188,6 +1190,23 @@ as `via <name> · <host>`: Codex's custom provider, or the host of
 `OPENAI_BASE_URL` or, for Claude Code, `ANTHROPIC_BASE_URL`.
 
 Codex's limits are "as of" the rollout line that carried them.
+
+Each Claude Code config directory is an account of its own, with its
+own `.claude.json`, `settings.json` and transcripts: the default
+(`~/.claude`, or the app's `$CLAUDE_CONFIG_DIR`), then each in
+`claudeAccounts` in mirador.json (`[{ "name": "Work", "configDir":
+"~/.claude-work" }]`), then each a running Claude Code agent was started
+with (its process's `CLAUDE_CONFIG_DIR`, else the directory its
+transcript is under), each once. Every account carries `configDir` and
+a `label` — its configured `name`, else its organization (not a personal
+plan's `<email>'s Organization`), else its email's domain, else the
+directory's name — and with two Claude accounts the plain output names
+each: `Claude Code (Work) — subscription (claude_team)`. The status
+line's snapshot is kept per account, by the `CLAUDE_CONFIG_DIR` the
+status line runs under (`claude-limits.json` for the default account,
+`claude-limits-<hash>.json` for another), so one account's limits never
+show on another's. `mira hooks setup` wraps the status line in each:
+`~/.claude`, `$CLAUDE_CONFIG_DIR` and every `claudeAccounts` directory.
 
 The usage pane (also *App: Usage* in the palette) shows the same, a card
 per account with a bar per limit window. It reads the files when it

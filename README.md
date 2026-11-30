@@ -109,8 +109,11 @@ downloads, the feature tour and the keybinding reference.
   plan limits come from Claude Code's status line once `mira hooks setup`
   wraps it (your own line still shows), or read "limit reached" after a
   refused request. An account on a gateway or a custom Codex provider
-  says where it connects. The Usage pane (`mira usage --tab`, *App: Usage*) and
-  `mira usage` show it in full. Read from local files, never the network
+  says where it connects. Two Claude Code accounts — work and personal,
+  each in its own config directory — are two rows, each with its own
+  limits (*Several Claude accounts*, below). The Usage pane
+  (`mira usage --tab`, *App: Usage*) and `mira usage` show it in full.
+  Read from local files, never the network
 - **GPU pane** (`mira gpu --tab`, or *App: GPU* in the palette): each
   GPU's load, memory and temperature and the processes holding it, read
   again every 2 seconds. From `nvidia-smi` wherever it is installed; on
@@ -499,6 +502,32 @@ in that state; clicking it shows that agent large. The choice is
 The sidebar's Usage section shows this computer's GPUs under the accounts,
 a line each. `"sidebarGpu": false` hides them, and they are no longer
 read; it is also in *App: Settings*.
+
+## Several Claude accounts
+
+Claude Code keeps each account in a config directory of its own, picked
+with `CLAUDE_CONFIG_DIR` (`alias claude-work='CLAUDE_CONFIG_DIR=~/.claude-work claude'`).
+Usage shows each as its own row — sidebar, Usage pane and `mira usage` —
+with its own plan, limits and tokens, named so the two can be told apart:
+the name you gave it, else its organization or email domain, never the
+whole email. The accounts shown are:
+
+- the default one, `~/.claude` (or the app's own `CLAUDE_CONFIG_DIR`);
+- each in `claudeAccounts` (in the sidebar, like any account, once it is
+  signed in or used);
+- each a running Claude Code agent was started with, found from its
+  process's `CLAUDE_CONFIG_DIR` (macOS and Linux) or the transcript its
+  hooks report.
+
+```jsonc
+{ "claudeAccounts": [{ "name": "Work", "configDir": "~/.claude-work" }] }
+```
+
+`mira hooks setup` sets up the hooks, skills and status line in each:
+`~/.claude`, `$CLAUDE_CONFIG_DIR` and every `claudeAccounts` directory
+(the app's *Set up* also the ones agents run in), since each has its
+own `settings.json`. An agent off the default account says which it is
+on in its status bar.
 
 ## Where the editor, diffs and the graph open
 

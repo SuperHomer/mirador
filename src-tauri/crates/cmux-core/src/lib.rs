@@ -38,6 +38,7 @@ pub mod pane_origin;
 pub mod pi_integration;
 pub mod pricing;
 pub mod proc;
+pub mod proc_env;
 pub mod pty;
 pub mod role_files;
 pub mod role_limits;

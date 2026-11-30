@@ -1944,7 +1944,11 @@ fn render(resp: ResponseEnvelope, raw_json: bool, quiet: bool, empty_note: Optio
             } else if let Some(accounts) = map.get("accounts") {
                 let accounts: Vec<cmux_protocol::AccountUsage> =
                     serde_json::from_value(accounts.clone()).map_err(|e| format!("bad response: {e}"))?;
-                for line in accounts.iter().flat_map(|a| usage_lines(a, now_ms() / 1000)) {
+                // Two accounts of one harness are told apart by their labels.
+                let labelled = |a: &cmux_protocol::AccountUsage| {
+                    accounts.iter().filter(|b| b.harness == a.harness).count() > 1
+                };
+                for line in accounts.iter().flat_map(|a| usage_lines(a, labelled(a), now_ms() / 1000)) {
                     println!("{line}");
                 }
             } else if map.contains_key("gpus") && map.contains_key("source") {
@@ -2932,8 +2936,10 @@ fn check_lines(check: &cmux_protocol::ComputerCheck) -> Vec<String> {
 }
 
 /// An account as `mira usage` shows it: who it is, then its limits, then
-/// what it used. `now` is in Unix seconds, as `resets_at` is.
-fn usage_lines(account: &cmux_protocol::AccountUsage, now: u64) -> Vec<String> {
+/// what it used. `labelled` when another account of its harness is listed
+/// too, so its label follows the harness. `now` is in Unix seconds, as
+/// `resets_at` is.
+fn usage_lines(account: &cmux_protocol::AccountUsage, labelled: bool, now: u64) -> Vec<String> {
     use cmux_protocol::Login;
     let login = match account.login {
         Login::Subscription => "subscription",
@@ -2945,7 +2951,8 @@ fn usage_lines(account: &cmux_protocol::AccountUsage, now: u64) -> Vec<String> {
     let email = account.email.as_deref().map(|e| format!(" · {e}")).unwrap_or_default();
     let provider = account.provider.as_deref().map(|p| format!(" · via {p}")).unwrap_or_default();
     let note = account.note.as_deref().map(|n| format!(" · {n}")).unwrap_or_default();
-    let mut lines = vec![format!("{} — {login}{plan}{email}{provider}{note}", account.harness.label())];
+    let label = account.label.as_deref().filter(|_| labelled).map(|l| format!(" ({l})")).unwrap_or_default();
+    let mut lines = vec![format!("{}{label} — {login}{plan}{email}{provider}{note}", account.harness.label())];
     for w in &account.limits {
         let resets = match w.resets_at {
             Some(at) if at > now => format!(", resets in {}", until(at - now)),
@@ -3361,12 +3368,16 @@ fn own_job() -> Option<String> {
 /// hands the same bytes to the user's own status line command, its output
 /// and exit code passed through. Nothing here may break the status line:
 /// a failure to read, parse or save is silent, and the user's command
-/// runs whatever happened. No socket, no network: one file write.
+/// runs whatever happened. No socket, no network: one file write, to the
+/// snapshot of the account Claude Code runs on: the `CLAUDE_CONFIG_DIR` it
+/// runs us with, as its child.
 fn claude_statusline(run: Option<&str>) -> ! {
     use std::io::Read;
     let mut input = Vec::new();
     let _ = std::io::stdin().read_to_end(&mut input);
-    let _ = cmux_core::usage::save_claude_limits(&cmux_core::usage::claude_limits_path(), &input, now_ms());
+    let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(std::path::PathBuf::from);
+    let snapshot = cmux_core::usage::claude_limits_path_for(config_dir.as_deref());
+    let _ = cmux_core::usage::save_claude_limits(&snapshot, &input, now_ms());
     std::process::exit(run.map_or(0, |command| run_statusline(command, &input)))
 }
 
@@ -3581,10 +3592,11 @@ fn own_path() -> Result<std::path::PathBuf, String> {
     }
 }
 
-/// Idempotently installs (or removes) the Mirador hooks in
-/// ~/.claude/settings.json and the `/mira-diff` and `mira` skills beside
-/// them, then Mirador's notify in Codex's config.toml, its Pi extension and
-/// its OpenCode plugin.
+/// Idempotently installs (or removes) the Mirador hooks in each Claude
+/// Code account's settings.json (`~/.claude`, `$CLAUDE_CONFIG_DIR` and the
+/// `claudeAccounts`) and the `/mira-diff` and `mira` skills beside them,
+/// then Mirador's notify in Codex's config.toml, its Pi extension and its
+/// OpenCode plugin.
 fn hooks(action: &str) -> Result<(), String> {
     use cmux_core::claude_integration::{self, Action};
     let action = match action {
@@ -3593,7 +3605,7 @@ fn hooks(action: &str) -> Result<(), String> {
         other => return Err(format!("unknown hooks action `{other}` (setup|remove)")),
     };
     let mira = own_path()?;
-    for line in claude_integration::all_hooks(action, &mira)? {
+    for line in claude_integration::all_hooks(action, &mira, &[])? {
         println!("{line}");
     }
     if action == Action::Setup {
@@ -3776,6 +3788,8 @@ mod tests {
             login: Login::Subscription,
             plan: Some("claude_max".into()),
             email: Some("you@example.com".into()),
+            label: None,
+            config_dir: None,
             note: None,
             provider: None,
             limits: vec![],
@@ -3787,7 +3801,7 @@ mod tests {
             in_use: true,
         };
         assert_eq!(
-            usage_lines(&claude, now),
+            usage_lines(&claude, false, now),
             ["Claude Code — subscription (claude_max) · you@example.com", "  last 5h: 950 tokens", "  last 7d: 1.2M tokens"]
         );
         let codex = AccountUsage {
@@ -3795,6 +3809,8 @@ mod tests {
             login: Login::ApiKey,
             plan: None,
             email: None,
+            label: None,
+            config_dir: None,
             note: None,
             provider: None,
             as_of: None,
@@ -3811,7 +3827,7 @@ mod tests {
             in_use: true,
         };
         assert_eq!(
-            usage_lines(&codex, now),
+            usage_lines(&codex, false, now),
             [
                 "Codex — API key",
                 "  weekly 71% used, resets in 3d 4h",
@@ -3827,11 +3843,11 @@ mod tests {
             note: Some("AZURE_KEY not set".into()),
             ..codex.clone()
         };
-        assert_eq!(usage_lines(&gateway, now)[0], "Codex — API key · via Azure OpenAI · llm.example:4000 · AZURE_KEY not set");
+        assert_eq!(usage_lines(&gateway, false, now)[0], "Codex — API key · via Azure OpenAI · llm.example:4000 · AZURE_KEY not set");
         let declined = AccountUsage { email: None, note: Some("API key in env, declined".into()), ..claude.clone() };
-        assert_eq!(usage_lines(&declined, now)[0], "Claude Code — subscription (claude_max) · API key in env, declined");
+        assert_eq!(usage_lines(&declined, false, now)[0], "Claude Code — subscription (claude_max) · API key in env, declined");
         let either = AccountUsage { login: Login::PlanOrApiKey, email: None, ..claude.clone() };
-        assert_eq!(usage_lines(&either, now)[0], "Claude Code — plan or API key (claude_max)");
+        assert_eq!(usage_lines(&either, false, now)[0], "Claude Code — plan or API key (claude_max)");
         let at = 1_800_000_000_000;
         let full = AccountUsage {
             limits: vec![LimitWindow {
@@ -3846,13 +3862,18 @@ mod tests {
             ..claude.clone()
         };
         assert_eq!(
-            usage_lines(&full, now)[1..3],
+            usage_lines(&full, false, now)[1..3],
             ["  5h limit reached, resets in 1h 0m".to_string(), format!("  as of {}", cmux_core::usage::local_clock(at))]
         );
         let how = AccountUsage { limits_note: Some("Limits appear after Claude Code's next reply.".into()), ..claude.clone() };
-        assert_eq!(usage_lines(&how, now)[1], "  Limits appear after Claude Code's next reply.");
-        let signed_out = AccountUsage { login: Login::None, plan: None, email: None, ..claude };
-        assert_eq!(usage_lines(&signed_out, now)[0], "Claude Code — not signed in");
+        assert_eq!(usage_lines(&how, false, now)[1], "  Limits appear after Claude Code's next reply.");
+        let signed_out = AccountUsage { login: Login::None, plan: None, email: None, ..claude.clone() };
+        assert_eq!(usage_lines(&signed_out, false, now)[0], "Claude Code — not signed in");
+        // Beside another Claude account, each says which it is; alone, its
+        // label adds nothing.
+        let work = AccountUsage { label: Some("Work".into()), email: None, ..claude };
+        assert_eq!(usage_lines(&work, true, now)[0], "Claude Code (Work) — subscription (claude_max)");
+        assert_eq!(usage_lines(&work, false, now)[0], "Claude Code — subscription (claude_max)");
     }
 
     #[test]

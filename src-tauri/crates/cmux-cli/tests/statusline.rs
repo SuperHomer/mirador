@@ -13,7 +13,18 @@ const STATUSLINE: &str =
 /// Runs the real `mira claude-statusline` with `args`, `input` on its
 /// stdin and `home` as its home: its stdout and exit code.
 fn statusline(home: &Path, args: &[&str], input: &str) -> (String, i32) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_mira"))
+    statusline_in(home, None, args, input)
+}
+
+/// [`statusline`], as Claude Code runs it on the account in `config_dir`:
+/// with that `CLAUDE_CONFIG_DIR`, or none.
+fn statusline_in(home: &Path, config_dir: Option<&Path>, args: &[&str], input: &str) -> (String, i32) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mira"));
+    match config_dir {
+        Some(dir) => command.env("CLAUDE_CONFIG_DIR", dir),
+        None => command.env_remove("CLAUDE_CONFIG_DIR"),
+    };
+    let mut child = command
         .arg("claude-statusline")
         .args(args)
         .env("HOME", home)
@@ -93,4 +104,50 @@ fn without_a_command_it_prints_nothing_and_input_it_cannot_read_is_no_error() {
     let other = temp_home("garbage");
     assert_eq!(statusline(&other, &["--run", "echo still"], "{not json"), ("still\n".to_string(), 0));
     assert_eq!(snapshot(&other), None, "nothing to keep");
+}
+
+/// Every snapshot under `home`, by file name, with what each was saved at.
+fn snapshots(home: &Path) -> Vec<(String, u64)> {
+    fn find(dir: &Path, found: &mut Vec<(String, u64)>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                find(&path, found);
+            } else if name.starts_with("claude-limits") && name.ends_with(".json") {
+                found.push((name, cmux_core::usage::read_claude_limits(&path).unwrap().saved_at));
+            }
+        }
+    }
+    let mut found = Vec::new();
+    find(home, &mut found);
+    found.sort();
+    found
+}
+
+#[test]
+fn each_account_keeps_its_own_snapshot() {
+    let home = temp_home("accounts");
+    let (a, b) = (home.join(".claude-a"), home.join(".claude-b"));
+    statusline_in(&home, Some(&a), &[], STATUSLINE);
+    let after_a = snapshots(&home);
+    assert_eq!(after_a.len(), 1, "{after_a:?}");
+    assert_ne!(after_a[0].0, "claude-limits.json", "not the default account's");
+    // The same directory with a trailing separator is the same account.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    statusline_in(&home, Some(&PathBuf::from(format!("{}/", a.display()))), &[], STATUSLINE);
+    let again = snapshots(&home);
+    assert_eq!(again.len(), 1, "{again:?}");
+    assert!(again[0].1 > after_a[0].1, "rewritten, not a second file");
+
+    // B's is another file, and A's is left as it was.
+    statusline_in(&home, Some(&b), &[], STATUSLINE);
+    let after_b = snapshots(&home);
+    assert_eq!(after_b.len(), 2, "{after_b:?}");
+    assert!(after_b.contains(&again[0]));
+    // No CLAUDE_CONFIG_DIR, or an empty one, is the default account's.
+    statusline_in(&home, Some(Path::new("")), &[], STATUSLINE);
+    let names: Vec<String> = snapshots(&home).into_iter().map(|(n, _)| n).collect();
+    assert_eq!(names.len(), 3);
+    assert!(names.contains(&"claude-limits.json".to_string()));
 }

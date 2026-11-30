@@ -89,6 +89,12 @@ export function AgentStatusBar({
     <div className="agent-bar">
       <span className="agent-bar-chips">
         <span className="agent-bar-chip">{HARNESS_LABEL[agent.harness]}</span>
+        {/* Only off the default account: the one it is on goes unsaid. */}
+        {agent.claudeConfigDir && agent.account && (
+          <span className="agent-bar-chip outline" title={agent.claudeConfigDir}>
+            {agent.account}
+          </span>
+        )}
         {model && <span className="agent-bar-chip">{model}</span>}
         {agent.effort && (
           <span className="agent-bar-chip outline">effort {agent.effort}</span>

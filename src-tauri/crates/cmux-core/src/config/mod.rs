@@ -110,6 +110,21 @@ pub struct Config {
     /// Computers agents can work on over SSH, added, changed and removed
     /// from the Computers pane or `mira computer` (`settings`).
     pub computers: Vec<Computer>,
+    /// Claude Code config directories whose account usage always shows,
+    /// each with the name its row goes by (`usage`). Others show once an
+    /// agent runs in them.
+    pub claude_accounts: Vec<ClaudeAccount>,
+}
+
+/// A Claude Code account: the config directory it keeps its sign-in and
+/// transcripts in (what `CLAUDE_CONFIG_DIR` names, `~` allowed) and a name
+/// for it. Fields default, as `Computer`'s do, so a bad entry is dropped
+/// by [`claude_accounts_in`] rather than failing the file.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ClaudeAccount {
+    pub name: String,
+    pub config_dir: String,
 }
 
 /// A computer agents can work on: an ssh host — an alias from
@@ -242,7 +257,7 @@ pub fn default_cwd() -> Option<String> {
 
 /// Expands a leading `~` (alone or followed by a separator) against the home
 /// directory. `~user` is not supported and passes through untouched.
-fn expand_tilde(raw: &str) -> Option<String> {
+pub(crate) fn expand_tilde(raw: &str) -> Option<String> {
     if raw.is_empty() {
         return None;
     }
@@ -696,6 +711,23 @@ pub fn computers_in(cfg: &Config) -> Vec<Computer> {
     computers
 }
 
+/// The usable Claude accounts: a directory, `~` expanded, that is
+/// absolute — anything else would be relative to wherever the app runs —
+/// and that no earlier entry names, each field trimmed. A name may be
+/// blank: the account is then labelled by what it is signed in to.
+pub fn claude_accounts_in(cfg: &Config) -> Vec<ClaudeAccount> {
+    let mut accounts: Vec<ClaudeAccount> = Vec::new();
+    for a in &cfg.claude_accounts {
+        let Some(dir) = expand_tilde(a.config_dir.trim()) else { continue };
+        let same = |k: &ClaudeAccount| Path::new(&k.config_dir).components().eq(Path::new(&dir).components());
+        if !Path::new(&dir).is_absolute() || accounts.iter().any(same) {
+            continue;
+        }
+        accounts.push(ClaudeAccount { name: a.name.trim().into(), config_dir: dir });
+    }
+    accounts
+}
+
 /// The name of the saved computer a remote pane on `host`, in `dir`, is
 /// on, to say where something would start: the one saved with that host
 /// and that directory. None otherwise, and the host says it then: with
@@ -831,6 +863,33 @@ mod tests {
         let cfg: Config = serde_json::from_str(text).expect("the file still parses");
         assert_eq!(cfg.font_size, Some(15.0));
         assert_eq!(computers_in(&cfg), vec![Computer { name: "box".into(), host: "devbox".into(), dir: "~/work".into() }]);
+    }
+
+    /// A Claude account with no directory, a relative one, or one an
+    /// earlier entry names (however it is spelled) is dropped; `~` expands.
+    #[test]
+    fn a_bad_claude_account_is_dropped_not_the_whole_file() {
+        let work = std::env::temp_dir().join("claude-work");
+        let text = serde_json::json!({
+            "fontSize": 15,
+            "claudeAccounts": [
+                { "name": " Work ", "configDir": format!(" {} ", work.display()) },
+                { "name": "Again", "configDir": format!("{}/", work.display()) },
+                { "name": "No dir" },
+                { "name": "Relative", "configDir": "claude-x" },
+                { "configDir": "~/.claude-personal" },
+            ],
+        });
+        let cfg: Config = serde_json::from_value(text).expect("the file still parses");
+        assert_eq!(cfg.font_size, Some(15.0));
+        let personal = expand_tilde("~/.claude-personal").expect("a home directory");
+        assert_eq!(
+            claude_accounts_in(&cfg),
+            vec![
+                ClaudeAccount { name: "Work".into(), config_dir: work.display().to_string() },
+                ClaudeAccount { name: "".into(), config_dir: personal },
+            ]
+        );
     }
 
     /// A name finds the usable computer it means, trimmed as the saved one
