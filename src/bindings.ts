@@ -502,6 +502,8 @@ export interface GpuProcess {
 export interface Gpu {
   index: number;
   name: string;
+  /** "GPU" when this computer has one, else "GPU <index>", as `mira gpu` shows. */
+  label: string;
   utilizationPercent: number | null;
   memoryUsedBytes: number | null;
   /** Null on Apple silicon: its memory is the system's. */

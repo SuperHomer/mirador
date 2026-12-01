@@ -3732,6 +3732,7 @@ mod tests {
         let rtx = Gpu {
             index: 0,
             name: "NVIDIA GeForce RTX 4090".into(),
+            label: String::new(),
             utilization_percent: Some(87.4),
             memory_used_bytes: Some(20 * gib),
             memory_total_bytes: Some(24 * gib),
@@ -3744,6 +3745,7 @@ mod tests {
         let t4 = Gpu {
             index: 1,
             name: "Tesla T4".into(),
+            label: String::new(),
             utilization_percent: None,
             memory_used_bytes: None,
             memory_total_bytes: None,
@@ -3763,6 +3765,7 @@ mod tests {
         let m1 = Gpu {
             index: 0,
             name: "Apple M1".into(),
+            label: String::new(),
             utilization_percent: Some(9.0),
             memory_used_bytes: Some(477_544_448),
             memory_total_bytes: None,
