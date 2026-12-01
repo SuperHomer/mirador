@@ -660,7 +660,7 @@ mod tests {
 
     /// The agent's claim on its directory is not saved: across a restart
     /// nothing may be left to release it — Claude can exit while the app
-    /// is down — and its next hook makes it again. A shell's own latch
+    /// is down — and its resume reports it again. A shell's own latch
     /// (OSC 7) is saved, through an agent too.
     #[test]
     fn only_the_shells_latch_on_its_directory_is_saved_not_the_agents() {

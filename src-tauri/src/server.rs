@@ -385,9 +385,11 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
                 if record.is_some() {
                     entry.agent_session = record;
                 }
-                // Where Claude works is the pane's directory, which its
-                // shell, busy running it, never reports. Saved and shown
-                // like the rest, below. Claude Code's hooks alone say it.
+                // Where Claude started is the pane's directory, which its
+                // shell, busy running it, never reports, and where a
+                // restore resumes it. The CLI sends it only with a startup
+                // or resume SessionStart: later hooks follow the agent's
+                // `cd`. Saved and shown like the rest, below.
                 if let Some(cwd) = cwd.as_deref().filter(|_| harness == cmux_protocol::Harness::Claude) {
                     entry.observe_agent_cwd(cwd);
                 }

@@ -3411,7 +3411,7 @@ fn claude_hook(event: &str) -> Result<(), String> {
             model: None,
             context_tokens: None,
             context_window: None,
-            cwd: payload["cwd"].as_str().map(String::from),
+            cwd: cmux_core::agents::claude_launch_cwd(event, payload["source"].as_str(), payload["cwd"].as_str()),
         });
     }
 

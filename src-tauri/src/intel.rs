@@ -38,8 +38,8 @@ pub fn spawn(handle: tauri::AppHandle) {
 
             // cwd + branch every tick.
             for (pane, pid) in &pids {
-                // A shell that reports OSC 7, or an agent whose hooks report
-                // where it works, is authoritative. Polling the OS would
+                // A shell that reports OSC 7, or an agent that reported
+                // where it started, is authoritative. Polling the OS would
                 // fight it — on Windows the process working directory
                 // never follows PowerShell's `cd`, so the poll would drag
                 // the sidebar back to the launch directory between every

@@ -20,12 +20,12 @@ pub struct PaneMeta {
     /// never the *process* working directory the poller sees, so on
     /// Windows the two disagree permanently.
     pub cwd_from_shell: bool,
-    /// True while the pane's agent holds the directory its Claude Code
-    /// hooks report: its shell, busy running it, prints no prompt. Kept
+    /// True while the pane's agent holds the directory Claude Code reported
+    /// starting in: its shell, busy running it, prints no prompt. Kept
     /// apart from `cwd_from_shell`, which outlives the agent: this goes
     /// with it, so a shell that reports nothing is followed again. Never
     /// saved: across a restart nothing may be left to release it (Claude
-    /// can exit while the app is down), and its next hook makes it again.
+    /// can exit while the app is down), and its resume reports it again.
     pub cwd_from_agent: bool,
     /// Set by OSC 0/2 title sequences.
     pub title: Option<String>,
@@ -226,7 +226,7 @@ impl PaneMeta {
     }
 
     /// Whether the pane's `cwd` is what its shell (OSC 7) or its agent
-    /// (its hooks) reported: then the OS's read of the shell's process,
+    /// (at its start) reported: then the OS's read of the shell's process,
     /// which on Windows never follows PowerShell's `cd`, is not taken.
     pub fn cwd_reported(&self) -> bool {
         self.cwd_from_shell || self.cwd_from_agent
@@ -253,9 +253,12 @@ impl PaneMeta {
         true
     }
 
-    /// Takes the working directory a Claude Code hook reported for the
-    /// pane's agent, and says whether the pane's saved state changed: the
-    /// agent's shell, busy running it, prints no prompt to report its own.
+    /// Takes the directory the pane's agent reported starting in (Claude
+    /// Code's SessionStart on a startup or a resume), and says whether the
+    /// pane's saved state changed: the agent's shell, busy running it,
+    /// prints no prompt to report its own. Only the start's: a later
+    /// hook's follows the agent's `cd`, and a pane saved there would
+    /// resume the conversation where it is not kept.
     /// A local pane's is its `cwd`, claimed for the agent
     /// (`cwd_from_agent`) until it goes; a remote pane's a path over
     /// there (`remote_cwd`), as with OSC 7. An empty or relative one says

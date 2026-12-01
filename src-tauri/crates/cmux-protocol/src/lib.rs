@@ -621,9 +621,11 @@ pub enum Request {
         context_tokens: Option<u64>,
         #[serde(default)]
         context_window: Option<u64>,
-        /// Claude Code's working directory (`cwd`, in every hook's payload):
-        /// the agent pane's own, which its shell, busy running Claude,
-        /// never reports. Absent from older CLIs.
+        /// The directory Claude Code started in, sent with its SessionStart
+        /// on a startup or a resume (`agents::claude_launch_cwd`): the
+        /// agent pane's own, which its shell, busy running Claude, never
+        /// reports, and where a restore resumes it. Later hooks' `cwd`
+        /// follows the agent's `cd` and is not sent. Absent from older CLIs.
         #[serde(default)]
         cwd: Option<String>,
     },
