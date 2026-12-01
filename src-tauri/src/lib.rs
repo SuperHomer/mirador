@@ -246,6 +246,30 @@ pub fn run() {
             // on Windows no process table ever says so.
             m.agent_harness = Some(resumes);
         }
+        // A Codex thread with no rollout left under the Codex home cannot
+        // be resumed: the pane starts a new one, and says so. That home is
+        // the one the app's own environment names (CODEX_HOME, else
+        // ~/.codex), not necessarily the pane shell's — a CODEX_HOME set in
+        // .zshrc never reaches an app opened from the Finder — so
+        // `thread_gone` tells only of a home Codex has written sessions in.
+        // A Claude Code session whose transcript, as its hooks reported it,
+        // is no longer there is lost the same way; with none reported, it
+        // resumes as it always did.
+        let record = m.agent_session.as_deref().and_then(|s| s.split_once(':'));
+        let gone = match record {
+            Some(("codex", thread)) => cmux_core::codex_integration::codex_dir()
+                .is_some_and(|home| cmux_core::codex_trail::thread_gone(&home, thread))
+                .then_some(cmux_protocol::Harness::Codex),
+            Some(("claude-fg", session)) => {
+                cmux_core::agents::claude_session_gone(m.agent_transcript.as_deref(), session).then_some(cmux_protocol::Harness::Claude)
+            }
+            _ => None,
+        };
+        if gone == Some(cmux_protocol::Harness::Claude) {
+            // The new session's hook reports its own.
+            m.agent_transcript = None;
+        }
+        let gone_notice = gone.map(|h| cmux_core::pty::shell::say_first(&cmux_core::agents::conversation_gone(h)));
         let restored = cmux_core::agents::restore_pane(
             m.command.as_deref(),
             m.remote_host.is_some(),
@@ -257,6 +281,7 @@ pub fn run() {
                 prompt: quoted_prompt.as_deref(),
                 launch: launch.as_deref(),
             },
+            gone_notice.as_deref(),
             cmux_core::agents::AUTO_RESUME,
         );
         m.command = restored.command;

@@ -974,21 +974,7 @@ pub fn restore_command(agent_session: &str, flags: ResumeFlags) -> Option<String
         return None;
     }
     match agent {
-        "claude-fg" => {
-            let mut line = format!("claude --resume {id}");
-            let pairs = [
-                ("--model", flags.model),
-                ("--effort", flags.effort),
-                ("--settings", flags.settings),
-                ("--append-system-prompt-file", flags.prompt),
-            ];
-            for (flag, value) in pairs {
-                if let Some(value) = value {
-                    line.push_str(&format!(" {flag} {value}"));
-                }
-            }
-            Some(line)
-        }
+        "claude-fg" => Some(format!("claude --resume {id}{}", claude_flags(flags))),
         "claude-bg" => Some(format!("claude attach {id}")),
         "codex" => crate::checkpoints::resume_line("codex", "resume", id, flags.launch.unwrap_or("codex")),
         // Started on an id Mirador chose, which each continues when given
@@ -997,6 +983,18 @@ pub fn restore_command(agent_session: &str, flags: ResumeFlags) -> Option<String
         "opencode" => Some(format!("{} --session {id}", flags.launch.unwrap_or("opencode"))),
         _ => None,
     }
+}
+
+/// A role's flags as a Claude Code takes them, each after a space: what a
+/// resume passes again, and a new start in its place.
+fn claude_flags(flags: ResumeFlags) -> String {
+    let pairs = [
+        ("--model", flags.model),
+        ("--effort", flags.effort),
+        ("--settings", flags.settings),
+        ("--append-system-prompt-file", flags.prompt),
+    ];
+    pairs.iter().filter_map(|(flag, value)| value.map(|v| format!(" {flag} {v}"))).collect()
 }
 
 /// A `claude:<session>` record from an older version. It may have been
@@ -1024,15 +1022,42 @@ pub struct Restored {
     pub startup_input: Option<String>,
 }
 
+/// What a restored pane says, before the line that starts its agent
+/// fresh, when the harness has lost the conversation the pane was on:
+/// its resume would exit at once — Codex's with "No saved session
+/// found", Claude Code's with "No conversation found with session ID" —
+/// and on Windows be offered again on every keypress. Plain words: cmd
+/// echoes it unquoted ([`crate::pty::shell::say_first`]).
+pub fn conversation_gone(harness: Harness) -> String {
+    format!("The previous {} conversation was not found, starting a new one.", harness.label())
+}
+
+/// Whether Claude Code is known to have lost the session `id`: its hooks
+/// reported `transcript`, a file named after the session under
+/// `<config>/projects/<project>/`, that `projects` directory is there,
+/// and the file is not. Claude Code writes it on the session's first
+/// message, after the hook that recorded the session, so one that never
+/// had a turn has none either, and cannot be resumed. With no transcript
+/// known (a session file from before they were kept), or one not where
+/// Claude Code writes it, it tells nothing.
+pub fn claude_session_gone(transcript: Option<&std::path::Path>, id: &str) -> bool {
+    let Some(transcript) = transcript.filter(|t| t.file_stem().is_some_and(|stem| stem == id)) else { return false };
+    transcript_config_dir(transcript).is_some_and(|config| config.join("projects").is_dir()) && !transcript.exists()
+}
+
 /// Decides how a saved pane is restored, given its saved `command`, whether
 /// it is remote, its `agent_session`, its role's `flags` (see
-/// [`restore_command`]), and [`AUTO_RESUME`] (a parameter so both
-/// platforms' behavior is tested everywhere).
+/// [`restore_command`]), what to say first when the harness has lost the
+/// conversation of a `codex:` or `claude-fg:` record (None while it keeps
+/// it, or cannot tell; [`conversation_gone`] as the pane's shell says
+/// it), and [`AUTO_RESUME`] (parameters so neither the real config
+/// directories nor the platform decide what tests see).
 pub fn restore_pane(
     command: Option<&str>,
     remote: bool,
     agent_session: Option<&str>,
     flags: ResumeFlags,
+    gone_notice: Option<&str>,
     auto_resume: bool,
 ) -> Restored {
     // A resume this app put there, saved back as a command pane — by an
@@ -1040,7 +1065,11 @@ pub fn restore_pane(
     // again from `agent_session` below, or the pane would come back as a
     // command pane on every launch after the session is gone.
     let command = command.filter(|c| {
-        !c.starts_with("claude --resume ") && !c.starts_with("claude attach ") && !c.starts_with("codex resume ") && !resumes_by_id(c)
+        !c.starts_with("claude --resume ")
+            && !c.starts_with("claude attach ")
+            && !c.starts_with("codex resume ")
+            && !says_conversation_gone(c)
+            && !resumes_by_id(c)
     });
     let keep = Restored {
         command: command.map(str::to_string),
@@ -1050,7 +1079,14 @@ pub fn restore_pane(
     let Some(session) = agent_session.filter(|_| command.is_none() && !remote) else {
         return keep;
     };
-    if let Some(input) = restore_command(session, flags) {
+    // Lost: started fresh on the same flags, saying so. A daemon's attach
+    // and a Pi's or an OpenCode's start on their id need no such thing.
+    let input = restore_command(session, flags).map(|resume| match (gone_notice, session.split_once(':')) {
+        (Some(notice), Some(("codex", _))) => format!("{notice}{}", flags.launch.unwrap_or("codex")),
+        (Some(notice), Some(("claude-fg", _))) => format!("{notice}claude{}", claude_flags(flags)),
+        _ => resume,
+    });
+    if let Some(input) = input {
         if auto_resume {
             Restored { command: None, startup_input: Some(input) }
         } else {
@@ -1064,6 +1100,15 @@ pub fn restore_pane(
             startup_input: None,
         }
     }
+}
+
+/// Whether `command` is a new start after a lost conversation, in any
+/// shell's words (`echo '…'; codex`, cmd's `echo … & claude`).
+fn says_conversation_gone(command: &str) -> bool {
+    command.strip_prefix("echo ").is_some_and(|rest| {
+        let rest = rest.trim_start_matches('\'');
+        [Harness::Claude, Harness::Codex].into_iter().any(|h| rest.starts_with(&conversation_gone(h)))
+    })
 }
 
 /// Whether `command` is a Pi's or an OpenCode's resume, as
@@ -1294,19 +1339,19 @@ mod tests {
         let idle = |s: &str| Restored { command: Some(s.into()), startup_input: None };
 
         // unix: typed into the shell.
-        assert_eq!(restore_pane(None, false, Some("claude-fg:a1"), ResumeFlags::default(), true), typed("claude --resume a1"));
-        assert_eq!(restore_pane(None, false, Some("claude-bg:j9"), ResumeFlags::default(), true), typed("claude attach j9"));
+        assert_eq!(restore_pane(None, false, Some("claude-fg:a1"), ResumeFlags::default(), None, true), typed("claude --resume a1"));
+        assert_eq!(restore_pane(None, false, Some("claude-bg:j9"), ResumeFlags::default(), None, true), typed("claude attach j9"));
         // Windows: idle, a keypress resumes, as before.
-        assert_eq!(restore_pane(None, false, Some("claude-fg:a1"), ResumeFlags::default(), false), idle("claude --resume a1"));
-        assert_eq!(restore_pane(None, false, Some("claude-bg:j9"), ResumeFlags::default(), false), idle("claude attach j9"));
+        assert_eq!(restore_pane(None, false, Some("claude-fg:a1"), ResumeFlags::default(), None, false), idle("claude --resume a1"));
+        assert_eq!(restore_pane(None, false, Some("claude-bg:j9"), ResumeFlags::default(), None, false), idle("claude attach j9"));
         // The command Windows saved back is derived again, not kept: once the
         // session is gone the pane is a plain shell.
         assert_eq!(
-            restore_pane(Some("claude attach j9"), false, Some("claude-bg:j9"), ResumeFlags::default(), false),
+            restore_pane(Some("claude attach j9"), false, Some("claude-bg:j9"), ResumeFlags::default(), None, false),
             idle("claude attach j9")
         );
-        assert_eq!(restore_pane(Some("claude attach j9"), false, None, ResumeFlags::default(), false), Restored::default());
-        assert_eq!(restore_pane(Some("claude --resume a1"), false, None, ResumeFlags::default(), true), Restored::default());
+        assert_eq!(restore_pane(Some("claude attach j9"), false, None, ResumeFlags::default(), None, false), Restored::default());
+        assert_eq!(restore_pane(Some("claude --resume a1"), false, None, ResumeFlags::default(), None, true), Restored::default());
     }
 
     #[test]
@@ -1314,19 +1359,19 @@ mod tests {
         // Legacy records are offered on a keypress on every platform.
         for auto in [true, false] {
             assert_eq!(
-                restore_pane(Some("claude --resume old"), false, Some("claude:old"), ResumeFlags::default(), auto),
+                restore_pane(Some("claude --resume old"), false, Some("claude:old"), ResumeFlags::default(), None, auto),
                 Restored { command: Some("claude --resume old".into()), startup_input: None }
             );
         }
         // A real command pane and an SSH pane keep what they had.
         assert_eq!(
-            restore_pane(Some("npm test"), false, Some("claude-fg:a1"), ResumeFlags::default(), true),
+            restore_pane(Some("npm test"), false, Some("claude-fg:a1"), ResumeFlags::default(), None, true),
             Restored { command: Some("npm test".into()), startup_input: None }
         );
-        assert_eq!(restore_pane(None, true, Some("claude-fg:a1"), ResumeFlags::default(), true), Restored::default());
+        assert_eq!(restore_pane(None, true, Some("claude-fg:a1"), ResumeFlags::default(), None, true), Restored::default());
         // A plain shell, and a record that is not ours.
-        assert_eq!(restore_pane(None, false, None, ResumeFlags::default(), true), Restored::default());
-        assert_eq!(restore_pane(None, false, Some("claude-fg:a;b"), ResumeFlags::default(), true), Restored::default());
+        assert_eq!(restore_pane(None, false, None, ResumeFlags::default(), None, true), Restored::default());
+        assert_eq!(restore_pane(None, false, Some("claude-fg:a;b"), ResumeFlags::default(), None, true), Restored::default());
     }
 
     #[test]
@@ -1340,7 +1385,7 @@ mod tests {
     #[test]
     fn restores_a_role_pane_on_its_model() {
         assert_eq!(
-            restore_pane(None, false, Some("claude-fg:a1"), ResumeFlags { model: Some("'opus'"), ..Default::default() }, true),
+            restore_pane(None, false, Some("claude-fg:a1"), ResumeFlags { model: Some("'opus'"), ..Default::default() }, None, true),
             Restored { command: None, startup_input: Some("claude --resume a1 --model 'opus'".into()) }
         );
         assert_eq!(
@@ -1349,6 +1394,7 @@ mod tests {
                 false,
                 Some("claude-fg:a1"),
                 ResumeFlags { model: Some("'opus'"), effort: Some("'xhigh'"), prompt: Some("'/p/r.md'"), ..Default::default() },
+                None,
                 true
             ),
             Restored {
@@ -1433,7 +1479,7 @@ mod tests {
         let flags = ResumeFlags { launch: Some(&fresh), ..Default::default() };
         let resume = restore_command("pi:a1", flags).unwrap();
         assert_eq!(resume, launch_command(Some(&role), Harness::Claude, None, Some(file), None, None, None, None, Some("a1"), q));
-        assert_eq!(restore_pane(None, false, Some("pi:a1"), flags, true), typed(&resume));
+        assert_eq!(restore_pane(None, false, Some("pi:a1"), flags, None, true), typed(&resume));
         assert_eq!(restore_command("opencode:ses_a1", ResumeFlags::default()).as_deref(), Some("opencode --session ses_a1"));
         let oc_role = AgentRole { name: "helper".into(), harness: Harness::OpenCode, ..Default::default() };
         let oc_fresh = launch_command(Some(&oc_role), Harness::Claude, None, Some(file), None, None, None, None, None, q);
@@ -1442,7 +1488,7 @@ mod tests {
         // A resume saved back as a command pane is derived again, not kept
         // once the record is gone (cleared).
         for resume in [resume.as_str(), oc_resume.as_str(), "opencode --session ses_a1"] {
-            assert_eq!(restore_pane(Some(resume), false, None, flags, false), Restored::default(), "{resume}");
+            assert_eq!(restore_pane(Some(resume), false, None, flags, None, false), Restored::default(), "{resume}");
         }
         assert_eq!(restore_command("pi:$(id)", flags), None);
     }
@@ -1455,7 +1501,7 @@ mod tests {
         let idle = |s: String| Restored { command: Some(s), startup_input: None };
         // Plain: nothing but the resume.
         assert_eq!(restore_command(&record, ResumeFlags::default()), Some(format!("codex resume {THREAD}")));
-        assert_eq!(restore_pane(None, false, Some(&record), ResumeFlags::default(), true), typed(format!("codex resume {THREAD}")));
+        assert_eq!(restore_pane(None, false, Some(&record), ResumeFlags::default(), None, true), typed(format!("codex resume {THREAD}")));
         // A role's model, effort, prompt file and Mirador's socket come
         // back, from the same line a launch types.
         let role = AgentRole {
@@ -1476,12 +1522,12 @@ mod tests {
              -c 'permissions.mirador.network.unix_sockets={{\"/tmp/mira.sock\"=\"allow\"}}' \
              -c 'permissions.mirador.network.enabled=true' -c 'features.network_proxy=true'"
         );
-        assert_eq!(restore_pane(None, false, Some(&record), flags, true), typed(resume.clone()));
+        assert_eq!(restore_pane(None, false, Some(&record), flags, None, true), typed(resume.clone()));
         // Windows: offered on a keypress; and what it saved back is derived
         // again, not kept once the thread is gone.
-        assert_eq!(restore_pane(None, false, Some(&record), flags, false), idle(resume.clone()));
-        assert_eq!(restore_pane(Some(&resume), false, Some(&record), flags, false), idle(resume.clone()));
-        assert_eq!(restore_pane(Some(&resume), false, None, flags, false), Restored::default());
+        assert_eq!(restore_pane(None, false, Some(&record), flags, None, false), idle(resume.clone()));
+        assert_eq!(restore_pane(Some(&resume), false, Some(&record), flags, None, false), idle(resume.clone()));
+        assert_eq!(restore_pane(Some(&resume), false, None, flags, None, false), Restored::default());
         // Claude's flags are not a Codex's.
         let claude = ResumeFlags { model: Some("'opus'"), prompt: Some("'/p/r.md'"), ..Default::default() };
         assert_eq!(restore_command(&record, claude), Some(format!("codex resume {THREAD}")));
@@ -1490,7 +1536,106 @@ mod tests {
         // An id that is not one is never typed.
         for bad in ["codex:abc; rm -rf ~", "codex:$(id)", "codex:", "codex:a b"] {
             assert_eq!(restore_command(bad, flags), None, "{bad}");
-            assert_eq!(restore_pane(None, false, Some(bad), flags, true), Restored::default(), "{bad}");
+            assert_eq!(restore_pane(None, false, Some(bad), flags, None, true), Restored::default(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_codex_pane_whose_thread_is_gone_starts_a_new_one_on_the_same_flags() {
+        let q = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
+        let record = format!("codex:{THREAD}");
+        let role = AgentRole { name: "coder".into(), harness: Harness::Codex, model: Some("gpt-5".into()), ..Default::default() };
+        let socket = Some((":workspace", std::path::Path::new("/tmp/mira.sock")));
+        let launch = launch_command(Some(&role), Harness::Codex, None, None, None, None, socket, None, None, q);
+        let flags = ResumeFlags { launch: Some(&launch), ..Default::default() };
+        // As the pane's shell says it: any but cmd, and cmd.
+        let notice = "echo 'The previous Codex conversation was not found, starting a new one.'; ";
+        let cmd_notice = "echo The previous Codex conversation was not found, starting a new one. & ";
+        let gone = Some(notice);
+        let fresh = format!("{notice}{launch}");
+        assert!(launch.starts_with("codex --model 'gpt-5' ") && launch.contains("permissions.mirador"), "{launch}");
+
+        // Typed in on unix, offered on a keypress on Windows, as a resume is.
+        assert_eq!(restore_pane(None, false, Some(&record), flags, gone, true), Restored { command: None, startup_input: Some(fresh.clone()) });
+        assert_eq!(restore_pane(None, false, Some(&record), flags, gone, false), Restored { command: Some(fresh.clone()), startup_input: None });
+        // A plain Codex pane: plain `codex`.
+        assert_eq!(
+            restore_pane(None, false, Some(&record), ResumeFlags::default(), gone, true).startup_input,
+            Some(format!("{notice}codex"))
+        );
+        assert_eq!(
+            restore_pane(None, false, Some(&record), flags, Some(cmd_notice), false).command,
+            Some(format!("{cmd_notice}{launch}"))
+        );
+        // A thread Codex keeps resumes, as before.
+        assert!(restore_pane(None, false, Some(&record), flags, None, true).startup_input.unwrap().starts_with(&format!("codex resume {THREAD} ")));
+        // A remote pane never resumes.
+        assert_eq!(restore_pane(None, true, Some(&record), flags, gone, true), Restored::default());
+        assert_eq!(restore_pane(None, false, Some("codex:a b"), flags, gone, true), Restored::default());
+
+        // Windows saved the fresh line back as a command pane. Its new
+        // Codex recorded a new thread: the next launch resumes that one,
+        // not another fresh start; with no record, a plain shell.
+        let next = "019a3f2e-7b1c-7d20-9e4f-ffffffffffff";
+        assert_eq!(
+            restore_pane(Some(&fresh), false, Some(&format!("codex:{next}")), flags, None, false).command,
+            Some(format!("codex resume {next}{}", launch.strip_prefix("codex").unwrap()))
+        );
+        for saved in [fresh.clone(), format!("{cmd_notice}{launch}")] {
+            assert_eq!(restore_pane(Some(&saved), false, None, flags, None, false), Restored::default(), "{saved}");
+        }
+    }
+
+    #[test]
+    fn knows_when_claude_code_has_lost_a_session() {
+        let root = std::env::temp_dir().join(format!("mira-claude-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let transcript = root.join(".claude-work/projects/-u-w/s1.jsonl");
+        let known = Some(transcript.as_path());
+        // Its `projects` not there: perhaps not this computer's, so nothing known.
+        assert!(!claude_session_gone(known, "s1"));
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        assert!(claude_session_gone(known, "s1"), "no transcript, so no conversation to resume");
+        std::fs::write(&transcript, "").unwrap();
+        assert!(!claude_session_gone(known, "s1"));
+        std::fs::remove_file(&transcript).unwrap();
+        // No transcript known: a session file from before they were kept.
+        assert!(!claude_session_gone(None, "s1"));
+        // A transcript of another session, or not where Claude Code writes one.
+        assert!(!claude_session_gone(known, "s2"));
+        assert!(!claude_session_gone(Some(&root.join(".claude-work/s1.jsonl")), "s1"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_claude_pane_whose_session_is_gone_starts_a_new_one_on_the_same_flags() {
+        let flags = ResumeFlags {
+            model: Some("'opus'"),
+            effort: Some("'max'"),
+            settings: Some("'/p/r.settings.json'"),
+            prompt: Some("'/p/r.md'"),
+            launch: None,
+        };
+        let role = " --model 'opus' --effort 'max' --settings '/p/r.settings.json' --append-system-prompt-file '/p/r.md'";
+        assert_eq!(conversation_gone(Harness::Claude), "The previous Claude Code conversation was not found, starting a new one.");
+        let notice = "echo 'The previous Claude Code conversation was not found, starting a new one.'; ";
+        let cmd_notice = "echo The previous Claude Code conversation was not found, starting a new one. & ";
+        let fresh = format!("{notice}claude{role}");
+
+        // Typed in on unix, offered on a keypress on Windows, as a resume is.
+        assert_eq!(restore_pane(None, false, Some("claude-fg:s1"), flags, Some(notice), true), Restored { command: None, startup_input: Some(fresh.clone()) });
+        assert_eq!(restore_pane(None, false, Some("claude-fg:s1"), flags, Some(notice), false), Restored { command: Some(fresh.clone()), startup_input: None });
+        // Kept, or not known lost: resumed as before.
+        assert_eq!(restore_pane(None, false, Some("claude-fg:s1"), flags, None, true).startup_input, Some(format!("claude --resume s1{role}")));
+        // A daemon's attach and an older record are left as they were.
+        assert_eq!(restore_pane(None, false, Some("claude-bg:j9"), flags, Some(notice), true).startup_input.as_deref(), Some("claude attach j9"));
+        assert_eq!(restore_pane(None, false, Some("claude:old"), flags, Some(notice), true).command.as_deref(), Some("claude --resume old"));
+
+        // Saved back as a command pane, in either shell's words: once the
+        // new session is recorded, the next launch resumes it.
+        for saved in [fresh.clone(), format!("{cmd_notice}claude{role}")] {
+            assert_eq!(restore_pane(Some(&saved), false, Some("claude-fg:s2"), flags, None, false).command, Some(format!("claude --resume s2{role}")), "{saved}");
+            assert_eq!(restore_pane(Some(&saved), false, None, flags, None, false), Restored::default(), "{saved}");
         }
     }
 

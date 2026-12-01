@@ -456,6 +456,26 @@ pub fn quote_arg(arg: &str) -> String {
     quote_for(Kind::of(&program), arg)
 }
 
+/// What a line typed into a pane's shell — the one [`interactive`] would
+/// start now — starts with to print `text` before the rest runs. `text`
+/// must be plain words: cmd has no quoting `echo` honours, so it gets
+/// them bare.
+pub fn say_first(text: &str) -> String {
+    let program = configured()
+        .map(|(shell, _)| shell)
+        .unwrap_or_else(platform_default);
+    say_first_for(Kind::of(&program), text)
+}
+
+fn say_first_for(kind: Kind, text: &str) -> String {
+    match kind {
+        // cmd's `echo` prints its quotes and its `;`: `&` is its separator.
+        Kind::Cmd => format!("echo {text} & "),
+        // Windows PowerShell 5.1 has no `&&`; every one of these takes `;`.
+        Kind::Posix | Kind::PowerShell => format!("echo {}; ", quote_for(kind, text)),
+    }
+}
+
 /// Whether the shell a line typed into a pane goes to reads `"$(…)"` as
 /// one word holding a command's output.
 pub fn takes_command_substitution() -> bool {
@@ -669,5 +689,13 @@ mod tests {
         assert_eq!(quote_for(Kind::PowerShell, "it's $env:HOME"), "'it''s $env:HOME'");
         assert_eq!(quote_for(Kind::Cmd, r#"say "hi""#), r#""say 'hi'""#);
         assert_eq!(quote_for(Kind::Posix, ""), "''");
+    }
+
+    #[test]
+    fn says_something_first_in_each_shell_s_own_words() {
+        let text = "Not found, starting anew.";
+        assert_eq!(say_first_for(Kind::Posix, text), "echo 'Not found, starting anew.'; ");
+        assert_eq!(say_first_for(Kind::PowerShell, text), "echo 'Not found, starting anew.'; ");
+        assert_eq!(say_first_for(Kind::Cmd, text), "echo Not found, starting anew. & ");
     }
 }

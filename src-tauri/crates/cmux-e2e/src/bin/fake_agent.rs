@@ -40,7 +40,10 @@
 //!   result — a failure (exit 1) when the message says `!fail` — then its
 //!   reply, `replied to: ` and that line. The call's
 //!   reply is Opus 5.5's and carries a usage, the same each turn
-//!   ([`TURN_USAGE`]), for a cost to be read from it.
+//!   ([`TURN_USAGE`]), for a cost to be read from it. As Claude Code's,
+//!   it is written with the first message, not at the start: a task the
+//!   fake was started with writes it then, with no hook; started with
+//!   none, it has no transcript until a message comes.
 //!
 //! As `codex` it echoes each message, and holds a rollout open as Codex
 //! does (`~/.codex/sessions/YYYY/MM/DD/rollout-….jsonl`), writing each
@@ -481,6 +484,15 @@ fn main() {
         input_box();
     }
     let mut turns = 0;
+    // A task Claude Code is started with is its first message: the last
+    // argument, when no flag takes it as its value (each of Claude's that
+    // Mirador passes takes one).
+    let before = args.len().checked_sub(2).map(|i| args[i].as_str());
+    let task = args.last().filter(|a| !a.starts_with('-') && !before.is_some_and(|b| b.starts_with('-')));
+    if let (Some(path), Some(task)) = (&transcript, task) {
+        turns += 1;
+        transcript_turn(path, turns, task);
+    }
     let mut sessions = 1;
     let mut rollout = if kind == "codex" { open_rollout(sessions) } else { None };
     let mut editor = LineEditor::new();

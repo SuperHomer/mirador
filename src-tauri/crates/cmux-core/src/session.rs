@@ -77,6 +77,10 @@ pub struct SessionPane {
     /// on a resume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_prompt: Option<String>,
+    /// The transcript Claude Code's hooks reported: whether it is still
+    /// there says whether the session can be resumed at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_transcript: Option<std::path::PathBuf>,
     /// The wall and the task board were panes of their own before they
     /// were the two sides of a way of showing a tab. Read so that such a
     /// pane is dropped on restore rather than coming back as a shell;
@@ -232,6 +236,7 @@ pub fn capture(workspace: &Workspace, meta: &HashMap<String, PaneMeta>) -> Sessi
                         agent_role: m.and_then(|m| m.agent_role.clone()),
                         agent_settings: m.and_then(|m| m.agent_settings.clone()),
                         agent_prompt: m.and_then(|m| m.agent_prompt.clone()),
+                        agent_transcript: m.and_then(|m| m.agent_transcript.clone()),
                         agent_wall: false,
                         agent_editor: m.is_some_and(|m| m.agent_editor),
                         settings: m.is_some_and(|m| m.settings),
@@ -366,6 +371,7 @@ pub fn restore(file: SessionFile) -> Option<(Workspace, HashMap<String, PaneMeta
                     agent_role: p.agent_role,
                     agent_settings: p.agent_settings,
                     agent_prompt: p.agent_prompt,
+                    agent_transcript: p.agent_transcript,
                     agent_editor: p.agent_editor,
                     settings: p.settings,
                     usage: p.usage,
@@ -526,6 +532,12 @@ mod tests {
     }
 
     #[test]
+    fn a_pane_saved_before_transcripts_were_kept_loads_without_one() {
+        let pane: SessionPane = serde_json::from_str(r#"{"cwd":"/w","command":null,"agent_session":"claude-fg:s1"}"#).unwrap();
+        assert_eq!((pane.agent_session.as_deref(), pane.agent_transcript), (Some("claude-fg:s1"), None));
+    }
+
+    #[test]
     fn capture_restore_roundtrip() {
         let mut ws = Workspace::default();
         let a = ws.focused_pane();
@@ -567,6 +579,7 @@ mod tests {
                 agent_role: Some("reviewer".into()),
                 agent_settings: Some("/data/prompts/reviewer-1.settings.json".into()),
                 agent_prompt: Some("/data/prompts/reviewer-1-0123.md".into()),
+                agent_transcript: Some("/home/u/.claude/projects/-w/s1.jsonl".into()),
                 agent_status: Some(cmux_protocol::AgentStatus::Working),
                 ..Default::default()
             },
@@ -590,6 +603,7 @@ mod tests {
         assert_eq!(rmeta[&b].agent_role.as_deref(), Some("reviewer"));
         assert_eq!(rmeta[&b].agent_settings.as_deref(), Some("/data/prompts/reviewer-1.settings.json"));
         assert_eq!(rmeta[&b].agent_prompt.as_deref(), Some("/data/prompts/reviewer-1-0123.md"));
+        assert_eq!(rmeta[&b].agent_transcript.as_deref(), Some(std::path::Path::new("/home/u/.claude/projects/-w/s1.jsonl")));
         assert_eq!(rmeta[&b].agent_status, None);
         assert_eq!(rmeta[&c].command.as_deref(), Some("npm test"));
         // A Codex's thread too, and it still says Codex before the poller

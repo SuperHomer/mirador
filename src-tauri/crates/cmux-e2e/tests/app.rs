@@ -328,6 +328,102 @@ fn a_codex_role_pane_comes_back_resuming_its_thread() {
     assert!(!args.iter().any(|a| a == "look at main"), "{args:?}");
 }
 
+/// The files under `dir`, at any depth.
+fn files_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .flat_map(|e| if e.path().is_dir() { files_under(&e.path()) } else { vec![e.path()] })
+        .collect()
+}
+
+/// A Codex pane whose thread Codex no longer keeps — its rollout gone —
+/// does not come back typing a `codex resume` that exits with "No saved
+/// session found" (#301): it starts that role's Codex afresh, saying so.
+#[test]
+fn a_codex_pane_whose_thread_is_gone_comes_back_as_a_new_one() {
+    e2e!();
+    let mut sb = Sandbox::new("codexgone");
+    sb.write(".mirador/roles/coder.md", "---\nharness: codex\nmodel: gpt-5\n---\nYou code.\n");
+    sb.launch();
+    let first = sb.first_pane();
+    let pane = sb.call(Request::AgentNew {
+        role: Some("coder".into()),
+        harness: None,
+        title: None,
+        task: Some("look at main".into()),
+        target: None,
+        pane_id: Some(first),
+        host: None,
+        dir: None,
+        on: None,
+    })["paneId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    sb.nth_start(&pane, 1);
+    let thread = sb.wait_for("the coder's thread in the session file", LONG, || saved_codex_thread(&sb));
+    sb.quit();
+
+    // Its rollout goes; the sessions directory stays, as Codex's would.
+    let sessions = sb.home.join(".codex/sessions");
+    let rollouts: Vec<_> = files_under(&sessions).into_iter().filter(|p| p.to_string_lossy().contains(&thread)).collect();
+    assert_eq!(rollouts.len(), 1, "the fake's rollout of {thread}: {:?}", files_under(&sessions));
+    std::fs::remove_file(&rollouts[0]).unwrap();
+    sb.launch();
+
+    let args = sb.nth_start(&pane, 2);
+    assert_ne!(args.first().map(String::as_str), Some("resume"), "{args:?}");
+    assert!(!args.contains(&thread), "{args:?}");
+    assert_eq!(cmux_e2e::flag(&args, "--model").as_deref(), Some("gpt-5"), "{args:?}");
+    let given: Vec<&str> = args.windows(2).filter(|w| w[0] == "-c").map(|w| w[1].as_str()).collect();
+    assert!(given.iter().any(|c| c.starts_with("developer_instructions=") && c.contains("You code.")), "{args:?}");
+    assert!(given.contains(&"default_permissions=\"mirador\""), "{args:?}");
+    assert!(!args.iter().any(|a| a == "look at main"), "{args:?}");
+    sb.wait_for_screen(&pane, "the notice", LONG, |s| s.contains("The previous Codex conversation was not found"));
+}
+
+/// A Claude Code pane that never had a turn has no transcript — Claude
+/// Code writes one with the first message — so `claude --resume` of its
+/// session would exit with "No conversation found" (#301). It comes back
+/// as a new Claude Code, saying so.
+#[test]
+fn a_claude_pane_with_no_conversation_comes_back_as_a_new_one() {
+    e2e!();
+    let mut sb = Sandbox::new("claudegone");
+    sb.launch();
+    let first = sb.first_pane();
+    let pane = sb.call(Request::AgentNew {
+        role: None,
+        harness: None,
+        title: None,
+        task: None,
+        target: None,
+        pane_id: Some(first),
+        host: None,
+        dir: None,
+        on: None,
+    })["paneId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    sb.nth_start(&pane, 1);
+    // Its hook reported a transcript not yet written, and it is saved.
+    sb.wait_for("the transcript in the session file", LONG, || {
+        ["Library/Application Support/Mirador", ".local/share/mirador"]
+            .iter()
+            .find_map(|d| std::fs::read_to_string(sb.home.join(d).join("session.json")).ok())
+            .filter(|f| f.contains("\"agent_transcript\"") && f.contains("\"claude-fg:"))
+    });
+    sb.quit();
+    sb.launch();
+
+    let args = sb.nth_start(&pane, 2);
+    assert!(!args.iter().any(|a| a == "--resume"), "{args:?}");
+    sb.wait_for_screen(&pane, "the notice", LONG, |s| s.contains("The previous Claude Code conversation was not found"));
+}
+
 /// Pi and OpenCode start plain from `mira agent new --harness`, each with
 /// the task as its first message the way its CLI takes one — Pi as an
 /// argument after `--`, OpenCode's TUI as `--prompt` — and are listed as
