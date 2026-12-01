@@ -424,8 +424,9 @@ function UsageSection({ pane }: { pane: string | null }) {
   );
 }
 
-/** One GPU: its name and how busy it is, as an account shows its most
- *  used window. Opens to its memory and its biggest processes. */
+/** One GPU: its label and how busy it is, as an account shows its most
+ *  used window, with the model name in the tooltip. Opens to its memory
+ *  and its biggest processes. */
 function GpuRow({
   gpu,
   open,
@@ -439,15 +440,14 @@ function GpuRow({
 }) {
   // gpu::sidebar leaves out a GPU with no reading.
   const util = gpu.utilizationPercent ?? 0;
-  const name = gpu.name || `GPU ${gpu.index}`;
   return (
     <div className={`usage-row${open ? " open" : ""}`}>
       <button className="usage-row-line" onClick={onToggle} aria-expanded={open}>
         <span className="tab-harness" aria-hidden="true">
           <GpuMark />
         </span>
-        <span className="usage-row-name gpu" title={name}>
-          {name}
+        <span className="usage-row-name gpu" title={gpu.name || gpu.label}>
+          {gpu.label}
         </span>
         <span className={`agent-bar-meter usage-row-meter ${fullness(util)}`}>
           <span style={{ "--fill": `${Math.min(100, util)}%` } as React.CSSProperties} />
