@@ -3422,6 +3422,7 @@ fn claude_hook(event: &str) -> Result<(), String> {
             model: None,
             context_tokens: None,
             context_window: None,
+            cwd: cmux_core::agents::claude_launch_cwd(event, payload["source"].as_str(), payload["cwd"].as_str()),
         });
     }
 
@@ -3496,6 +3497,8 @@ fn agent_hook(harness: cmux_protocol::Harness, event: &str, session_id: Option<S
         model,
         context_tokens,
         context_window,
+        // Claude Code's alone.
+        cwd: None,
     });
     let body = match event {
         "stop" => "finished responding",

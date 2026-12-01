@@ -1354,6 +1354,12 @@ fn attach_pane_blocking(
         (None, Some(cmd)) => Program::Command(cmd.to_string()),
         (None, None) => Program::Shell,
     };
+    // A new process from here on, held or not — a failed reattach above
+    // included: not the shell that reported the pane's directory. The
+    // latch is saved, so clearing it is too.
+    if state.meta.lock().unwrap().get_mut(&pane_id).is_some_and(|m| m.fresh_shell()) {
+        state.session_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     if spawn_held(app, &pane_id, cwd.as_deref(), cols, rows, &program, &make_sink) {
         return Ok("spawned".into());
     }

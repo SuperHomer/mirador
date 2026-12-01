@@ -493,6 +493,21 @@ pub fn hook_notify_kind(event: &str, notification_type: Option<&str>, message: O
     }
 }
 
+/// The directory a `mira claude-hook` event reports Claude Code started
+/// in, for its pane; `None` for any other. Only a SessionStart from a
+/// `startup` or a `resume` says it: that is where Claude was launched,
+/// where its conversation is kept, and so where a restored pane must run
+/// `claude --resume`. Every later hook's `cwd` follows the agent's own
+/// `cd` — into a worktree, say — and a pane saved there resumed in a
+/// directory whose project holds no such conversation. A `clear` or a
+/// `compact` restarts nothing, and an unnamed source is not trusted.
+pub fn claude_launch_cwd(event: &str, source: Option<&str>, cwd: Option<&str>) -> Option<String> {
+    match (event, source) {
+        ("session-start", Some("startup" | "resume")) => cwd.map(String::from),
+        _ => None,
+    }
+}
+
 /// The harness an agent started without a role runs: Claude Code unless
 /// asked for another, which must be one Mirador knows how to start plain —
 /// Codex, Pi or OpenCode. A role names its own.
@@ -1241,6 +1256,16 @@ mod tests {
         assert_eq!(harness("pip install aider"), None);
     }
 
+    /// The JSON a CLI older than `cwd` sends still records its session.
+    #[test]
+    fn a_session_report_without_a_cwd_still_reads() {
+        let old = r#"{"cmd":"agent_session","agent":"claude","session_id":"abc-1","event":"stop"}"#;
+        let cmux_protocol::Request::AgentSession { session_id, cwd, .. } = serde_json::from_str(old).unwrap() else {
+            panic!("not an agent session");
+        };
+        assert_eq!((session_id.as_deref(), cwd), (Some("abc-1"), None));
+    }
+
     #[test]
     fn records_and_restores_sessions() {
         assert_eq!(session_record("abc-1", None).as_deref(), Some("claude-fg:abc-1"));
@@ -1542,6 +1567,30 @@ mod tests {
         assert_eq!(hook_notify_kind("stop-failure", None, None), Some(Failed));
         assert_eq!(hook_notify_kind("prompt-submit", None, None), None);
         assert_eq!(hook_notify_kind("session-start", None, None), None);
+    }
+
+    #[test]
+    fn claude_reports_its_directory_only_when_it_starts() {
+        let dir = std::env::temp_dir().join("work").display().to_string();
+        let at = Some(dir.as_str());
+        assert_eq!(claude_launch_cwd("session-start", Some("startup"), at), Some(dir.clone()));
+        assert_eq!(claude_launch_cwd("session-start", Some("resume"), at), Some(dir.clone()));
+        assert_eq!(claude_launch_cwd("session-start", Some("startup"), None), None);
+    }
+
+    #[test]
+    fn claude_moving_after_its_start_leaves_the_pane_where_it_started() {
+        let dir = std::env::temp_dir().join("worktree").display().to_string();
+        let at = Some(dir.as_str());
+        // A clear or a compact restarts nothing; a source not named is not trusted.
+        for source in [Some("clear"), Some("compact"), None] {
+            assert_eq!(claude_launch_cwd("session-start", source, at), None, "{source:?}");
+        }
+        // Later hooks carry where the agent has `cd`-ed to since.
+        for event in ["stop", "prompt-submit", "notification", "post-tool"] {
+            assert_eq!(claude_launch_cwd(event, None, at), None, "{event}");
+            assert_eq!(claude_launch_cwd(event, Some("startup"), at), None, "{event}");
+        }
     }
 
     #[test]

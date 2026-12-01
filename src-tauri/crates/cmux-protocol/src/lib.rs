@@ -621,6 +621,13 @@ pub enum Request {
         context_tokens: Option<u64>,
         #[serde(default)]
         context_window: Option<u64>,
+        /// The directory Claude Code started in, sent with its SessionStart
+        /// on a startup or a resume (`agents::claude_launch_cwd`): the
+        /// agent pane's own, which its shell, busy running Claude, never
+        /// reports, and where a restore resumes it. Later hooks' `cwd`
+        /// follows the agent's `cd` and is not sent. Absent from older CLIs.
+        #[serde(default)]
+        cwd: Option<String>,
     },
     /// Starts an agent in a new pane (a split of the calling pane, or a new
     /// tab): plain Claude Code, or a role's harness, model and prompt.
