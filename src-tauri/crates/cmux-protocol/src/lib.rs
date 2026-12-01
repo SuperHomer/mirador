@@ -2989,6 +2989,11 @@ pub struct GpuReport {
 pub struct Gpu {
     pub index: u32,
     pub name: String,
+    /// What the sidebar calls it: "GPU" when this computer has one, else
+    /// "GPU <index>", the tool's own 0-based index that `mira gpu` and
+    /// nvidia-smi show, so a row and its card match.
+    #[serde(default)]
+    pub label: String,
     pub utilization_percent: Option<f64>,
     pub memory_used_bytes: Option<u64>,
     /// None on Apple silicon: its memory is the system's, shared.
