@@ -359,6 +359,18 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
                 None if harness == cmux_protocol::Harness::Claude => return Err("no session id".into()),
                 None => None,
             };
+            // A Codex thread becomes the pane's only once Codex has saved
+            // it: a turn's end is reported for threads it never saves too.
+            // The rest of the report is taken as before.
+            let codex_sessions = (harness == cmux_protocol::Harness::Codex)
+                .then(cmux_core::codex_integration::codex_dir)
+                .flatten()
+                .map(|home| home.join("sessions"));
+            let record = record.filter(|_| {
+                session_id
+                    .as_deref()
+                    .is_some_and(|id| cmux_core::agents::records_session(harness, id, codex_sessions.as_deref()))
+            });
             let status = event.as_deref().and_then(|e| {
                 cmux_core::agents::hook_status(e, notification_type.as_deref(), message.as_deref())
             });

@@ -582,11 +582,10 @@ fn is_rollout(p: &Path) -> bool {
     name.starts_with("rollout-") && name.ends_with(".jsonl") && sessions_of(p).is_some()
 }
 
-/// The thread id a rollout is named after
-/// (`rollout-<time>-<uuid>.jsonl`): what `codex resume` takes.
+/// The thread id a rollout is named after, whichever of its names Codex
+/// gave it ([`rollout_thread`]): what `codex resume` takes.
 pub fn rollout_id(rollout: &Path) -> Option<String> {
-    let stem = rollout.file_name()?.to_str()?.strip_prefix("rollout-")?.strip_suffix(".jsonl")?;
-    thread_id(stem.get(stem.len().checked_sub(36)?..)?)
+    rollout_thread(rollout.file_name()?.to_str()?)
 }
 
 /// `id` as a Codex thread id, lowercased: a UUID, and nothing else.
@@ -642,13 +641,34 @@ pub fn newest_rollout(sessions: &Path) -> Option<PathBuf> {
 /// nothing.
 pub fn thread_gone(codex_home: &Path, id: &str) -> bool {
     let sessions = codex_home.join("sessions");
-    let Some(id) = thread_id(id).filter(|_| sessions.is_dir()) else { return false };
+    thread_id(id).is_some() && sessions.is_dir() && !thread_saved(&sessions, id)
+}
+
+/// Whether Codex has saved the thread `id` under `sessions`: a plain file
+/// in one of its `YYYY/MM/DD/` whose name is a rollout of that thread
+/// ([`rollout_thread`]). Only names are read, never a file; a folder
+/// that cannot be read is no evidence of it. Every day is looked in, not
+/// only the days around when the thread began: a later rollout of a
+/// thread (`…_<rollout>.jsonl`) is filed under its own day.
+pub fn thread_saved(sessions: &Path, id: &str) -> bool {
+    let Some(id) = thread_id(id) else { return false };
     let entries = |dir: PathBuf| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
     let dirs = move |dir: PathBuf| entries(dir).filter(|p| p.is_dir());
-    !dirs(sessions).flat_map(dirs).flat_map(dirs).flat_map(entries).any(|p| {
-        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        rollout_id(Path::new(name.strip_suffix(".zst").unwrap_or(name))).as_deref() == Some(id.as_str())
+    dirs(sessions.to_path_buf()).flat_map(dirs).flat_map(dirs).flat_map(entries).any(|p| {
+        p.file_name().and_then(|n| n.to_str()).and_then(rollout_thread).as_deref() == Some(id.as_str()) && p.is_file()
     })
+}
+
+/// The thread a rollout file is named after, lowercased: as Codex writes
+/// one (`rollout-<time>-<thread>.jsonl`), compresses an old one
+/// (`….jsonl.zst`), or, since 0.172, names one of several of a thread
+/// (`rollout-<time>-<thread>_<rollout>.jsonl`). None for any other name.
+pub fn rollout_thread(name: &str) -> Option<String> {
+    let stem = name.strip_prefix("rollout-")?;
+    let stem = stem.strip_suffix(".jsonl.zst").or_else(|| stem.strip_suffix(".jsonl"))?;
+    // Neither the time nor a thread id holds a `_`.
+    let stem = stem.split_once('_').map_or(stem, |(before, _)| before);
+    thread_id(stem.get(stem.len().checked_sub(36)?..)?)
 }
 
 /// A Codex's rollout as last found: for the process `pid`, when `newest`
@@ -999,6 +1019,69 @@ mod tests {
         assert_eq!(newest_rollout(&sessions), Some(newest.clone()));
         assert_eq!(sessions_of(&newest), Some(sessions.as_path()));
         let _ = std::fs::remove_dir_all(sessions.parent().unwrap());
+    }
+
+    #[test]
+    fn reads_the_thread_from_every_rollout_name() {
+        let thread = "01a230aa-2cc5-7ce1-8596-f1d59df7d66c";
+        for name in [
+            format!("rollout-2026-12-01T09-13-08-{thread}.jsonl"),
+            format!("rollout-2026-12-01T09-13-08-{thread}.jsonl.zst"),
+            format!("rollout-2026-12-01T09-13-08-{thread}_01a2320b-55dc-7813-8ab9-8e9653bade75.jsonl"),
+            format!("rollout-2026-12-01T09-13-08-{thread}_01a2320b-55dc-7813-8ab9-8e9653bade75.jsonl.zst"),
+            format!("rollout-2026-12-01T09-13-08-{}.jsonl", thread.to_uppercase()),
+        ] {
+            assert_eq!(rollout_thread(&name).as_deref(), Some(thread), "{name}");
+        }
+        for name in [
+            format!("notes-{thread}.jsonl"),
+            format!("rollout-2026-12-01T09-13-08-{thread}.json"),
+            format!("rollout-2026-12-01T09-13-08-{thread}.jsonl.gz"),
+            "rollout-2026-12-01T09-13-08-short.jsonl".to_string(),
+        ] {
+            assert_eq!(rollout_thread(&name), None, "{name}");
+        }
+    }
+
+    /// A thread is saved when a plain file under `sessions/YYYY/MM/DD`
+    /// is one of its rollouts, under any of the names Codex gives one,
+    /// in any day; nothing else is evidence of it.
+    #[test]
+    fn a_thread_is_saved_only_with_a_rollout_of_its_own() {
+        let home = std::env::temp_dir().join(format!("mira-saved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let sessions = home.join("sessions");
+        let thread = "01a230aa-2cc5-7ce1-8596-f1d59df7d66c";
+        let other = "01a2320b-55dc-7813-8ab9-8e9653bade75";
+        // No sessions at all.
+        assert!(!thread_saved(&sessions, thread));
+        let day = |date: &str| {
+            let day = sessions.join(date);
+            std::fs::create_dir_all(&day).unwrap();
+            day
+        };
+        // Only another thread's rollout, and the thread named in no rollout.
+        std::fs::write(day("2026/12/01").join(format!("rollout-2026-12-01T09-13-08-{other}.jsonl")), "").unwrap();
+        std::fs::write(day("2026/12/01").join(format!("notes-{thread}.jsonl")), "").unwrap();
+        assert!(!thread_saved(&sessions, thread));
+        // The rollout's name, but a folder.
+        std::fs::create_dir_all(day("2026/12/01").join(format!("rollout-2026-12-01T09-13-08-{thread}.jsonl"))).unwrap();
+        assert!(!thread_saved(&sessions, thread));
+        // Not a thread id at all.
+        assert!(!thread_saved(&sessions, "../2026"));
+        for (date, name) in [
+            ("2026/12/02", format!("rollout-2026-12-02T10-00-00-{thread}.jsonl")),
+            ("2026/12/03", format!("rollout-2026-12-03T10-00-00-{thread}.jsonl.zst")),
+            ("2026/12/04", format!("rollout-2026-12-04T10-00-00-{thread}_{other}.jsonl")),
+        ] {
+            let _ = std::fs::remove_dir_all(sessions.join("2026/12/02"));
+            let _ = std::fs::remove_dir_all(sessions.join("2026/12/03"));
+            let _ = std::fs::remove_dir_all(sessions.join("2026/12/04"));
+            std::fs::write(day(date).join(&name), "").unwrap();
+            assert!(thread_saved(&sessions, thread), "{name}");
+            assert!(thread_saved(&sessions, &thread.to_uppercase()), "{name}, as an upper-case id");
+        }
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
