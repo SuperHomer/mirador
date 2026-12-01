@@ -70,8 +70,8 @@ pub struct PaneMeta {
     /// `claude` is first seen running; see `agents::forget_agent`.
     pub agent_started_at: Option<std::time::Instant>,
     /// The Claude Code session's transcript, as its hooks report it: where
-    /// its progress and its subagents are read from. Not persisted; the
-    /// next hook reports it again.
+    /// its progress and its subagents are read from. Persisted: a restore
+    /// tells by it whether the session is still there to resume.
     pub agent_transcript: Option<std::path::PathBuf>,
     /// The agent program the poller saw running in the pane — Claude Code,
     /// Codex, OpenCode, …: what makes a pane whose agent has no hooks an
