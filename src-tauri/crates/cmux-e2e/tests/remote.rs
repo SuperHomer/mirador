@@ -725,8 +725,10 @@ fn a_role_runs_on_the_remote_and_reports_through_its_hooks() {
         agents.into_iter().find(|a| a["paneId"] == pane.as_str() && !a["status"].is_null())
     });
     assert_eq!((listed["role"].as_str(), listed["remoteHost"].as_str()), (Some("reviewer"), Some("box")), "{listed}");
-    let hooked = sb.events("hooked", &pane);
-    assert_eq!(hooked.first().map(|h| h["ok"].clone()), Some(serde_json::json!(true)), "{hooked:?}");
+    // The status is set while the hook is still running; the fake logs
+    // `hooked` only once it has returned.
+    let hooked = sb.wait_for("the session hook to return", LONG, || sb.events("hooked", &pane).into_iter().next());
+    assert_eq!(hooked["ok"], true, "{hooked}");
 }
 
 /// `team start --host box --dir <dir>`: every member on the remote, the
