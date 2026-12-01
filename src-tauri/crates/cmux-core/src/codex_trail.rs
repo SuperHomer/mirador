@@ -633,6 +633,24 @@ pub fn newest_rollout(sessions: &Path) -> Option<PathBuf> {
     last(&day, false)
 }
 
+/// Whether Codex is known to have lost the thread `id` under its home
+/// `codex_home`: it has a `sessions` directory, and no rollout named
+/// after the thread in its `YYYY/MM/DD/`, as written or as Codex
+/// compresses an old one (`….jsonl.zst`). `codex resume` of such a
+/// thread exits with "No saved session found". A home with no `sessions`
+/// at all may simply not be the one the pane's Codex uses, so it tells
+/// nothing.
+pub fn thread_gone(codex_home: &Path, id: &str) -> bool {
+    let sessions = codex_home.join("sessions");
+    let Some(id) = thread_id(id).filter(|_| sessions.is_dir()) else { return false };
+    let entries = |dir: PathBuf| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
+    let dirs = move |dir: PathBuf| entries(dir).filter(|p| p.is_dir());
+    !dirs(sessions).flat_map(dirs).flat_map(dirs).flat_map(entries).any(|p| {
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        rollout_id(Path::new(name.strip_suffix(".zst").unwrap_or(name))).as_deref() == Some(id.as_str())
+    })
+}
+
 /// A Codex's rollout as last found: for the process `pid`, when `newest`
 /// was the newest rollout there was.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -981,6 +999,35 @@ mod tests {
         assert_eq!(newest_rollout(&sessions), Some(newest.clone()));
         assert_eq!(sessions_of(&newest), Some(sessions.as_path()));
         let _ = std::fs::remove_dir_all(sessions.parent().unwrap());
+    }
+
+    #[test]
+    fn knows_when_codex_has_lost_a_thread() {
+        let home = std::env::temp_dir().join(format!("mira-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let kept = "01a16910-50d2-7590-8de0-5e5e7b78b19c";
+        let gone = "019a3f2e-7b1c-7d20-9e4f-0123456789ab";
+        // No sessions directory: perhaps not the home the pane's Codex
+        // uses, so nothing is known gone.
+        assert!(!thread_gone(&home, gone));
+        let day = home.join("sessions/2026/10/23");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(day.join(format!("rollout-2026-10-23T16-00-39-{kept}.jsonl")), "").unwrap();
+        // Named in some other file than a rollout, and not under `sessions`.
+        std::fs::write(day.join(format!("notes-{gone}.jsonl")), "").unwrap();
+        let archived = home.join("archived_sessions/2026/10/23");
+        std::fs::create_dir_all(&archived).unwrap();
+        std::fs::write(archived.join(format!("rollout-2026-10-23T16-00-39-{gone}.jsonl")), "").unwrap();
+        assert!(!thread_gone(&home, kept));
+        assert!(!thread_gone(&home, &kept.to_uppercase()), "ids are matched as ids, whatever their case");
+        assert!(thread_gone(&home, gone));
+        // Codex compresses old rollouts, and resumes them all the same.
+        let old = "019c812d-9d49-7f22-b906-a49fe4e06491";
+        let old_day = home.join("sessions/2026/02/21");
+        std::fs::create_dir_all(&old_day).unwrap();
+        std::fs::write(old_day.join(format!("rollout-2026-02-21T18-09-36-{old}.jsonl.zst")), "").unwrap();
+        assert!(!thread_gone(&home, old));
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

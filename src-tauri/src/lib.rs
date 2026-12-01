@@ -246,6 +246,19 @@ pub fn run() {
             // on Windows no process table ever says so.
             m.agent_harness = Some(resumes);
         }
+        // A Codex thread with no rollout left under the Codex home cannot
+        // be resumed: the pane starts a new one, and says so. That home is
+        // the one the app's own environment names (CODEX_HOME, else
+        // ~/.codex), not necessarily the pane shell's — a CODEX_HOME set in
+        // .zshrc never reaches an app opened from the Finder — so
+        // `thread_gone` tells only of a home Codex has written sessions in.
+        let codex_thread_gone = m
+            .agent_session
+            .as_deref()
+            .and_then(|s| s.strip_prefix("codex:"))
+            .zip(cmux_core::codex_integration::codex_dir())
+            .is_some_and(|(thread, home)| cmux_core::codex_trail::thread_gone(&home, thread))
+            .then(|| cmux_core::pty::shell::say_first(cmux_core::agents::CODEX_THREAD_GONE));
         let restored = cmux_core::agents::restore_pane(
             m.command.as_deref(),
             m.remote_host.is_some(),
@@ -257,6 +270,7 @@ pub fn run() {
                 prompt: quoted_prompt.as_deref(),
                 launch: launch.as_deref(),
             },
+            codex_thread_gone.as_deref(),
             cmux_core::agents::AUTO_RESUME,
         );
         m.command = restored.command;
