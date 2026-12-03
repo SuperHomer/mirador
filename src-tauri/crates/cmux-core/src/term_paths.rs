@@ -180,6 +180,139 @@ pub fn links_in_line(line: &str, cwd: Option<&Path>, home: Option<&Path>) -> Vec
         .collect()
 }
 
+/// A row of the terminal, as the page reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row {
+    /// The row's text, trailing blanks trimmed.
+    pub text: String,
+    /// It continues the row before it: xterm wrapped the line there.
+    pub wrapped: bool,
+    /// Blank cells between the row's last non-blank cell and the right
+    /// edge: 0 when its text runs to the edge.
+    pub gap: usize,
+}
+
+/// A cell of the rows: `col` counts chars of that row's text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Pos {
+    pub row: usize,
+    pub col: usize,
+}
+
+/// A link that may cover several rows: from `start` to `last`, inclusive.
+/// `text` is the word as printed, its rows joined, and `path` what it names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowLink {
+    pub start: Pos,
+    pub last: Pos,
+    pub text: String,
+    pub path: String,
+}
+
+/// The rows xterm wrapped into one line, joined, each char with the cell it
+/// came from. A space stands for the blanks a wrapped row ended in, and has
+/// no cell.
+struct Logical {
+    chars: Vec<char>,
+    at: Vec<Option<Pos>>,
+    gap: usize,
+}
+
+fn logical_lines(rows: &[Row]) -> Vec<Logical> {
+    let mut out: Vec<Logical> = Vec::new();
+    for (r, row) in rows.iter().enumerate() {
+        match out.last_mut() {
+            Some(line) if row.wrapped => {
+                if line.gap > 0 {
+                    line.chars.push(' ');
+                    line.at.push(None);
+                }
+            }
+            _ => out.push(Logical { chars: Vec::new(), at: Vec::new(), gap: 0 }),
+        }
+        let line = out.last_mut().expect("pushed above");
+        for (col, ch) in row.text.chars().enumerate() {
+            line.chars.push(ch);
+            line.at.push(Some(Pos { row: r, col }));
+        }
+        line.gap = row.gap;
+    }
+    out
+}
+
+/// The span of the first and the last whitespace-separated word of `chars`.
+fn first_word(chars: &[char]) -> Option<(usize, usize)> {
+    let start = chars.iter().position(|c| !c.is_whitespace())?;
+    let end = chars[start..].iter().position(|c| c.is_whitespace()).map_or(chars.len(), |n| start + n);
+    Some((start, end))
+}
+
+fn last_word(chars: &[char]) -> Option<(usize, usize)> {
+    let end = chars.iter().rposition(|c| !c.is_whitespace())? + 1;
+    let start = chars[..end].iter().rposition(|c| c.is_whitespace()).map_or(0, |n| n + 1);
+    Some((start, end))
+}
+
+/// The paths in `rows` that exist. A line xterm wrapped is read whole, so
+/// a path cut by the wrap is one link over the rows. And an agent's TUI
+/// breaks a long word itself, with a real newline and the next line
+/// indented: a word at the right edge that names nothing is joined with
+/// the next line's first word, and the two are one link if the join exists.
+pub fn links_in_rows(rows: &[Row], cwd: Option<&Path>, home: Option<&Path>) -> Vec<RowLink> {
+    links_in_rows_with(rows, |text| resolve(text, cwd, home).map(|p| p.to_string_lossy().into_owned()))
+}
+
+/// [`links_in_rows`] with the disk check given, so the Windows forms are
+/// tested on every platform.
+fn links_in_rows_with(rows: &[Row], resolve: impl Fn(&str) -> Option<String>) -> Vec<RowLink> {
+    // A word a TUI broke is at most a few cells short of the edge.
+    const EDGE: usize = 2;
+    let lines = logical_lines(rows);
+    // Per line, where its last word starts and its first word ends, when a
+    // join took them.
+    let mut head = vec![None; lines.len()];
+    let mut tail = vec![None; lines.len()];
+    let mut out = Vec::new();
+    for i in 1..lines.len() {
+        let (a, b) = (&lines[i - 1], &lines[i]);
+        if a.gap > EDGE {
+            continue;
+        }
+        let (Some((s, e)), Some((s2, e2))) = (last_word(&a.chars), first_word(&b.chars)) else { continue };
+        // A word that ended the previous join is not joined again.
+        if tail[i - 1].is_some_and(|t| t > s) {
+            continue;
+        }
+        let alone: String = a.chars[s..e].iter().collect();
+        if find_in_line(&alone).iter().any(|c| resolve(&c.text).is_some()) {
+            continue;
+        }
+        // Joined raw: a `.` cut mid-path is not a closer.
+        let joined: String = a.chars[s..e].iter().chain(&b.chars[s2..e2]).collect();
+        let at: Vec<Option<Pos>> = a.at[s..e].iter().chain(&b.at[s2..e2]).copied().collect();
+        let Some(c) = find_in_line(&joined).into_iter().next() else { continue };
+        let Some(path) = resolve(&c.text) else { continue };
+        let (Some(start), Some(last)) = (at[c.start], at[c.end - 1]) else { continue };
+        head[i - 1] = Some(s);
+        tail[i] = Some(e2);
+        out.push(RowLink { start, last, text: c.text, path });
+    }
+    for (i, line) in lines.iter().enumerate() {
+        let text: String = line.chars.iter().collect();
+        for c in find_in_line(&text) {
+            let joined = head[i].is_some_and(|s| c.end > s) || tail[i].is_some_and(|e| c.start < e);
+            if joined {
+                continue;
+            }
+            let (Some(start), Some(last)) = (line.at[c.start], line.at[c.end - 1]) else { continue };
+            let Some(path) = resolve(&c.text) else { continue };
+            out.push(RowLink { start, last, text: c.text, path });
+        }
+    }
+    out.sort_by_key(|l| l.start);
+    out
+}
+
 /// What a click on `path` does. Terminal output is untrusted, so a file is
 /// only ever revealed, never opened: opening a `.sh`, `.command` or `.exe`
 /// would run it. A folder opens, except one with an extension, which is
@@ -345,6 +478,18 @@ mod tests {
         }
     }
 
+    fn row(text: &str, wrapped: bool, gap: usize) -> Row {
+        Row { text: text.to_string(), wrapped, gap }
+    }
+
+    fn at(row: usize, col: usize) -> Pos {
+        Pos { row, col }
+    }
+
+    fn link_texts(links: &[RowLink]) -> Vec<&str> {
+        links.iter().map(|l| l.text.as_str()).collect()
+    }
+
     #[test]
     fn links_are_the_candidates_that_exist() {
         let root = fixture("links");
@@ -355,6 +500,115 @@ mod tests {
             [Link { start: 7, end: 22, path: work.join("src").join("main.rs").to_string_lossy().into_owned() }]
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_path_xterm_wrapped_mid_word_is_one_link_over_both_rows() {
+        let root = fixture("soft");
+        let main = root.join("work").join("src").join("main.rs").to_string_lossy().into_owned();
+        let (left, right) = main.split_at(10);
+        let rows = [row(&format!("see {left}"), false, 0), row(&format!("{right} ok"), true, 20)];
+        let links = links_in_rows(&rows, None, None);
+        assert_eq!(
+            links,
+            [RowLink { start: at(0, 4), last: at(1, right.chars().count() - 1), text: main.clone(), path: main.clone() }]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_wrapped_row_that_ended_in_blanks_does_not_join_two_words() {
+        let root = fixture("soft-gap");
+        let work = root.join("work");
+        let rows = [row("src/main", false, 1), row(".rs", true, 30)];
+        assert_eq!(links_in_rows(&rows, Some(&work), None), []);
+        let rows = [row("x src", false, 3), row("main.rs", true, 30)];
+        let links = links_in_rows(&rows, Some(&work), None);
+        assert_eq!(link_texts(&links), ["src"]);
+        assert_eq!((links[0].start, links[0].last), (at(0, 2), at(0, 4)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_path_an_agent_broke_and_indented_is_one_link() {
+        let root = fixture("hard");
+        let file = root.join("work").join("shell-preview.html");
+        std::fs::write(&file, "").unwrap();
+        let full = file.to_string_lossy().into_owned();
+        let cut = full.len() - "ew.html".len();
+        let rows = [row(&format!("  {}", &full[..cut]), false, 0), row("  ew.html", false, 40)];
+        let links = links_in_rows(&rows, Some(&root.join("work")), None);
+        assert_eq!(
+            links,
+            [RowLink { start: at(0, 2), last: at(1, 8), text: full.clone(), path: full.clone() }]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_broken_word_joins_up_to_two_cells_from_the_edge() {
+        let root = fixture("hard-gap");
+        let work = root.join("work");
+        for gap in [1, 2] {
+            let rows = [row("see src/ma", false, gap), row("    in.rs:3", false, 40)];
+            assert_eq!(link_texts(&links_in_rows(&rows, Some(&work), None)), ["src/main.rs:3"], "gap {gap}");
+        }
+        let rows = [row("see src/ma", false, 3), row("    in.rs:3", false, 40)];
+        assert_eq!(links_in_rows(&rows, Some(&work), None), []);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_dot_cut_mid_path_is_kept_in_the_join() {
+        let root = fixture("hard-dot");
+        let work = root.join("work");
+        let rows = [row("see src/main.", false, 0), row("  rs:3", false, 40)];
+        let links = links_in_rows(&rows, Some(&work), None);
+        assert_eq!(link_texts(&links), ["src/main.rs:3"]);
+        assert_eq!((links[0].start, links[0].last), (at(0, 4), at(1, 5)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn words_whose_join_names_nothing_stay_apart() {
+        let root = fixture("unrelated");
+        let work = root.join("work");
+        let rows = [row("look at nope", false, 0), row("src/main.rs is it", false, 20)];
+        let links = links_in_rows(&rows, Some(&work), None);
+        assert_eq!(link_texts(&links), ["src/main.rs"]);
+        assert_eq!((links[0].start, links[0].last), (at(1, 0), at(1, 10)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_word_at_the_edge_that_exists_is_not_joined() {
+        let root = fixture("edge-exists");
+        let work = root.join("work");
+        // `src` + `/main.rs` exists, but `src` is a link of its own.
+        let rows = [row("cd src", false, 0), row("/main.rs", false, 20)];
+        let links = links_in_rows(&rows, Some(&work), None);
+        assert_eq!(link_texts(&links), ["src"]);
+        assert_eq!((links[0].start, links[0].last), (at(0, 3), at(0, 5)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_windows_path_an_agent_broke_is_joined() {
+        let full = r"C:\Users\marti\AppData\Local\Temp\claude\scratchpad\shell-preview.html";
+        let exists = |text: &str| (text == full).then(|| text.to_string());
+        let cut = full.len() - "ew.html".len();
+        let rows = [row(&format!("    {}", &full[..cut]), false, 0), row("    ew.html", false, 60)];
+        assert_eq!(
+            links_in_rows_with(&rows, exists),
+            [RowLink { start: at(0, 4), last: at(1, 10), text: full.to_string(), path: full.to_string() }]
+        );
+    }
+
+    #[test]
+    fn a_join_spans_two_lines_at_most() {
+        let exists = |text: &str| matches!(text, "ab" | "bc").then(|| text.to_string());
+        let rows = [row("a", false, 0), row("b", false, 0), row("c", false, 0)];
+        assert_eq!(link_texts(&links_in_rows_with(&rows, exists)), ["ab"]);
     }
 
     #[test]
