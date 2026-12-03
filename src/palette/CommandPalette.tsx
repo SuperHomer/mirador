@@ -16,6 +16,7 @@ import {
   sshHosts,
   openAgent,
   roleHint,
+  LOCAL_ONLY,
   setActiveTab,
   StartPlace,
   remoteDirs,
@@ -165,6 +166,7 @@ const teamHint = (t: AgentTeam) =>
     ? `can't start: ${t.problem}`
     : [
         t.members.map((m) => (m.count > 1 ? `${m.role}×${m.count}` : m.role)).join(", "),
+        t.remote ? LOCAL_ONLY : null,
         t.source === "repo" ? "repo" : t.source === "builtin" ? "built-in" : null,
       ]
         .filter(Boolean)
@@ -313,6 +315,7 @@ export function CommandPalette() {
           id: `agent:${r.name}`,
           title: r.name,
           hint: roleHint(r),
+          tooltip: r.remote ?? undefined,
           run: () => {
             const pane = focusedPane();
             startHere(pane, { role: r.name }, `Start ${r.name}`, (place) =>
@@ -336,6 +339,7 @@ export function CommandPalette() {
           id: `team:${t.name}`,
           title: t.name,
           hint: teamHint(t),
+          tooltip: t.remote ?? undefined,
           run: () => {
             const pane = focusedPane();
             startHere(pane, { team: t.name }, `Start team ${t.name}`, (place) => startTeam(t.name, null, pane, place));

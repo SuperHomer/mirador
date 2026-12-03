@@ -1073,6 +1073,9 @@ export const openTreeFileInEditor = (paneId: string, path: string) =>
  *  `diffOpensIn` says. */
 export const openTreeFileDiff = (paneId: string, path: string) =>
   invoke<string>("open_tree_file_diff", { paneId, path });
+/** What a role or team that a remote cannot run says beside its name;
+ *  why is its `remote`. */
+export const LOCAL_ONLY = "this computer only";
 /** What a role's menu entry says beside its name. */
 export const roleHint = (r: AgentRole): string =>
   r.problem
@@ -1084,6 +1087,7 @@ export const roleHint = (r: AgentRole): string =>
         r.profile ? `profile: ${r.profile}` : null,
         r.way ? `way: ${r.way}` : null,
         r.mcp || r.plugins || r.skills || r.tools ? "limited" : null,
+        r.remote ? LOCAL_ONLY : null,
         r.source === "repo"
           ? "repo"
           : r.source === "builtin"

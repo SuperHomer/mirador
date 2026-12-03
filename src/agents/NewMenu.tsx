@@ -4,6 +4,7 @@ import {
   agentRoles,
   Harness,
   HARNESS_LABEL,
+  LOCAL_ONLY,
   Node as Layout,
   openAgent,
   openAgentEditor,
@@ -16,9 +17,11 @@ import { acceleratorsByAction, formatAccel } from "../keymap/accelerator";
 import { runAction } from "../keymap/actions";
 import { startHere } from "./startHere";
 
-/** "Claude Code · opus · high": what a role starts. */
+/** "Claude Code · opus · high": what a role starts, and where only. */
 export function roleLine(r: AgentRole): string {
-  return [HARNESS_LABEL[r.harness], r.model ?? "default model", r.effort].filter(Boolean).join(" · ");
+  return [HARNESS_LABEL[r.harness], r.model ?? "default model", r.effort, r.remote ? LOCAL_ONLY : null]
+    .filter(Boolean)
+    .join(" · ");
 }
 
 /** The roles and teams `pane`'s directory sees, read when asked for. */
@@ -178,7 +181,9 @@ export function NewMenu({ pane, onClose }: { pane: string; onClose: () => void }
       {roles.map((r) => (
         <div key={r.name} className={`agent-menu-row${r.problem ? " problem" : ""}`}>
           <span className="agent-menu-name">{r.name}</span>
-          <span className="agent-menu-meta">{r.problem ?? roleLine(r)}</span>
+          <span className="agent-menu-meta" title={r.remote ?? undefined}>
+            {r.problem ?? roleLine(r)}
+          </span>
           {r.problem ? (
             <button className="agent-menu-link" onClick={edit}>
               Fix
