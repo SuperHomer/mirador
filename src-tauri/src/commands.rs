@@ -734,22 +734,33 @@ fn local_path_base(state: &AppState, pane_id: &str) -> Result<(Option<std::path:
     Ok((m.cwd.clone().map(std::path::PathBuf::from), cmux_core::config::home_dir().map(std::path::PathBuf::from)))
 }
 
-/// The paths in one line of a terminal pane's output that exist, for the
-/// page to underline. None for a remote pane. Off the main thread: each
-/// word of the line is a lookup on disk.
+/// The paths in some rows of a terminal pane's output that exist, for the
+/// page to underline: a path xterm wrapped, or an agent broke onto the
+/// next line, is found whole. None for a remote pane. Off the main thread:
+/// each word is a lookup on disk, so a page asking about more rows than a
+/// few lines around the mouse is refused.
 #[tauri::command]
 pub async fn terminal_path_links(
     app: AppHandle,
     pane_id: String,
-    line: String,
+    rows: Vec<cmux_protocol::TerminalRow>,
 ) -> Result<Vec<cmux_protocol::TerminalPathLink>, String> {
+    const MAX_ROWS: usize = 64;
+    if rows.len() > MAX_ROWS {
+        return Err(format!("{} rows asked, at most {MAX_ROWS}", rows.len()));
+    }
     let Ok((cwd, home)) = local_path_base(&app.state::<AppState>(), &pane_id) else {
         return Ok(Vec::new());
     };
+    let rows: Vec<_> = rows
+        .into_iter()
+        .map(|r| cmux_core::term_paths::Row { text: r.text, wrapped: r.wrapped, gap: r.gap })
+        .collect();
+    let pos = |p: cmux_core::term_paths::Pos| cmux_protocol::TerminalRowPos { row: p.row, col: p.col };
     tauri::async_runtime::spawn_blocking(move || {
-        cmux_core::term_paths::links_in_line(&line, cwd.as_deref(), home.as_deref())
+        cmux_core::term_paths::links_in_rows(&rows, cwd.as_deref(), home.as_deref())
             .into_iter()
-            .map(|l| cmux_protocol::TerminalPathLink { start: l.start, end: l.end, path: l.path })
+            .map(|l| cmux_protocol::TerminalPathLink { start: pos(l.start), last: pos(l.last), text: l.text, path: l.path })
             .collect()
     })
     .await

@@ -2756,12 +2756,31 @@ pub struct FileTreePane {
     pub root: String,
 }
 
-/// A path in a line of a terminal's output that exists on this computer:
-/// where it is in the line, in chars (`end` exclusive), and what it names.
+/// A row of a terminal's buffer, as the page reads it: its text with the
+/// trailing blanks trimmed, whether xterm wrapped the row before onto it,
+/// and how many blank cells are left between its text and the right edge.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TerminalRow {
+    pub text: String,
+    pub wrapped: bool,
+    pub gap: usize,
+}
+
+/// A char of one of the rows sent: `col` counts chars of that row's text.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TerminalRowPos {
+    pub row: usize,
+    pub col: usize,
+}
+
+/// A path in a terminal's output that exists on this computer: the first
+/// and last char of it (`last` included, maybe on a later row), the word
+/// as printed with its rows joined, and the path it names.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TerminalPathLink {
-    pub start: usize,
-    pub end: usize,
+    pub start: TerminalRowPos,
+    pub last: TerminalRowPos,
+    pub text: String,
     pub path: String,
 }
 

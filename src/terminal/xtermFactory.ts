@@ -7,6 +7,8 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   ResolvedConfig,
   TerminalPathLink,
+  TerminalRow,
+  TerminalRowPos,
   revealTerminalPath,
   terminalPathLinks,
 } from "../bindings";
@@ -121,66 +123,121 @@ function reveal(paneId: string, text: string) {
   revealTerminalPath(paneId, text).catch((err) => console.warn("could not reveal", text, err));
 }
 
-/** How long a line's links are kept: long enough for a mouse moving over
- *  it, short enough that a file created since becomes a link. */
+/** How long a window's links are kept: long enough for a mouse moving
+ *  over it, short enough that a file created since becomes a link. */
 const PATH_LINKS_TTL_MS = 3000;
 const PATH_LINKS_CACHE = 100;
+/** The most rows sent for one row's links; Rust refuses more. */
+const PATH_LINKS_MAX_ROWS = 64;
+
+/** A buffer row as Rust reads it, with, for each char of its text, the
+ *  cell (0-based) it starts in and how many it covers. */
+interface WindowRow extends TerminalRow {
+  cellOf: number[];
+  widthOf: number[];
+}
 
 /**
- * Links on the paths a line of output names that exist on this computer.
- * Rust finds them (`terminal_path_links`) — what counts as a path, and
- * whether it exists, is decided there and tested — and answers in chars;
- * this maps them to cells, where a wide character before a path takes
- * two. One buffer line at a time: a path wrapped onto the next row is
- * not found.
+ * Links on the paths the output names that exist on this computer. Rust
+ * finds them (`terminal_path_links`) — what counts as a path, and whether
+ * it exists, is decided there and tested — and answers in chars of rows;
+ * this maps them to cells, where a wide character before a path takes two.
+ *
+ * It sends the line under the mouse with the one before and after it. A
+ * line xterm wrapped is read whole, so a path it cut is one link over its
+ * rows. An agent's TUI breaks a long word itself, with a newline: the word
+ * at the edge is joined with the next line's first only when the join
+ * exists.
  *
  * A click sends the word as printed, not the path Rust answered: it is
  * resolved again there, so the page never names what gets revealed.
  */
 function pathLinks(term: Terminal, paneId: string) {
   const cache = new Map<string, { at: number; links: Promise<TerminalPathLink[]> }>();
-  const linksOf = (line: string) => {
-    const hit = cache.get(line);
+  const linksOf = (rows: TerminalRow[]) => {
+    const key = JSON.stringify(rows);
+    const hit = cache.get(key);
     if (hit && Date.now() - hit.at < PATH_LINKS_TTL_MS) return hit.links;
-    const links = terminalPathLinks(paneId, line).catch(() => []);
-    cache.delete(line);
-    cache.set(line, { at: Date.now(), links });
+    const links = terminalPathLinks(paneId, rows).catch(() => []);
+    cache.delete(key);
+    cache.set(key, { at: Date.now(), links });
     if (cache.size > PATH_LINKS_CACHE) cache.delete(cache.keys().next().value!);
     return links;
   };
+  const buffer = () => term.buffer.active;
+  // The first and last row of the line xterm wrapped row `i` into.
+  const lineStart = (i: number) => {
+    while (i > 0 && buffer().getLine(i)?.isWrapped) i--;
+    return i;
+  };
+  const lineEnd = (i: number) => {
+    while (buffer().getLine(i + 1)?.isWrapped) i++;
+    return i;
+  };
+  const readRow = (i: number, first: boolean): WindowRow | undefined => {
+    const line = buffer().getLine(i);
+    if (!line) return undefined;
+    const cellOf: number[] = [];
+    const widthOf: number[] = [];
+    let end = 0; // the cell after the last non-blank one
+    const cell = buffer().getNullCell();
+    for (let x = 0; x < line.length; x++) {
+      line.getCell(x, cell);
+      const width = cell.getWidth();
+      if (!width) continue; // the right half of a wide character
+      const chars = cell.getChars();
+      if (chars.trim()) end = x + width;
+      for (let n = Array.from(chars || " ").length; n > 0; n--) {
+        cellOf.push(x);
+        widthOf.push(width);
+      }
+    }
+    return {
+      text: line.translateToString(true),
+      wrapped: !first && line.isWrapped,
+      gap: Math.max(0, term.cols - end),
+      cellOf,
+      widthOf,
+    };
+  };
   return {
     provideLinks(y: number, callback: (links: ILink[] | undefined) => void) {
-      const bufferLine = term.buffer.active.getLine(y - 1);
-      const line = bufferLine?.translateToString(true);
-      if (!bufferLine || !line?.trim()) return callback(undefined);
-      void linksOf(line).then((found) => {
-        if (!found.length) return callback(undefined);
-        // For each char of the line, the cell (0-based) it starts in and
-        // how many it covers, as `translateToString` laid them out.
-        const cellOf: number[] = [];
-        const widthOf: number[] = [];
-        const cell = term.buffer.active.getNullCell();
-        for (let x = 0; x < bufferLine.length; x++) {
-          bufferLine.getCell(x, cell);
-          const width = cell.getWidth();
-          if (!width) continue; // the right half of a wide character
-          const chars = Array.from(cell.getChars() || " ");
-          for (let i = 0; i < chars.length; i++) {
-            cellOf.push(x);
-            widthOf.push(width);
-          }
-        }
-        const chars = Array.from(line);
+      const row = y - 1;
+      if (!buffer().getLine(row)?.translateToString(true).trim()) return callback(undefined);
+      // The line under the mouse, and the lines before and after it, so a
+      // row can be either half of an agent's broken word.
+      const start = lineStart(row);
+      const end = lineEnd(row);
+      let first = start > 0 ? lineStart(start - 1) : start;
+      let last = end + 1 < buffer().length ? lineEnd(end + 1) : end;
+      if (last - first + 1 > PATH_LINKS_MAX_ROWS) [first, last] = [start, end];
+      if (last - first + 1 > PATH_LINKS_MAX_ROWS) {
+        first = Math.max(start, row - PATH_LINKS_MAX_ROWS / 2);
+        last = Math.min(end, first + PATH_LINKS_MAX_ROWS - 1);
+      }
+      const rows: WindowRow[] = [];
+      for (let i = first; i <= last; i++) {
+        const read = readRow(i, i === first);
+        if (!read) break;
+        rows.push(read);
+      }
+      const sent = rows.map(({ text, wrapped, gap }) => ({ text, wrapped, gap }));
+      void linksOf(sent).then((found) => {
+        // 1-based, the end cell included.
+        const cellAt = (p: TerminalRowPos, end: boolean) => {
+          const r = rows[p.row];
+          if (!r || p.col >= r.cellOf.length) return undefined;
+          const x = r.cellOf[p.col] + (end ? r.widthOf[p.col] : 1);
+          return { x, y: first + p.row + 1 };
+        };
         const links: ILink[] = [];
-        for (const { start, end, path } of found) {
-          if (end > cellOf.length || start >= end) continue;
-          const text = chars.slice(start, end).join("");
+        for (const { start, last, text, path } of found) {
+          if (first + start.row > row || first + last.row < row) continue;
+          const from = cellAt(start, false);
+          const to = cellAt(last, true);
+          if (!from || !to) continue;
           links.push({
-            // 1-based, the end cell included.
-            range: {
-              start: { x: cellOf[start] + 1, y },
-              end: { x: cellOf[end - 1] + widthOf[end - 1], y },
-            },
+            range: { start: from, end: to },
             text,
             decorations: { underline: true, pointerCursor: true },
             activate: (event) => {
