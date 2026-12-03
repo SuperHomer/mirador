@@ -99,7 +99,8 @@ pub struct PaneMeta {
     /// Its role's effort, when the role sets one.
     pub agent_effort: Option<String>,
     /// What the agent's hooks last said it is doing (not persisted: a
-    /// restarted app has not heard from it yet).
+    /// restarted app has not heard from it yet). A NeedsYou the session file
+    /// says is over is dropped (`apply_claude_session`).
     pub agent_status: Option<cmux_protocol::AgentStatus>,
     /// The last Notification message from the agent's hooks.
     pub agent_message: Option<String>,
@@ -108,6 +109,10 @@ pub struct PaneMeta {
     pub agent_asking: Option<cmux_protocol::Asking>,
     /// Unix millis of the last `agent_status` change.
     pub agent_since_ms: Option<u64>,
+    /// Unix millis of the hooks' last NeedsYou, while it stands. A second
+    /// notice leaves `agent_since_ms` alone (the status did not change), so
+    /// only this says which notice a session file is newer than.
+    pub agent_needs_you_ms: Option<u64>,
     /// Agent-editor pane: the role, way and team files its directory sees,
     /// for editing.
     pub agent_editor: bool,
@@ -272,6 +277,7 @@ impl PaneMeta {
         self.agent_message = None;
         self.agent_asking = None;
         self.agent_since_ms = None;
+        self.agent_needs_you_ms = None;
     }
 
     /// Applies what the process table shows on the pane's terminal now —
@@ -354,15 +360,71 @@ impl PaneMeta {
 
     /// Takes the name and status from the Claude Code session file found
     /// for this pane (`agents::find_claude_session`), and says whether
-    /// either changed. None found leaves the last ones: a file being
+    /// anything changed. None found leaves the last ones: a file being
     /// rewritten can be missed for a tick.
+    ///
+    /// The file also ends a wait on the person that no hook ends. A dialog
+    /// answered without a turn (Claude Code's own setup and review screens)
+    /// fires nothing after its Notification, so the hooks' NeedsYou stood
+    /// for good. Claude Code rewrites the file whenever it starts or stops
+    /// waiting: written after the hooks' last NeedsYou, with nothing waited
+    /// for, the wait is over, and the file's status shows again. A file
+    /// read before a newer notice came is older than it, and leaves it. A
+    /// file that does not say when it was written leaves the hooks' word
+    /// standing.
     pub fn apply_claude_session(&mut self, found: Option<&crate::agents::ClaudeSession>) -> bool {
         let Some(found) = found else { return false };
-        let changed =
+        let mut changed =
             self.agent_name != found.name || self.agent_session_status != found.status;
         self.agent_name = found.name.clone();
         self.agent_session_status = found.status;
+        let wait_over = self.agent_status == Some(cmux_protocol::AgentStatus::NeedsYou)
+            && found.waiting_for.is_none()
+            && found.status_updated_ms.zip(self.agent_needs_you_ms).is_some_and(|(file, hook)| file > hook);
+        if wait_over {
+            // With what the hook said it waited on, as a hook's own move
+            // away from NeedsYou drops it.
+            self.agent_status = None;
+            self.agent_message = None;
+            self.agent_asking = None;
+            self.agent_needs_you_ms = None;
+            self.agent_since_ms = found.status_updated_ms;
+            changed = true;
+        }
         changed
+    }
+
+    /// Applies the status a hook event says (`agents::hook_status`), at
+    /// `now_ms`, with the hook's message. `None` leaves the status as it was.
+    pub fn apply_hook_status(
+        &mut self,
+        event: Option<&str>,
+        status: Option<cmux_protocol::AgentStatus>,
+        message: Option<String>,
+        now_ms: u64,
+    ) {
+        use cmux_protocol::AgentStatus::NeedsYou;
+        let Some(status) = status else { return };
+        // A turn's end is news even with the status unchanged: a
+        // Codex reports only that, Idle again each turn, and
+        // `agent wait` ends on a status newer than its start.
+        let turn_ended = matches!(event, Some("stop" | "stop-failure"));
+        if self.agent_status != Some(status) || turn_ended {
+            self.agent_status = Some(status);
+            self.agent_since_ms = Some(now_ms);
+        }
+        // Every notice counts, not only the first: a session file must be
+        // newer than the latest to end the wait (`apply_claude_session`).
+        self.agent_needs_you_ms = (status == NeedsYou).then_some(now_ms);
+        // A message describes what the agent is blocked on; once
+        // it moves on, the message is stale.
+        self.agent_message = match status {
+            NeedsYou => message,
+            _ => None,
+        };
+        if status != NeedsYou {
+            self.agent_asking = None;
+        }
     }
 
     /// Applies the poller's read of the pane's directory and its git
@@ -1347,6 +1409,93 @@ mod tests {
         // Gone with the agent.
         m.clear_agent();
         assert_eq!((m.agent_name, m.agent_session_status, m.agent_pid), (None, None, None));
+    }
+
+    /// What `mira claude-hook <event>` does to a pane's status, at `at`.
+    fn hook(m: &mut PaneMeta, event: &str, notification_type: Option<&str>, message: Option<&str>, at: u64) {
+        let status = crate::agents::hook_status(event, notification_type, message);
+        m.apply_hook_status(Some(event), status, message.map(String::from), at);
+    }
+
+    /// A Claude Code session file saying idle, written at `updated`.
+    fn idle_file(waiting_for: Option<&str>, updated: Option<u64>) -> crate::agents::ClaudeSession {
+        crate::agents::ClaudeSession {
+            pid: 42,
+            status: Some(cmux_protocol::AgentStatus::Idle),
+            waiting_for: waiting_for.map(String::from),
+            status_updated_ms: updated,
+            ..Default::default()
+        }
+    }
+
+    const REVIEW: &str = "Auto mode setup is ready for review";
+
+    #[test]
+    fn a_session_file_ends_a_wait_on_the_person_that_no_hook_ends() {
+        use cmux_protocol::AgentStatus;
+        // A Notification hook said it needs the person at 1000.
+        let asked = || {
+            let mut m = PaneMeta::default();
+            hook(&mut m, "notification", Some("elicitation_dialog"), Some(REVIEW), 1_000);
+            m
+        };
+
+        // Rewritten after it, waiting on nothing: the dialog was answered,
+        // and what the file says shows, from when it said so.
+        let mut m = asked();
+        assert_eq!(m.status(), Some(AgentStatus::NeedsYou));
+        assert!(m.apply_claude_session(Some(&idle_file(None, Some(2_000)))));
+        assert_eq!(m.status(), Some(AgentStatus::Idle));
+        assert_eq!((m.agent_message, m.agent_since_ms), (None, Some(2_000)));
+
+        // Still waiting on something: it needs the person yet.
+        let mut m = asked();
+        m.apply_claude_session(Some(&idle_file(Some("dialog open"), Some(2_000))));
+        assert_eq!(m.status(), Some(AgentStatus::NeedsYou));
+
+        // Written before the hook spoke: it says nothing about this wait.
+        let mut m = asked();
+        m.apply_claude_session(Some(&idle_file(None, Some(900))));
+        assert_eq!(m.status(), Some(AgentStatus::NeedsYou));
+
+        // An older Claude Code does not say when it wrote the file.
+        let mut m = asked();
+        m.apply_claude_session(Some(&idle_file(None, None)));
+        assert_eq!(m.status(), Some(AgentStatus::NeedsYou));
+        assert_eq!(m.agent_message.as_deref(), Some(REVIEW));
+
+        // A hook's other statuses are its own to change.
+        let mut m = PaneMeta::default();
+        hook(&mut m, "prompt-submit", None, None, 1_000);
+        m.apply_claude_session(Some(&idle_file(None, Some(2_000))));
+        assert_eq!(m.status(), Some(AgentStatus::Working));
+    }
+
+    /// The poller reads the session files, then applies them: a notice can
+    /// come in between. A second notice does not change the status, so it
+    /// leaves `agent_since_ms` at the first; measured from that, a file
+    /// read before the second ended it, and a message meant for the next
+    /// prompt went into it.
+    #[test]
+    fn a_session_file_read_before_a_second_notice_leaves_that_notice_standing() {
+        use cmux_protocol::{AgentStatus, Asking};
+        let bash = "Claude needs your permission to use Bash";
+        let mut m = PaneMeta::default();
+        hook(&mut m, "notification", Some("elicitation_dialog"), Some(REVIEW), 1_000);
+        // The first notice is answered; the poller reads the file it leaves...
+        let read = idle_file(None, Some(2_000));
+        // ...and a second notice comes before the poller applies it.
+        hook(&mut m, "notification", Some("permission_prompt"), Some(bash), 3_000);
+        let asking = Asking { tool: "Bash".into(), summary: "cargo test".into() };
+        m.agent_asking = Some(asking.clone());
+        m.apply_claude_session(Some(&read));
+        assert_eq!(m.status(), Some(AgentStatus::NeedsYou));
+        assert_eq!(m.agent_message.as_deref(), Some(bash));
+        assert_eq!(m.agent_asking, Some(asking));
+        // A file written after the second ends it.
+        assert!(m.apply_claude_session(Some(&idle_file(None, Some(4_000)))));
+        assert_eq!(m.status(), Some(AgentStatus::Idle));
+        assert_eq!((m.agent_message, m.agent_asking), (None, None));
     }
 
     #[test]

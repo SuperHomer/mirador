@@ -393,25 +393,7 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
                     entry.agent_transcript = Some(path);
                 }
                 entry.apply_agent_report(model, context_tokens, context_window);
-                // A turn's end is news even with the status unchanged: a
-                // Codex reports only that, Idle again each turn, and
-                // `agent wait` ends on a status newer than its start.
-                let turn_ended = matches!(event.as_deref(), Some("stop" | "stop-failure"));
-                if let Some(status) = status {
-                    if entry.agent_status != Some(status) || turn_ended {
-                        entry.agent_status = Some(status);
-                        entry.agent_since_ms = Some(crate::runs::now_ms());
-                    }
-                    // A message describes what the agent is blocked on; once
-                    // it moves on, the message is stale.
-                    entry.agent_message = match status {
-                        cmux_protocol::AgentStatus::NeedsYou => message.clone(),
-                        _ => None,
-                    };
-                    if status != cmux_protocol::AgentStatus::NeedsYou {
-                        entry.agent_asking = None;
-                    }
-                }
+                entry.apply_hook_status(event.as_deref(), status, message.clone(), crate::runs::now_ms());
                 cmux_core::tasks::status_event(&pane, before, entry.status())
             };
             // A permission prompt is about a tool call, which the transcript
