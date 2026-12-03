@@ -321,6 +321,28 @@ export const TerminalPane = memo(function TerminalPane({
       }
     });
 
+    // xterm sends Shift+Enter as a bare \r, so Claude Code takes it for
+    // Enter and sends the message. ESC CR is what it reads as a new line —
+    // Alt+Enter's sequence, and what its own /terminal-setup binds
+    // Shift+Enter to. Only for Claude Code: a shell (cmd, PowerShell) or
+    // another harness reads ESC its own way. The agent is looked up at the
+    // keypress, since ps finds it after the terminal is set up. A key
+    // pressed mid-composition (WebKit: Enter, keyCode 229) belongs to the IME.
+    term.attachCustomKeyEventHandler((e) => {
+      if (e.key !== "Enter" || !e.shiftKey || e.ctrlKey || e.altKey || e.metaKey) return true;
+      if (e.isComposing || e.keyCode === 229) return true;
+      const agents = useWorkspaceStore.getState().snapshot?.agents;
+      if (agents?.find((a) => a.paneId === paneId)?.harness !== "claude") return true;
+      // Through onData, so it queues behind earlier keys and an idle pane drops it.
+      // Cancelled too, or the hidden textarea takes a line break: xterm
+      // leaves an event its handler refuses alone.
+      if (e.type === "keydown") {
+        e.preventDefault();
+        term.input("\x1b\r");
+      }
+      return false;
+    });
+
     // "Press any key to rerun/reconnect" — a real keypress only.
     term.onKey(() => {
       if (exited) void attach(true);
