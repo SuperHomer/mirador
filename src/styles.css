@@ -1771,6 +1771,16 @@ body,
   white-space: nowrap;
 }
 
+/* Listed to be read, not picked: a place no remote can run this start
+   on. Still selectable, so its hint — why — can be read. */
+.palette-item.disabled {
+  cursor: default;
+}
+
+.palette-item.disabled .palette-title {
+  color: var(--muted);
+}
+
 .palette-hint {
   /* Takes the slack so a long command ellipsizes instead of pushing the
      accelerator off the row. min-width:0 is what lets it shrink at all. */
