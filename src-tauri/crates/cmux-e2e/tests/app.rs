@@ -192,6 +192,92 @@ fn a_role_pane_comes_back_resumed_with_its_model_and_limits() {
     assert_eq!(cmux_e2e::flag(&args, "--append-system-prompt-file"), None, "{args:?}");
 }
 
+/// The pane's entry in the session file, once one is saved.
+fn saved_pane(sb: &Sandbox, pane: &str) -> Option<Value> {
+    let file = ["Library/Application Support/Mirador", ".local/share/mirador"]
+        .iter()
+        .find_map(|d| std::fs::read_to_string(sb.home.join(d).join("session.json")).ok())?;
+    let file: Value = serde_json::from_str(&file).ok()?;
+    Some(file["panes"][pane].clone()).filter(Value::is_object)
+}
+
+/// The role of the agent in `pane`, as `agent list` shows it.
+fn listed_role(sb: &Sandbox, pane: &str) -> Option<String> {
+    let agents = sb.call(Request::AgentList)["agents"].as_array().cloned().unwrap_or_default();
+    agents.into_iter().find(|a| a["paneId"] == pane).and_then(|a| a["role"].as_str().map(String::from))
+}
+
+/// Claude Code exiting is reported by its `SessionEnd` hook, all Windows
+/// has to go by: its session is forgotten, role and all, so a restart does
+/// not bring it back. Not when it goes on in another session (`/clear`,
+/// `/resume`), nor for a session the pane has moved on from. The fake
+/// Claude keeps running throughout, so the process table never stands in
+/// for the hook.
+#[test]
+fn only_claude_exiting_forgets_its_session() {
+    e2e!();
+    let mut sb = Sandbox::new("sessionend");
+    sb.write(".mirador/roles/reviewer.md", "---\nmodel: haiku\n---\nYou review.\n");
+    sb.launch();
+    let first = sb.first_pane();
+    let pane = sb.call(Request::AgentNew {
+        role: Some("reviewer".into()),
+        harness: None,
+        title: None,
+        task: None,
+        target: None,
+        pane_id: Some(first),
+        host: None,
+        dir: None,
+        on: None,
+    })["paneId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let hooked = |sb: &Sandbox, n: usize| {
+        sb.wait_for(&format!("session hook #{n}"), LONG, || {
+            sb.events("hooked", &pane).into_iter().nth(n - 1).filter(|e| e["ok"] == true)
+        })["session"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    // The fake Claude sends it through the real `mira claude-hook`, from
+    // its own process in the pane, and logs it once the app has answered.
+    let end = |sb: &Sandbox, what: &str, n: usize| {
+        sb.type_into(&pane, &format!("!end {what}\r"));
+        let sent = sb.wait_for(&format!("SessionEnd #{n}"), LONG, || sb.events("session-end", &pane).into_iter().nth(n - 1));
+        assert_eq!(sent["ok"], true, "{sent}");
+    };
+    let session = hooked(&sb, 1);
+    // One turn first, as Claude Code writes a conversation's transcript only
+    // with its first message: a session with none is gone, and its restore
+    // starts a new conversation instead of resuming it.
+    sb.type_into(&pane, "hello\r");
+    let transcript = sb.home.join(".claude/projects/fake").join(format!("{session}.jsonl"));
+    sb.wait_for("the first turn's transcript", LONG, || transcript.is_file().then_some(()));
+
+    end(&sb, "clear", 1);
+    end(&sb, "resume", 2);
+    end(&sb, &format!("prompt_input_exit old-{session}"), 3);
+    assert_eq!(listed_role(&sb, &pane).as_deref(), Some("reviewer"));
+
+    // Kept, so a restart resumes it, on its role's model.
+    sb.quit();
+    sb.launch();
+    let args = sb.nth_start(&pane, 2);
+    assert_eq!(cmux_e2e::flag(&args, "--resume").as_deref(), Some(session.as_str()), "{args:?}");
+    assert_eq!(cmux_e2e::flag(&args, "--model").as_deref(), Some("haiku"), "{args:?}");
+    assert_eq!(hooked(&sb, 2), session);
+    let record = format!("claude-fg:{session}");
+    sb.wait_for("the record to be saved", LONG, || saved_pane(&sb, &pane).filter(|p| p["agent_session"] == record.as_str()));
+
+    // Its own exit: forgotten, though its process runs on.
+    end(&sb, "prompt_input_exit", 4);
+    assert_eq!(listed_role(&sb, &pane), None);
+    sb.wait_for("the record to be forgotten", LONG, || saved_pane(&sb, &pane).filter(|p| p["agent_session"].is_null()));
+}
+
 /// The Codex thread the session file holds for a pane, once it is saved.
 fn saved_codex_thread(sb: &Sandbox) -> Option<String> {
     let file = ["Library/Application Support/Mirador", ".local/share/mirador"]
@@ -275,6 +361,8 @@ fn a_codex_reports_its_turn_through_notify_and_keeps_the_persons_own() {
         model: None,
         context_tokens: None,
         context_window: None,
+        config_dir: None,
+        reason: None,
     });
     assert!(refused.is_err(), "{refused:?}");
     let agents = sb.call(Request::AgentList)["agents"].as_array().cloned().unwrap_or_default();

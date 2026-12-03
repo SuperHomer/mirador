@@ -83,6 +83,9 @@ pub struct AppState {
     /// The same panes, for the whole run: their saved scrollback is older
     /// than what the holder replays, so it is not shown.
     pub held_at_launch: HashSet<String>,
+    /// Claude Code config directories (`CLAUDE_CONFIG_DIR`) whose hooks
+    /// this run has repaired, or tried to: each once.
+    pub repaired_claude_dirs: Mutex<HashSet<String>>,
     /// Pending browser automation round-trips.
     pub browser_bridge: browser::BrowserBridge,
     /// Set on every workspace change; the saver thread persists and clears.
@@ -170,15 +173,37 @@ pub fn run() {
             (workspace, meta)
         }
     };
+    // Panes whose holder survived the quit are still running: nothing about
+    // them is restored, so no resume is typed and no keypress is waited for.
+    // Checked whatever `persistSessions` says now — turning it off must not
+    // strand processes that are already running.
+    let mut workspace = workspace;
+    let held_at_launch = live_holders(&mut workspace);
+    // A Claude Code conversation is resumed in the folder it was started
+    // in, which its transcript records: Claude Code keeps it under that
+    // folder's project, and the pane's saved directory may be another (an
+    // old `C:\WINDOWS`, a folder the agent had `cd`'d into). Before the
+    // resume is built below, whose role is looked up where the pane works.
+    // Not a held pane's, whose Claude is still running where it is. A
+    // pane's shell inherits this process's CLAUDE_CONFIG_DIR, and so does
+    // its resume.
+    let inherited = std::env::var("CLAUDE_CONFIG_DIR").ok();
+    for (id, m) in meta.iter_mut() {
+        if !held_at_launch.contains(id) {
+            m.resume_where_started(inherited.as_deref());
+        }
+    }
     // Panes that ran Claude Code come back as the shell they were, with
     // `claude --resume <id>` (or `claude attach <job>` for a daemon
     // session; `codex resume <id>` for a Codex) typed into it — no
     // keypress, and exiting Claude leaves you at a prompt rather than
     // offering to run it again. The one exception
     // to restored panes waiting for a keypress: resuming a conversation
-    // runs nothing until you type into it. Not on Windows, which cannot
-    // see Claude exit and so would resume closed conversations forever —
-    // see `cmux_core::agents::AUTO_RESUME`.
+    // runs nothing until you type into it. A Claude Code's on every
+    // platform, since its `SessionEnd` hook says when it exits; a Codex's,
+    // Pi's or OpenCode's not on Windows, which cannot see one exit and so
+    // would resume closed conversations forever — see
+    // `cmux_core::agents::AUTO_RESUME`.
     // A role's pane resumes on the role's model and effort — looked up
     // where the pane works, never taken from the session file, which only
     // names the role. Its prompt file is passed again too: a conversation
@@ -213,10 +238,9 @@ pub fn run() {
         let quoted_model = role_model.as_deref().map(cmux_core::pty::shell::quote_arg);
         let quoted_effort = m.agent_effort.as_deref().map(cmux_core::pty::shell::quote_arg);
         // Its limits too, from the file it started with. A file gone since
-        // drops the pane's resume rather than its limits: an agent meant
-        // to be held to some tools must not come back with all of them.
+        // drops the pane's resume rather than its limits (`settings_gone`).
         let settings = m.agent_settings.clone();
-        let settings_gone = settings.as_deref().is_some_and(|f| !std::path::Path::new(f).is_file());
+        let settings_gone = m.settings_gone();
         let quoted_settings = settings.as_deref().map(cmux_core::pty::shell::quote_arg);
         // A prompt file gone since is left out rather than the resume: the
         // conversation still has its prompt until it is compacted, and a
@@ -285,7 +309,29 @@ pub fn run() {
             cmux_core::agents::AUTO_RESUME,
         );
         m.command = restored.command;
-        m.startup_input = restored.startup_input;
+        // A Claude Code a wrapper started with its own config directory is
+        // resumed there, the only place its session is kept, and the shell
+        // keeps its own — unless the directory could not be typed safely,
+        // and the resume goes without.
+        // After the notice of a lost session, if any: set before its `echo`,
+        // a POSIX shell would give the variable to the echo alone.
+        m.startup_input = restored.startup_input.map(|line| match m.agent_config_dir.as_deref() {
+            Some(dir) if resumes == cmux_protocol::Harness::Claude => {
+                let (said, start) =
+                    gone_notice.as_deref().and_then(|n| Some((n, line.strip_prefix(n)?))).unwrap_or(("", line.as_str()));
+                format!("{said}{}", cmux_core::pty::shell::with_env("CLAUDE_CONFIG_DIR", dir, start))
+            }
+            _ => line,
+        });
+    }
+    // A Claude reads its hooks as its session starts, so each config
+    // directory a resume goes back to has `SessionEnd` before anything is
+    // typed: without it, exiting that conversation is never reported. Not
+    // a remote pane's, which is a path on the remote.
+    let repaired_claude_dirs: HashSet<String> =
+        meta.values().filter_map(|m| m.local_config_dir().map(String::from)).collect();
+    for dir in &repaired_claude_dirs {
+        commands::repair_claude_hooks_in(dir);
     }
     // Launch files nobody has started an agent with in a month — except
     // the settings and prompts a restored pane is about to pass again.
@@ -295,12 +341,7 @@ pub fn run() {
         .filter_map(|f| f.as_ref().map(std::path::PathBuf::from))
         .collect();
     cmux_core::roles::prune_prompts(&keep);
-    // Panes whose holder survived the quit are still running: nothing about
-    // them is restored, so no resume is typed and no keypress is waited for.
-    // Checked whatever `persistSessions` says now — turning it off must not
-    // strand processes that are already running.
-    let mut workspace = workspace;
-    let held_at_launch = live_holders(&mut workspace);
+    // A held pane's resume, built above with the rest, is not typed.
     for id in &held_at_launch {
         if let Some(m) = meta.get_mut(id) {
             m.startup_input = None;
@@ -386,6 +427,7 @@ pub fn run() {
             restored_panes: Mutex::new(restored_panes),
             pending_reattach: Mutex::new(held_at_launch.clone()),
             held_at_launch,
+            repaired_claude_dirs: Mutex::new(repaired_claude_dirs),
             browser_bridge: browser::BrowserBridge::default(),
             session_dirty: AtomicBool::new(false),
             transcripts: Mutex::new(Default::default()),
