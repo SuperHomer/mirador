@@ -128,11 +128,22 @@ pub fn can_receive(status: Option<AgentStatus>, force: bool) -> Result<(), Strin
     Ok(())
 }
 
+/// Whether a Codex here reads what is typed into it as keys, one per
+/// character: on Windows, whose console input has no bracketed paste
+/// (ConPTY drops its markers). A parameter where it is used, so both
+/// platforms' bytes are tested everywhere.
+pub const CODEX_READS_KEYS: bool = cfg!(windows);
+
 /// The bytes to write to the recipient's terminal: the message, said to be
 /// from `from`, as one bracketed paste, then Enter as its own write — a TUI
 /// that sees the paste and the Enter in one read can take the Enter as
-/// part of the paste.
-pub fn keystrokes(message: &str, from: Option<&str>) -> Result<(Vec<u8>, Vec<u8>), String> {
+/// part of the paste. `reads_keys` is [`CODEX_READS_KEYS`].
+pub fn keystrokes(
+    message: &str,
+    from: Option<&str>,
+    harness: Option<cmux_protocol::Harness>,
+    reads_keys: bool,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
     let clean: String = message
         .chars()
         .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
@@ -142,8 +153,16 @@ pub fn keystrokes(message: &str, from: Option<&str>) -> Result<(Vec<u8>, Vec<u8>
     if clean.is_empty() {
         return Err("the message is empty".into());
     }
+    // The header's end. A Codex reading keys gets a newline (LF) as
+    // Ctrl+Enter, which its input box keeps only inside a paste burst and
+    // drops outside one, so the header could run into the message. There it
+    // ends with a space, which is text and nothing else: the header shares
+    // the first line, by design. No key stands in for the line break:
+    // Alt+Enter (ESC CR) can be split across ConPTY's reads into the Esc key
+    // and an Enter that submits, and Codex lets a person bind it to submit.
+    let header_end = if reads_keys && harness == Some(cmux_protocol::Harness::Codex) { " " } else { "\n" };
     let body = match from {
-        Some(from) => format!("[message from {from}, via mira agent send]\n{clean}"),
+        Some(from) => format!("[message from {from}, via mira agent send]{header_end}{clean}"),
         None => clean.to_string(),
     };
     let mut paste = b"\x1b[200~".to_vec();
@@ -674,18 +693,53 @@ mod tests {
 
     #[test]
     fn types_the_message_as_one_paste() {
-        let (paste, enter) = keystrokes("Tests pass.\nPlease review\tsrc/auth.rs", Some("dev-1")).unwrap();
+        let (paste, enter) = keystrokes("Tests pass.\nPlease review\tsrc/auth.rs", Some("dev-1"), None, false).unwrap();
         assert_eq!(
             String::from_utf8(paste).unwrap(),
             "\x1b[200~[message from dev-1, via mira agent send]\nTests pass.\nPlease review  src/auth.rs\x1b[201~"
         );
         assert_eq!(enter, b"\r");
         // An escape cannot end the paste early and type the rest.
-        let (evil, _) = keystrokes("hi\x1b[201~\rrm -rf ~\x03", None).unwrap();
+        let (evil, _) = keystrokes("hi\x1b[201~\rrm -rf ~\x03", None, None, false).unwrap();
         let evil = String::from_utf8(evil).unwrap();
         assert_eq!(evil, "\x1b[200~hi[201~rm -rf ~\x1b[201~");
         assert_eq!(evil.matches('\x1b').count(), 2);
-        assert!(keystrokes(" \n\x07 ", None).is_err());
+        assert!(keystrokes(" \n\x07 ", None, None, false).is_err());
+    }
+
+    /// A Codex that reads keys (no bracketed paste: Windows) gets its header
+    /// ended by one space, plain text, not a line break it drops outside a
+    /// paste burst, and no key stands in for one: the header shares the
+    /// first line. The message's own line breaks stay. Every other harness,
+    /// and a Codex that gets a bracketed paste, are unchanged.
+    #[test]
+    fn a_codex_reading_keys_gets_its_header_ended_by_a_space() {
+        use cmux_protocol::Harness;
+        let typed = |message: &str, from: Option<&str>, harness, reads_keys| {
+            String::from_utf8(keystrokes(message, from, harness, reads_keys).unwrap().0).unwrap()
+        };
+        // What is typed as keys: the text between the paste's markers.
+        let inside = |paste: String| paste.strip_prefix("\x1b[200~").and_then(|p| p.strip_suffix("\x1b[201~")).unwrap().to_string();
+        let codex = |message: &str, from: &str| inside(typed(message, Some(from), Some(Harness::Codex), true));
+
+        assert_eq!(codex("one\ntwo", "dev-1"), "[message from dev-1, via mira agent send] one\ntwo");
+        assert_eq!(codex("  one\ntwo", "dev-1"), "[message from dev-1, via mira agent send] one\ntwo", "one space, however the message starts");
+        // A sender name that carries the header's end past ConPTY's first
+        // 4096-byte read, and a message with its own ESC and CR: still text
+        // alone, no ESC and no CR anywhere.
+        let long = "n".repeat(4053);
+        for text in [codex("one\ntwo", "dev-1"), codex("one\ntwo\x1b\r", &long)] {
+            assert!(!text.contains('\x1b') && !text.contains('\r'), "{:?}", &text[text.len().saturating_sub(60)..]);
+            assert!(text.ends_with(", via mira agent send] one\ntwo"), "{:?}", &text[text.len().saturating_sub(60)..]);
+        }
+
+        let header = "\x1b[200~[message from dev-1, via mira agent send]";
+        for (harness, reads_keys) in
+            [(Some(Harness::Codex), false), (Some(Harness::Claude), true), (Some(Harness::Pi), true), (Some(Harness::OpenCode), true), (None, true)]
+        {
+            assert_eq!(typed("one\ntwo", Some("dev-1"), harness, reads_keys), format!("{header}\none\ntwo\x1b[201~"), "{harness:?} {reads_keys}");
+        }
+        assert_eq!(typed("one\ntwo", None, Some(Harness::Codex), true), "\x1b[200~one\ntwo\x1b[201~", "no header");
     }
 
     #[test]
