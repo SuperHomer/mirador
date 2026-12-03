@@ -427,6 +427,11 @@ All rebindable in `mirador.json`, where `+` and `-` are spelled `plus` and
 with them types nothing a shell needs. Plus is the numpad's, or Shift and
 whichever key makes `+` on your layout.
 
+In a pane running Claude Code, Shift+Enter starts a new line, as it does
+in Claude Code elsewhere, instead of sending the message: Mirador sends it
+as Alt/Option+Enter, which Claude Code reads as a new line. In a shell or
+another agent, Shift+Enter is Enter, as before.
+
 ### The menu bar (macOS)
 
 On macOS the menu bar lists every palette action by area — Mirador, File,
