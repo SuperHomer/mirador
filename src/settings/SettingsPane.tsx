@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { SettingRow, closePane, focusPane, setConfigValue, settingsView } from "../bindings";
+import { SettingRow, closePane, focusPane, setConfigText, setConfigValue, settingsView } from "../bindings";
+import { useUiStore } from "../state/uiStore";
 
 type Props = {
   paneId: string;
@@ -14,27 +15,52 @@ function shown(value: unknown): string {
   return typeof value === "string" ? value : JSON.stringify(value);
 }
 
+/** `text` with each occurrence of a word of `query` marked, whatever its
+ *  case. Only marks: which rows match is Rust's to say (`settingsView`). */
+function marked(text: string, query: string): ReactNode {
+  const words = query.split(/\s+/).filter(Boolean);
+  if (words.length === 0) return text;
+  const escaped = words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  // A capturing split puts every match at an odd index.
+  return text
+    .split(new RegExp(`(${escaped.join("|")})`, "i"))
+    .map((part, i) => (i % 2 === 1 ? <mark key={i} className="settings-match">{part}</mark> : part));
+}
+
 /**
  * mirador.json's settings, by group: what the file sets each key to, or
  * its default, and a mark on a value the key does not take. Each is
  * edited with the control its kind calls for. A write never patches the
  * rows: they are read again when the file changes on disk, so the file
  * stays what the pane shows. A file that does not parse shows why,
- * above the list.
+ * above the list. A search at the top shows only the settings it finds,
+ * and keeps showing only those when the rows are read again.
  */
 export function SettingsPane({ paneId, path, focused }: Props) {
   const [rows, setRows] = useState<SettingRow[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [query, setQuery] = useState("");
+  // The query the rows shown were read for: "no match" waits for the
+  // reply to the query typed, never shown on the rows of the one before.
+  const [readFor, setReadFor] = useState<string | null>(null);
+  // What read() searches for: a read on a file change or ⟳ is of the
+  // query as it is now, not as it was when the listener was made.
+  const queryRef = useRef(query);
+  queryRef.current = query;
+  const search = useRef<HTMLInputElement>(null);
+  const searchAsked = useUiStore((s) => s.settingsSearch);
 
   // The view is read off the main thread, so two reads in a row can come
   // back in either order: only the latest one is shown.
   const latest = useRef(0);
   const read = useCallback(() => {
     const n = ++latest.current;
-    void settingsView()
+    const q = queryRef.current;
+    void settingsView(q)
       .then((r) => {
         if (n !== latest.current) return;
         setRows(r);
+        setReadFor(q);
         setError(null);
       })
       .catch((e: unknown) => {
@@ -43,10 +69,25 @@ export function SettingsPane({ paneId, path, focused }: Props) {
   }, []);
 
   useEffect(() => {
-    read();
     const unlisten = listen("config-file-changed", read);
     return () => void unlisten.then((f) => f());
   }, [read]);
+
+  useEffect(read, [read, query]);
+
+  // Opened, the pane takes the keys for its search; a pane restored at
+  // launch, not focused, leaves them where they are.
+  useEffect(() => {
+    if (focused) search.current?.focus();
+  }, []); // Only on mount: focusing the pane later leaves the caret alone.
+
+  // A search asked from elsewhere (the palette), open already or not.
+  useEffect(() => {
+    if (searchAsked === null) return;
+    useUiStore.getState().setSettingsSearch(null);
+    setQuery(searchAsked);
+    search.current?.focus();
+  }, [searchAsked]);
 
   const groups = [...new Set(rows.map((r) => r.group))];
 
@@ -67,8 +108,28 @@ export function SettingsPane({ paneId, path, focused }: Props) {
           ✕
         </button>
       </div>
+      <div className="settings-search-bar">
+        <input
+          ref={search}
+          className="settings-search"
+          placeholder="Search settings"
+          spellCheck={false}
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          onKeyDown={(e) => {
+            // Escape clears a search; with none, it goes on as before.
+            if (e.key === "Escape" && query !== "") {
+              e.stopPropagation();
+              setQuery("");
+            }
+          }}
+        />
+      </div>
       {error && <div className="editor-bar error">{error}</div>}
       <div className="settings-body">
+        {!error && rows.length === 0 && readFor === query && query.trim() !== "" && (
+          <div className="settings-none">No setting matches “{query.trim()}”</div>
+        )}
         {groups.map((group) => (
           <section key={group}>
             <div className="editor-section">
@@ -77,7 +138,7 @@ export function SettingsPane({ paneId, path, focused }: Props) {
             {rows
               .filter((r) => r.group === group)
               .map((r) => (
-                <Setting key={r.key} row={r} path={path} />
+                <Setting key={r.key} row={r} path={path} query={query} />
               ))}
           </section>
         ))}
@@ -88,19 +149,25 @@ export function SettingsPane({ paneId, path, focused }: Props) {
 
 /** One setting: its key and description, its control, and why the last
  *  write of it failed. */
-function Setting({ row, path }: { row: SettingRow; path: string }) {
+function Setting({ row, path, query }: { row: SettingRow; path: string; query: string }) {
   const [failed, setFailed] = useState<string | null>(null);
   const set = row.set;
   const write = (value: unknown) =>
     void setConfigValue(row.key, value)
       .then(() => setFailed(null))
       .catch((e: unknown) => setFailed(String(e)));
+  // Typed text is read as the key's kind in Rust, which says why it is
+  // refused, as the palette's input does.
+  const writeText = (text: string) =>
+    void setConfigText(row.key, text)
+      .then(() => setFailed(null))
+      .catch((e: unknown) => setFailed(String(e)));
 
   return (
     <div className="settings-row">
       <div className="settings-text">
-        <span className="settings-key">{row.key}</span>
-        <span className="settings-description">{row.description}</span>
+        <span className="settings-key">{marked(row.key, query)}</span>
+        <span className="settings-description">{marked(row.description, query)}</span>
         {row.kind.kind === "readOnly" && (
           <span className="settings-where">Edit in mirador.json: {path}</span>
         )}
@@ -113,7 +180,7 @@ function Setting({ row, path }: { row: SettingRow; path: string }) {
             invalid
           </span>
         )}
-        <Control row={row} set={set} write={write} />
+        <Control row={row} set={set} write={write} writeText={writeText} />
         {set && row.kind.kind !== "readOnly" && (
           <button className="settings-reset" title="Remove it from mirador.json" onClick={() => write(null)}>
             Reset
@@ -131,7 +198,17 @@ function chosen(row: SettingRow) {
 }
 
 /** The control a setting's kind calls for. */
-function Control({ row, set, write }: { row: SettingRow; set: boolean; write: (value: unknown) => void }) {
+function Control({
+  row,
+  set,
+  write,
+  writeText,
+}: {
+  row: SettingRow;
+  set: boolean;
+  write: (value: unknown) => void;
+  writeText: (text: string) => void;
+}) {
   const kind = row.kind;
   switch (kind.kind) {
     case "choice": {
@@ -171,7 +248,7 @@ function Control({ row, set, write }: { row: SettingRow; set: boolean; write: (v
       );
     case "number":
     case "text":
-      return <Field row={row} set={set} write={write} />;
+      return <Field row={row} set={set} writeText={writeText} />;
     case "readOnly":
       return set ? (
         <span className="settings-set" title={shown(row.value)}>
@@ -185,8 +262,10 @@ function Control({ row, set, write }: { row: SettingRow; set: boolean; write: (v
 
 /** A number or text input, written on Enter or blur rather than on each
  *  keystroke; left empty, it removes the key. Escape puts back what the
- *  file has. After a failed write the typed text stays. */
-function Field({ row, set, write }: { row: SettingRow; set: boolean; write: (value: unknown) => void }) {
+ *  file has. After a failed write the typed text stays. A number is typed
+ *  as text, so what is not one reaches Rust and is refused with why,
+ *  rather than read as empty by a number input. */
+function Field({ row, set, writeText }: { row: SettingRow; set: boolean; writeText: (text: string) => void }) {
   const number = row.kind.kind === "number";
   const initial = set ? shown(row.value) : "";
   const [draft, setDraft] = useState(initial);
@@ -194,17 +273,13 @@ function Field({ row, set, write }: { row: SettingRow; set: boolean; write: (val
 
   const commit = () => {
     if (draft === initial) return;
-    if (draft.trim() === "") return write(null);
-    write(number ? Number(draft) : draft);
+    writeText(draft);
   };
 
   return (
     <input
-      className="settings-input"
-      type={number ? "number" : "text"}
-      step={number ? "any" : undefined}
-      min={row.kind.kind === "number" ? row.kind.min : undefined}
-      max={row.kind.kind === "number" ? row.kind.max : undefined}
+      className={`settings-input${number ? " number" : ""}`}
+      inputMode={number ? "decimal" : undefined}
       value={draft}
       placeholder={row.default}
       spellCheck={false}

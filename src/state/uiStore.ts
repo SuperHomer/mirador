@@ -68,6 +68,11 @@ interface UiStore {
    *  clears this, whether it was open already or opens for it. */
   computerDraft: boolean;
   setComputerDraft: (draft: boolean) => void;
+  /** A search the Settings pane is to show: the pane takes it as its
+   *  query, focuses its search field and clears this, whether it was
+   *  open already or opens for it. */
+  settingsSearch: string | null;
+  setSettingsSearch: (query: string | null) => void;
   togglePalette: () => void;
   /** Opens the palette on one of its steps. */
   openPalette: (step: string) => void;
@@ -118,6 +123,8 @@ export const useUiStore = create<UiStore>((set) => ({
     set({ where, paletteOpen: true, paletteStep: where.first, notificationsOpen: false, activityPane: null }),
   computerDraft: false,
   setComputerDraft: (computerDraft) => set({ computerDraft }),
+  settingsSearch: null,
+  setSettingsSearch: (settingsSearch) => set({ settingsSearch }),
   togglePalette: () =>
     set((s) => ({ paletteOpen: !s.paletteOpen, paletteStep: null, notificationsOpen: false, where: null })),
   openPalette: (step) =>

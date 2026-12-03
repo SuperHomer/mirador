@@ -6773,6 +6773,41 @@ button.tb-line-row:hover {
   padding: 4px 0 12px;
 }
 
+/* The search, above the groups: it stays when the list scrolls. */
+.settings-search-bar {
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--surface);
+}
+
+.settings-search {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 3px 8px;
+  border: 1px solid var(--surface);
+  border-radius: 5px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12px;
+  outline: none;
+}
+
+.settings-search:focus {
+  border-color: var(--accent);
+}
+
+.settings-none {
+  padding: 12px 16px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+/* A word of the search, where it is in a key or a description. */
+.settings-match {
+  background: color-mix(in srgb, var(--accent) 30%, transparent);
+  color: inherit;
+  border-radius: 2px;
+}
+
 .settings-row {
   display: flex;
   align-items: center;
@@ -6876,7 +6911,7 @@ button.tb-line-row:hover {
   padding: 2px 4px;
 }
 
-.settings-input[type="number"] {
+.settings-input.number {
   width: 100px;
 }
 
