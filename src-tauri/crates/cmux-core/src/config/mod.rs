@@ -675,14 +675,21 @@ pub fn resolve(cfg: &Config) -> ResolvedConfig {
 /// against #1e1e1e (WCAG contrast; 3:1 is the floor for large text).
 pub const AGENT_MESSAGE_COLOR: &str = "#8b5cf6";
 
-/// `agentMessageColor` as the page uses it: a hex color, lowercased, or
-/// `None` when turned off; unset or anything else is the default.
+/// `agentMessageColor` as the page uses it: `#rrggbb`, lowercased, the
+/// one form xterm takes for a decoration's color (`#rgb` is spelled out),
+/// or `None` when turned off; unset or anything else is the default.
 fn agent_message_color(value: Option<&serde_json::Value>) -> Option<String> {
     use serde_json::Value;
     match value {
         Some(Value::Bool(false)) => None,
         Some(Value::String(s)) if s.trim() == "none" => None,
-        Some(Value::String(s)) if is_hex_color(s.trim()) => Some(s.trim().to_lowercase()),
+        Some(Value::String(s)) if is_hex_color(s.trim()) => {
+            let hex = s.trim()[1..].to_lowercase();
+            Some(match hex.len() {
+                3 => hex.chars().fold("#".to_string(), |out, c| format!("{out}{c}{c}")),
+                _ => format!("#{hex}"),
+            })
+        }
         _ => Some(AGENT_MESSAGE_COLOR.into()),
     }
 }
@@ -1117,7 +1124,7 @@ mod tests {
         let violet = Some("#8b5cf6".to_string());
         assert_eq!(resolve(&Config::default()).agent_message_color, violet);
         assert_eq!(color("\"#E0700B\""), Some("#e0700b".into()));
-        assert_eq!(color("\"#0af\""), Some("#0af".into()));
+        assert_eq!(color("\"#0af\""), Some("#00aaff".into()));
         assert_eq!(color("\"none\""), None);
         assert_eq!(color("false"), None);
         // A value it does not take is the default, not a failed file.

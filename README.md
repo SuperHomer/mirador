@@ -880,6 +880,17 @@ hooks: Claude Code's, Pi's and OpenCode's from `mira hooks setup`, and a
 Codex's through the `notify` every Codex Mirador starts is given (setup
 puts it in Codex's config for one you start yourself).
 
+A message an agent received this way is drawn in its own color in that
+agent's pane, header and text, so it stands apart from your own prompts:
+`agentMessageColor` in `mirador.json`, a hex color (violet, `#8b5cf6`, by
+default), or `"none"` to leave messages as the agent draws them. It is
+found on the screen, so a message with a blank line in it is colored up
+to that line.
+
+```json
+{ "agentMessageColor": "#e0700b" }
+```
+
 `team restart` types a member's command back into its pane when its shell
 is idle — never into a shell running something else, which it reports as
 `busy` — and opens a new pane beside a teammate for one whose pane was

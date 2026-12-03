@@ -17,6 +17,7 @@ permissions = [
   "allow-set-tab-color",
   "allow-open-in-editor",
   "allow-terminal-path-links",
+  "allow-terminal-message-rows",
   "allow-reveal-terminal-path",
   "allow-set-menu-actions",
   "allow-move-tab",

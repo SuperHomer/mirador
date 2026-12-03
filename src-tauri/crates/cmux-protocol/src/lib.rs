@@ -2542,8 +2542,8 @@ pub struct ResolvedConfig {
     pub focus_rail_width: Option<u32>,
     pub focus_rail_position: RailPosition,
     /// The color of messages agents send each other with `mira agent
-    /// send`, in the receiving agent's pane, as `#rgb` or `#rrggbb`; `None`
-    /// to leave them as the agent draws them.
+    /// send`, in the receiving agent's pane, as `#rrggbb`; `None` to leave
+    /// them as the agent draws them.
     pub agent_message_color: Option<String>,
 }
 
@@ -2807,6 +2807,15 @@ pub struct TerminalRow {
 pub struct TerminalRowPos {
     pub row: usize,
     pub col: usize,
+}
+
+/// Part of a message an agent received through `mira agent send`, in one
+/// of the rows sent: chars `start..end` of row `row`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TerminalMessageSpan {
+    pub row: usize,
+    pub start: usize,
+    pub end: usize,
 }
 
 /// A path in a terminal's output that exists on this computer: the first
