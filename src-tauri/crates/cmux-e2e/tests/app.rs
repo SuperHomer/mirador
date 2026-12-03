@@ -250,6 +250,12 @@ fn only_claude_exiting_forgets_its_session() {
         assert_eq!(sent["ok"], true, "{sent}");
     };
     let session = hooked(&sb, 1);
+    // One turn first, as Claude Code writes a conversation's transcript only
+    // with its first message: a session with none is gone, and its restore
+    // starts a new conversation instead of resuming it.
+    sb.type_into(&pane, "hello\r");
+    let transcript = sb.home.join(".claude/projects/fake").join(format!("{session}.jsonl"));
+    sb.wait_for("the first turn's transcript", LONG, || transcript.is_file().then_some(()));
 
     end(&sb, "clear", 1);
     end(&sb, "resume", 2);
