@@ -158,8 +158,9 @@ fn poll(app: AppHandle, pane: String, bridge: Arc<Bridge>) {
             let say = match decision {
                 Decision::Paired(_) => Some(format!("Connected to {}", label(state, &pane))),
                 Decision::Input(text) => match crate::handoff::send(&app, &pane, &text, None, false, None, None) {
-                    Ok((_, Some(queued))) => Some(format!("(queued: {})", queued.why)),
-                    Ok((_, None)) => None,
+                    Ok((_, crate::handoff::Sent::Queued(queued))) => Some(format!("(queued: {})", queued.why)),
+                    // Nothing for one seen to go; why, for one that was not.
+                    Ok((_, crate::handoff::Sent::Typed(typed))) => typed.note(),
                     Err(e) => Some(e),
                 },
                 Decision::Ignore => None,
