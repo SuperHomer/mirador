@@ -1495,17 +1495,32 @@ export const zoomPane = (paneId: string, zoom: boolean | null = null) =>
 /** Opens the pane's directory in `externalEditor`; refused for a pane on
  *  a remote computer, or whose directory is not known yet. */
 export const openInEditor = (paneId: string) => invoke<void>("open_in_editor", { paneId });
-/** A path in a line of a terminal's output that exists on this computer;
- *  `start`/`end` count chars (code points), `end` exclusive. */
+/** A row of a terminal's buffer: its text with trailing blanks trimmed,
+ *  whether xterm wrapped the row before onto it, and the blank cells
+ *  between its text and the right edge. */
+export interface TerminalRow {
+  text: string;
+  wrapped: boolean;
+  gap: number;
+}
+/** A char of one of the rows sent: `col` counts chars (code points). */
+export interface TerminalRowPos {
+  row: number;
+  col: number;
+}
+/** A path in a terminal's output that exists on this computer, from
+ *  `start` to `last` included, maybe over several rows; `text` is the
+ *  word as printed, its rows joined. */
 export interface TerminalPathLink {
-  start: number;
-  end: number;
+  start: TerminalRowPos;
+  last: TerminalRowPos;
+  text: string;
   path: string;
 }
-/** The paths in `line` of a terminal pane's output that exist; none for a
- *  pane on a remote computer. `terminal_path_links`. */
-export const terminalPathLinks = (paneId: string, line: string) =>
-  invoke<TerminalPathLink[]>("terminal_path_links", { paneId, line });
+/** The paths in `rows` of a terminal pane's output that exist; none for a
+ *  pane on a remote computer, refused past 64 rows. `terminal_path_links`. */
+export const terminalPathLinks = (paneId: string, rows: TerminalRow[]) =>
+  invoke<TerminalPathLink[]>("terminal_path_links", { paneId, rows });
 /** Shows the path a terminal pane printed as `text` (the word as seen, or
  *  a `file://` URI) in Finder/Explorer; Rust resolves it again and only
  *  reveals a file, never opens it. `reveal_terminal_path`. */

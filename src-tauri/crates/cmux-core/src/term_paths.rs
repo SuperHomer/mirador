@@ -1,4 +1,4 @@
-//! The paths in a line of terminal output that a click can show: `ls`'s
+//! The paths in terminal output that a click can show: `ls`'s
 //! bare names, a compiler's `src/main.rs:42:7`, `~/notes`, `C:\x\y.rs`,
 //! `file:///…`. Only one that exists on this computer is a link.
 //!
@@ -14,15 +14,6 @@ pub struct Candidate {
     pub start: usize,
     pub end: usize,
     pub text: String,
-}
-
-/// A candidate that names something that exists: where it is in the line,
-/// and the path it names.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Link {
-    pub start: usize,
-    pub end: usize,
-    pub path: String,
 }
 
 /// What a click on a link does.
@@ -167,17 +158,6 @@ pub fn resolve(text: &str, cwd: Option<&Path>, home: Option<&Path>) -> Option<Pa
     let path: PathBuf = joined.components().collect();
     std::fs::metadata(&path).ok()?;
     Some(path)
-}
-
-/// The candidates of `line` that exist.
-pub fn links_in_line(line: &str, cwd: Option<&Path>, home: Option<&Path>) -> Vec<Link> {
-    find_in_line(line)
-        .into_iter()
-        .filter_map(|c| {
-            let path = resolve(&c.text, cwd, home)?;
-            Some(Link { start: c.start, end: c.end, path: path.to_string_lossy().into_owned() })
-        })
-        .collect()
 }
 
 /// A row of the terminal, as the page reads it.
@@ -494,10 +474,15 @@ mod tests {
     fn links_are_the_candidates_that_exist() {
         let root = fixture("links");
         let work = root.join("work");
-        let links = links_in_line("error: src/main.rs:3:1 and nope.rs", Some(&work), None);
+        let links = links_in_rows(&[row("error: src/main.rs:3:1 and nope.rs", false, 0)], Some(&work), None);
         assert_eq!(
             links,
-            [Link { start: 7, end: 22, path: work.join("src").join("main.rs").to_string_lossy().into_owned() }]
+            [RowLink {
+                start: at(0, 7),
+                last: at(0, 21),
+                text: "src/main.rs:3:1".into(),
+                path: work.join("src").join("main.rs").to_string_lossy().into_owned()
+            }]
         );
         let _ = std::fs::remove_dir_all(&root);
     }
