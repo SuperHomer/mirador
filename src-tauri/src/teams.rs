@@ -8,7 +8,7 @@ use tauri::{AppHandle, State};
 use cmux_protocol::{RoleSource, SeatState, SplitDir, TeamInfo, TeamMemberInfo, TeamRemote, TeamRun, TeamSeat};
 
 use crate::commands::{
-    emit_workspace, kill_panes, mark_launched, mark_remote_launched, prepare_launch, reach_remote, refuse_on_remote, send_remote_launch,
+    emit_workspace, kill_panes, mark_launched, mark_remote_launched, prepare_launch, reach_remote, send_remote_launch,
     start_remote_agent, start_remote_launched,
 };
 use crate::AppState;
@@ -98,7 +98,7 @@ pub fn start_team_from(
     let seats = cmux_core::teams::seats(def);
     if remote.is_some() {
         for seat in &seats {
-            refuse_on_remote(&catalog, &seat.role).map_err(|e| format!("team `{team}`, member `{}`: {e}", seat.name))?;
+            cmux_core::roles::refuse_on_remote(&catalog, &seat.role).map_err(|e| format!("team `{team}`, member `{}`: {e}", seat.name))?;
         }
     }
     let there = remote.as_ref().map(|(host, _)| reach_remote(host)).transpose()?;
@@ -377,7 +377,7 @@ pub fn team_add_from(
     // (`start_team_from`).
     let there = match &run.remote {
         Some(remote) => {
-            refuse_on_remote(&catalog, &role).map_err(|e| format!("team `{}`: {e}", run.name))?;
+            cmux_core::roles::refuse_on_remote(&catalog, &role).map_err(|e| format!("team `{}`: {e}", run.name))?;
             Some((reach_remote(&remote.host)?, remote.dir.clone()))
         }
         None => None,

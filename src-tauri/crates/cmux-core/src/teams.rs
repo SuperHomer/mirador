@@ -75,6 +75,7 @@ pub fn parse_team(name: &str, path: &Path, source: RoleSource, text: &str) -> Re
             source,
             path: path.to_string_lossy().into_owned(),
             problem: None,
+            remote: None,
         },
         front.other.into_keys().collect(),
     ))
@@ -227,6 +228,17 @@ pub fn problem_of(team: &AgentTeam, roles: &[AgentRole], ways: &[AgentWay]) -> O
         }
     }
     None
+}
+
+/// Why a remote cannot run `team`, if it cannot: the first member whose
+/// role it cannot run, by name and role, and why
+/// ([`crate::roles::remote_cause`]).
+pub fn remote_cause(team: &AgentTeam, roles: &[AgentRole]) -> Option<String> {
+    seats(team).into_iter().find_map(|seat| {
+        let role = roles.iter().find(|r| r.name == seat.role)?;
+        let cause = crate::roles::remote_cause(role)?;
+        Some(format!("{} ({}) {cause}", seat.name, seat.role))
+    })
 }
 
 /// What a member is told about its team, after its role's own prompt: the

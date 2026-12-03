@@ -124,6 +124,8 @@ export interface AgentTeam {
   source: RoleSource;
   path: string;
   problem: string | null;
+  /** Why it can only run on this computer: a member a remote cannot run yet. */
+  remote: string | null;
 }
 
 export interface AgentPane {
@@ -691,6 +693,8 @@ export interface AgentRole {
   path: string | null;
   /** Why it cannot start, when it cannot. */
   problem: string | null;
+  /** Why it can only run on this computer, when a remote cannot run it. */
+  remote: string | null;
 }
 
 export interface AgentWay {

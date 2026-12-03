@@ -1702,6 +1702,10 @@ pub struct AgentRole {
     /// role you wrote — so this says what to fix.
     #[serde(skip_deserializing)]
     pub problem: Option<String>,
+    /// Why it can only run on this computer, when a remote cannot run it;
+    /// none when one can, or when it has a `problem`.
+    #[serde(skip_deserializing)]
+    pub remote: Option<String>,
 }
 
 /// A role's permission rules: what it may do without asking, and what it
@@ -1742,6 +1746,10 @@ pub struct AgentTeam {
     pub path: String,
     /// Why it cannot start, when it cannot.
     pub problem: Option<String>,
+    /// Why it can only run on this computer, when a remote cannot run one
+    /// of its members; none when one can, or when it has a `problem`.
+    #[serde(default)]
+    pub remote: Option<String>,
 }
 
 /// One line of a team's `members`: a role, how many of it, and what to

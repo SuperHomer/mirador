@@ -2506,11 +2506,11 @@ pub fn start_places(
     let can_run_there = if let Some(team) = team {
         let catalog = cmux_core::roles::catalog(crate::teams::cwd_of(&state, Some(&source)).as_deref().map(std::path::Path::new));
         catalog.teams.iter().find(|t| t.name == team).is_some_and(|def| {
-            cmux_core::teams::seats(def).iter().all(|seat| refuse_on_remote(&catalog, &seat.role).is_ok())
+            cmux_core::teams::seats(def).iter().all(|seat| cmux_core::roles::refuse_on_remote(&catalog, &seat.role).is_ok())
         })
     } else if let Some(role) = role.as_deref() {
         let catalog = cmux_core::roles::catalog(crate::teams::cwd_of(&state, Some(&source)).as_deref().map(std::path::Path::new));
-        !joins_team(&state, role, &source, false) && refuse_on_remote(&catalog, role).is_ok()
+        !joins_team(&state, role, &source, false) && cmux_core::roles::refuse_on_remote(&catalog, role).is_ok()
     } else {
         cmux_core::agents::plain_harness(harness)? == cmux_protocol::Harness::Claude
     };
@@ -2680,7 +2680,7 @@ fn open_remote_agent(
     }
     let catalog = cmux_core::roles::catalog(cwd.map(std::path::Path::new));
     if let Some(name) = role.map(str::trim).filter(|r| !r.is_empty()) {
-        refuse_on_remote(&catalog, name)?;
+        cmux_core::roles::refuse_on_remote(&catalog, name)?;
     }
     let remote = reach_remote(host)?;
     let launch = prepare_launch(role, cmux_protocol::Harness::Claude, Some(&catalog), cwd, &[], None, task.as_deref(), None)?;
@@ -2708,22 +2708,6 @@ fn open_remote_agent(
         crate::tasks::given(&app, cmux_protocol::TaskSource::AgentNew, from, &pane, task, None, title);
     }
     Ok(pane)
-}
-
-/// Refuses `role` (from `catalog`) for a remote, before anything opens or
-/// touches it: no harness but Claude Code is done there yet, nor a role
-/// that keeps only some skills or plugins — listing them runs Claude Code
-/// here, which says nothing of the remote's.
-pub(crate) fn refuse_on_remote(catalog: &cmux_protocol::RoleCatalog, role: &str) -> Result<(), String> {
-    let (r, _) = cmux_core::roles::role_layers(catalog, role)?;
-    if r.harness != cmux_protocol::Harness::Claude {
-        let harness = r.harness.label();
-        return Err(format!("role `{role}` runs {harness}: {harness} on a remote is not done yet"));
-    }
-    if cmux_core::role_limits::needs_inventory(&r) {
-        return Err(format!("role `{role}`: a role that limits skills or plugins is not done on a remote yet"));
-    }
-    Ok(())
 }
 
 /// A remote computer, reached for agents: its home, where their files go;
