@@ -574,18 +574,13 @@ pub fn install_on_path(mira: &Path) -> Result<Vec<String>, String> {
     ])
 }
 
-#[cfg(windows)]
-pub fn install_on_path(mira: &Path) -> Result<Vec<String>, String> {
-    let dir = mira
-        .parent()
-        .ok_or("could not determine the install directory")?
-        .to_string_lossy()
-        .into_owned();
-
-    // Read/modify/write the *user* PATH through PowerShell: `setx` truncates
-    // at 1024 characters, which would quietly destroy a long PATH.
-    let script = format!(
-        "$dir = '{}'; \
+/// The PowerShell that adds `dir` to the *user* PATH, saying `already` or
+/// `added`. Read/modify/write through PowerShell: `setx` truncates at 1024
+/// characters, which would quietly destroy a long PATH.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn add_to_path_script(dir: &str) -> String {
+    format!(
+        "$dir = {}; \
          $path = [Environment]::GetEnvironmentVariable('Path', 'User'); \
          if ($null -eq $path) {{ $path = '' }} \
          if (($path -split ';') -contains $dir) {{ 'already' }} \
@@ -593,10 +588,19 @@ pub fn install_on_path(mira: &Path) -> Result<Vec<String>, String> {
            $new = if ($path.TrimEnd(';')) {{ $path.TrimEnd(';') + ';' + $dir }} else {{ $dir }}; \
            [Environment]::SetEnvironmentVariable('Path', $new, 'User'); 'added' \
          }}",
-        dir.replace('\'', "''")
-    );
+        crate::pty::shell::quote_for(crate::pty::shell::Kind::PowerShell, dir)
+    )
+}
+
+#[cfg(windows)]
+pub fn install_on_path(mira: &Path) -> Result<Vec<String>, String> {
+    let dir = mira
+        .parent()
+        .ok_or("could not determine the install directory")?
+        .to_string_lossy()
+        .into_owned();
     let output = crate::proc::command("powershell.exe")
-        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &script])
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &add_to_path_script(&dir)])
         .output()
         .map_err(|e| format!("could not update PATH: {e}"))?;
     if !output.status.success() {
@@ -702,6 +706,15 @@ mod tests {
         assert_eq!(String::from_utf8(out.stdout).unwrap(), THEIR_LINE);
         assert_eq!(sh_unquote(&quoted).as_deref(), Some(THEIR_LINE));
         assert_eq!(sh_unquote("'a'b'"), None, "not one of ours");
+    }
+
+    /// The install directory reaches PowerShell as one string: a home
+    /// named with a curly quote (O’Brien) ended the old one there.
+    #[test]
+    fn the_install_directory_stays_one_string_in_the_path_script() {
+        let q = '\u{2019}';
+        let script = add_to_path_script(&format!(r"C:\Users\O{q}Brien\AppData\Local\Mirador"));
+        assert!(script.starts_with(&format!(r"$dir = 'C:\Users\O{q}{q}Brien\AppData\Local\Mirador'; ")), "{script}");
     }
 
     #[test]

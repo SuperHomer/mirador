@@ -19,7 +19,7 @@ use portable_pty::CommandBuilder;
 
 /// How a shell wants a one-off command line handed to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     /// `sh`, `bash`, `zsh`, `fish`, … — POSIX `-lc <cmd>`.
     Posix,
     /// `pwsh` / `powershell` — `-Command <cmd>`.
@@ -149,7 +149,7 @@ pub fn interactive(cwd: Option<&str>) -> CommandBuilder {
             if let Some(script) = shell_integration_script() {
                 cmd.arg("-NoExit");
                 cmd.arg("-Command");
-                cmd.arg(format!(". '{}'", script.replace('\'', "''")));
+                cmd.arg(format!(". {}", quote_for(Kind::PowerShell, &script)));
             }
         }
     }
@@ -491,15 +491,29 @@ fn substitutes(program: &str) -> bool {
     matches!(stem(program).as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish")
 }
 
-fn quote_for(kind: Kind, arg: &str) -> String {
+/// `arg` as one word for a `kind` shell, whatever it holds.
+pub(crate) fn quote_for(kind: Kind, arg: &str) -> String {
     match kind {
         // Inside single quotes nothing is special but the quote itself,
         // which closes, is escaped bare, and reopens. fish reads `\'`
         // outside quotes the same way; it does also unescape `\\` inside
         // them, so there a doubled backslash arrives as one.
         Kind::Posix => format!("'{}'", arg.replace('\'', r"'\''")),
-        // PowerShell's single-quoted strings are verbatim; a quote doubles.
-        Kind::PowerShell => format!("'{}'", arg.replace('\'', "''")),
+        // PowerShell's single-quoted strings are verbatim, but it ends one
+        // on any of `'` ‘ ’ ‚ ‛, not on `'` alone: doubling only `'` let a
+        // value holding a ’ close the string and run what followed. Each
+        // of them doubled stands for itself.
+        Kind::PowerShell => {
+            let mut quoted = String::from("'");
+            for c in arg.chars() {
+                if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+                    quoted.push(c);
+                }
+                quoted.push(c);
+            }
+            quoted.push('\'');
+            quoted
+        }
         // cmd has no escape inside double quotes, so a double quote cannot
         // be carried at all; it becomes a single one rather than ending the
         // argument early.
@@ -697,5 +711,50 @@ mod tests {
         assert_eq!(say_first_for(Kind::Posix, text), "echo 'Not found, starting anew.'; ");
         assert_eq!(say_first_for(Kind::PowerShell, text), "echo 'Not found, starting anew.'; ");
         assert_eq!(say_first_for(Kind::Cmd, text), "echo Not found, starting anew. & ");
+    }
+
+    /// PowerShell ends a single-quoted string on the curly single quotes
+    /// as well as on `'`; doubled, each stands for itself.
+    #[test]
+    fn powershell_doubles_the_curly_single_quotes_too() {
+        for q in ['\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'] {
+            assert_eq!(quote_for(Kind::PowerShell, &format!("it{q}s")), format!("'it{q}{q}s'"), "U+{:04X}", u32::from(q));
+        }
+    }
+
+    /// What PowerShell itself makes of a quoted value: a quote that would
+    /// end the string, with a command after it, comes back as text and the
+    /// command never runs. In PowerShell 7 and in Windows PowerShell 5.1,
+    /// whichever are installed.
+    #[cfg(windows)]
+    #[test]
+    fn powershell_reads_a_quoted_value_back_unchanged() {
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let windows_powershell = PathBuf::from(system_root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let shells: Vec<PathBuf> = find_program("pwsh.exe")
+            .into_iter()
+            .chain(windows_powershell.is_file().then_some(windows_powershell))
+            .collect();
+        let mut values: Vec<String> = ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}']
+            .iter()
+            .map(|q| format!("{q}; Write-Output INJECTED; {q}"))
+            .collect();
+        values.push("it's \u{2018}a\u{2019} \u{201A}b\u{201B}; Write-Output INJECTED".into());
+        // Out as UTF-8, whatever code page the console is in: the curly
+        // quotes are not in the OEM ones.
+        let script = std::iter::once("[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)".to_string())
+            .chain(values.iter().map(|value| format!("Write-Output {}", quote_for(Kind::PowerShell, value))))
+            .collect::<Vec<_>>()
+            .join("; ");
+        for shell in shells {
+            let out = std::process::Command::new(&shell)
+                .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &script])
+                .output()
+                .unwrap();
+            let printed = String::from_utf8(out.stdout).unwrap();
+            let lines: Vec<&str> = printed.lines().collect();
+            assert!(!lines.contains(&"INJECTED"), "{} ran the command after a quote: {lines:?}", shell.display());
+            assert_eq!(lines, values, "{}: {}", shell.display(), String::from_utf8_lossy(&out.stderr));
+        }
     }
 }
