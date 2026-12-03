@@ -11,7 +11,7 @@ type Props = {
 };
 
 /** A value as the file has it: a string bare, anything else as JSON. */
-function shown(value: unknown): string {
+export function shown(value: unknown): string {
   return typeof value === "string" ? value : JSON.stringify(value);
 }
 
@@ -83,11 +83,13 @@ export function SettingsPane({ paneId, path, focused }: Props) {
 
   // A search asked from elsewhere (the palette), open already or not.
   useEffect(() => {
-    if (searchAsked === null) return;
+    // Not before the pane is focused: the palette's close hands focus to
+    // the old terminal, and a field in a hidden tab cannot take it.
+    if (searchAsked === null || !focused) return;
     useUiStore.getState().setSettingsSearch(null);
     setQuery(searchAsked);
     search.current?.focus();
-  }, [searchAsked]);
+  }, [searchAsked, focused]);
 
   const groups = [...new Set(rows.map((r) => r.group))];
 
@@ -192,7 +194,7 @@ function Setting({ row, path, query }: { row: SettingRow; path: string; query: s
 }
 
 /** The option a choice shows chosen: the file's, or unset the default's. */
-function chosen(row: SettingRow) {
+export function chosen(row: SettingRow) {
   if (row.kind.kind !== "choice") return undefined;
   return row.kind.options.find((o) => (row.set ? o.value === row.value : String(o.value) === row.default));
 }

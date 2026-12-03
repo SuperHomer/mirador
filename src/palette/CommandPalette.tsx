@@ -19,13 +19,18 @@ import {
   setActiveTab,
   StartPlace,
   remoteDirs,
+  SettingRow,
+  settingsView,
+  setConfigText,
+  setConfigValue,
 } from "../bindings";
 import { acceleratorsByAction, formatAccel } from "../keymap/accelerator";
-import { ActionGroup, actions, openComputersPane } from "../keymap/actions";
+import { ActionGroup, actions, openComputersPane, openSettingsSearch } from "../keymap/actions";
 import { useConfigStore } from "../state/configStore";
 import { reportFailure, useUiStore } from "../state/uiStore";
 import { useWorkspaceStore, activeTab } from "../state/workspaceStore";
 import { startHere } from "../agents/startHere";
+import { chosen as chosenOption, shown } from "../settings/SettingsPane";
 
 interface Entry {
   id: string;
@@ -140,6 +145,15 @@ function fuzzyScore(query: string, text: string): number | null {
   return qi === q.length ? score : null;
 }
 
+/** What choosing a setting from the top does, by its kind. */
+const SETTING_HINTS: Record<SettingRow["kind"]["kind"], string> = {
+  bool: "toggle",
+  choice: "pick a value ›",
+  number: "type a value ›",
+  text: "type a value ›",
+  readOnly: "in the Settings pane",
+};
+
 /** What a team is, for its row: its members, and where it comes from. */
 const teamHint = (t: AgentTeam) =>
   t.problem
@@ -174,8 +188,59 @@ export function CommandPalette() {
   // The step open, if any: its entries replace the top level.
   const [stepId, setStepId] = useState<string | null>(null);
 
+  // The settings the query finds, as Rust's matcher finds them for the
+  // Settings pane (`settingsView`), so one is found in both or neither.
+  // Read for each query, the latest reply shown; each row carries the
+  // value the file has now, for its title and its step.
+  const [foundSettings, setFoundSettings] = useState<SettingRow[]>([]);
+  const settingsRead = useRef(0);
+  useEffect(() => {
+    const n = ++settingsRead.current;
+    if (!open || stepId || !query.trim()) return setFoundSettings([]);
+    // A mirador.json that does not parse finds none here; the Settings
+    // pane says why.
+    settingsView(query).then(
+      (rows) => n === settingsRead.current && setFoundSettings(rows),
+      () => n === settingsRead.current && setFoundSettings([]),
+    );
+  }, [open, stepId, query]);
+  // The setting a step edits, and why the last value typed for it was
+  // refused, until the query changes.
+  const [setting, setSetting] = useState<SettingRow | null>(null);
+  const [refused, setRefused] = useState<string | null>(null);
+  useEffect(() => setRefused(null), [query]);
+
   const focusedPane = () =>
     activeTab(useWorkspaceStore.getState().snapshot)?.focusedPane ?? null;
+
+  // A setting at the top: "Settings: Font size: 13". A bool flips at
+  // once; a choice, a number or text opens a step of its own; what the
+  // palette cannot edit opens the Settings pane on it.
+  const settingEntry = (s: SettingRow): Entry => {
+    const kind = s.kind.kind;
+    const openStep = () => {
+      setSetting(s);
+      setRefused(null);
+      setStepId("setting");
+      setQuery(kind === "choice" || !s.set ? "" : shown(s.value));
+    };
+    return {
+      id: `setting:${s.key}`,
+      // A read-only value is a whole object or list: no title holds it.
+      title: kind === "readOnly" ? `Settings: ${s.label}` : `Settings: ${s.label}: ${s.set ? shown(s.value) : s.default}`,
+      hint: SETTING_HINTS[kind],
+      keepOpen: kind === "choice" || kind === "number" || kind === "text",
+      run:
+        kind === "bool"
+          ? () => {
+              const on = s.set ? s.value === true : s.default === "true";
+              void setConfigValue(s.key, !on).catch((e) => reportFailure(s.label, e));
+            }
+          : kind === "readOnly"
+            ? () => openSettingsSearch(s.key)
+            : openStep,
+    };
+  };
 
   const { entries, steps } = useMemo(() => {
     // Shown so the palette teaches its own shortcuts: the keys a command
@@ -470,8 +535,80 @@ export function CommandPalette() {
       ],
     };
   }, [pending, chosen, pathCrumb, query, listed, listKey, begun]);
+  // A choice's values, the one in effect marked, each written as it is
+  // picked; and back to the default when the file sets it.
+  const reset = (s: SettingRow) =>
+    s.set
+      ? [
+          {
+            id: "setting:reset",
+            title: `Reset to default (${s.default})`,
+            run: () => void setConfigValue(s.key, null).catch((e) => reportFailure(s.label, e)),
+          },
+        ]
+      : [];
+  const choiceStep = useMemo<Step | null>(() => {
+    const kind = setting?.kind;
+    if (!setting || kind?.kind !== "choice") return null;
+    const s = setting;
+    const current = chosenOption(s);
+    return {
+      id: "setting",
+      title: s.label,
+      hint: "",
+      group: "app",
+      crumb: s.label,
+      placeholder: "Search values…",
+      empty: "No matching value",
+      entries: [
+        ...kind.options.map((o, i) => ({
+          id: `setting:option:${i}`,
+          title: String(o.value),
+          // An unavailable value can still be picked, as in the pane: the
+          // file may be shared with a machine where it does something.
+          hint: o === current ? "current" : o.available ? undefined : (o.note ?? undefined),
+          run: () => void setConfigValue(s.key, o.value).catch((e) => reportFailure(s.label, e)),
+        })),
+        ...reset(s),
+      ],
+    };
+  }, [setting]);
+  // A number or text, typed: the query is the value, read as the key's
+  // kind in Rust (`setConfigText`), as the Settings pane's field is. The
+  // palette stays open until it is written, and says why when it is not.
+  const typedSettingStep = useMemo<Step | null>(() => {
+    if (setting?.kind.kind !== "number" && setting?.kind.kind !== "text") return null;
+    const s = setting;
+    return {
+      id: "setting",
+      title: s.label,
+      hint: "",
+      group: "app",
+      crumb: s.label,
+      placeholder: `default: ${s.default}`,
+      empty: "",
+      unranked: true,
+      entries: [
+        {
+          id: "setting:set",
+          title: query.trim() ? `Set to ${query}` : `Reset to default (${s.default})`,
+          hint: refused ?? undefined,
+          keepOpen: true,
+          run: () => {
+            const typed = query;
+            setConfigText(s.key, typed).then(close, (e: unknown) => {
+              // Said only while the query is the one refused.
+              if (inputRef.current?.value === typed) setRefused(String(e));
+            });
+          },
+        },
+      ],
+    };
+  }, [setting, query, refused, close]);
   const step =
-    stepId === "where"
+    stepId === "setting"
+      ? (choiceStep ?? typedSettingStep)
+      : stepId === "where"
       ? whereStep
       : stepId === "path"
         ? pathStep
@@ -528,8 +665,14 @@ export function CommandPalette() {
         entry: { ...e, id: `deep:${e.id}`, title: `${st.crumb} › ${e.title}` },
       })),
     );
-    return [{ label: null, rows: [...top, ...deep] }];
-  }, [entries, steps, step, query, recent]);
+    // Then the settings it finds, in the Settings pane's order: Rust's
+    // matcher, not this one, so the two lists agree.
+    const settingRows: Row[] = foundSettings.map((s) => ({
+      kind: "entry" as const,
+      entry: settingEntry(s),
+    }));
+    return [{ label: null, rows: [...top, ...deep, ...settingRows] }];
+  }, [entries, steps, step, query, recent, foundSettings]);
   // The rows in the order shown, which the arrow keys walk.
   const filtered = useMemo(() => sections.flatMap((sec) => sec.rows), [sections]);
   const found = filtered.findIndex((r) => rowId(r) === selectedId);
@@ -571,6 +714,7 @@ export function CommandPalette() {
     } else {
       setChoice(null);
       setListed(new Map());
+      setSetting(null);
       // Hand focus back to the focused terminal.
       const textarea = document.querySelector<HTMLTextAreaElement>(
         ".pane.focused textarea",
@@ -632,7 +776,9 @@ export function CommandPalette() {
     }
     // Where's and Path's rows are a choice for one start, not commands to
     // run again.
-    if (!["where", "path", "path-typed"].includes(step?.id ?? "")) rememberRecent(row.entry.id.replace(/^deep:/, ""));
+    // Nor is a setting's new value: the next time, its value differs.
+    const once = ["where", "path", "path-typed", "setting"].includes(step?.id ?? "") || row.entry.id.startsWith("setting:");
+    if (!once) rememberRecent(row.entry.id.replace(/^deep:/, ""));
     close();
     row.entry.run();
   };
