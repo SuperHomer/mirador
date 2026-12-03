@@ -1478,6 +1478,10 @@ export interface StartPlaces {
   here: string | null;
   computers: StartWhere[];
   paneRemote: StartWhere | null;
+  /** Why no remote can run this start: the places are listed, not picked. */
+  unavailable: string | null;
+  /** Why mirador.json cannot be read: no computers are listed then. */
+  configProblem: string | null;
 }
 /** Where the person chose that a start runs (`StartPlace`). Never a host:
  *  Rust reads the pane's remote from the pane, a computer from the config.

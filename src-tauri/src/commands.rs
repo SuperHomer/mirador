@@ -2449,6 +2449,14 @@ pub(crate) fn start_place(
     place: Option<cmux_protocol::StartPlace>,
 ) -> Result<Place, String> {
     let Some(place) = place else { return Ok(Place::Local(None)) };
+    // As `start_places_from` says: from no pane, only here. From one that
+    // is gone, nothing: the person chose from a pane that has closed.
+    if !matches!(place, cmux_protocol::StartPlace::Local { .. }) {
+        let Some(pane) = pane_id else { return Err(cmux_core::teams::STARTED_FROM_NO_PANE.into()) };
+        if !state.meta.lock().unwrap().contains_key(pane) {
+            return Err(PANE_GONE.into());
+        }
+    }
     cmux_core::teams::resolve_place(crate::settings::saved_config(), remote_of_source(state, pane_id), place)
 }
 
@@ -2460,6 +2468,10 @@ fn joins_team(state: &AppState, role: &str, source: &str, tab: bool) -> bool {
     !role.trim().is_empty() && !tab && crate::teams::team_here(state, Some(source)).is_ok()
 }
 
+/// Why nothing starts when the pane a start was chosen from has closed
+/// meanwhile.
+const PANE_GONE: &str = "the pane it was started from is gone: nothing was started";
+
 /// The remote the pane `pane_id` is on, as an agent or a team the person
 /// chose to start there from it runs: its host, in its directory there or
 /// the home. That pane only, never the focused one in its place: if it
@@ -2468,20 +2480,13 @@ fn joins_team(state: &AppState, role: &str, source: &str, tab: bool) -> bool {
 pub(crate) fn remote_of_source(state: &AppState, pane_id: Option<&str>) -> Result<(String, String), String> {
     let pane = pane_id.ok_or("started on a remote from no pane: nothing was started")?;
     let meta = state.meta.lock().unwrap();
-    let m = meta.get(pane).ok_or("the pane it was started from is gone: nothing was started")?;
+    let m = meta.get(pane).ok_or(PANE_GONE)?;
     m.start_remote().ok_or_else(|| "the pane it was started from is on no remote: nothing was started".into())
 }
 
 /// Where what the person is starting from `pane_id` — a role, a plain
-/// harness, or a team — could run besides this computer: every saved
-/// computer, and the remote that pane is on unless a saved computer is
-/// that remote, which then comes first. The palette asks "This computer,
-/// or …?" when there is any. None asks nothing, and it starts here: a role
-/// that joins its tab's team, which runs where the team does; Codex, or a
-/// role or team member a remote would refuse (`refuse_on_remote`),
-/// offered only where it can work. A mirador.json that does not parse
-/// offers no computers, rather than blocking a start that does not need
-/// the file; the pane's remote is then named by its host.
+/// harness, or a team — could run besides this computer
+/// ([`start_places_from`]).
 #[tauri::command]
 pub fn start_places(
     state: State<'_, AppState>,
@@ -2490,50 +2495,61 @@ pub fn start_places(
     harness: Option<cmux_protocol::Harness>,
     team: Option<String>,
 ) -> Result<cmux_protocol::StartPlaces, String> {
+    start_places_from(&state, pane_id, role, harness, team)
+}
+
+/// Where what the person is starting from `pane_id` could run besides
+/// this computer: every saved computer, and the remote that pane is on
+/// unless a saved computer is that remote, which then comes first
+/// ([`cmux_core::teams::start_places`]). The palette asks "This computer,
+/// or …?" when there is any. When no remote can run it — Codex, a role or
+/// team member a remote would refuse, a start from no pane — the places
+/// are listed all the same, with why (`unavailable`), for the palette to
+/// show and not offer; the start paths refuse them on their own. A role
+/// that joins its tab's team gets no places at all: it runs where the
+/// team does, so there is nothing to say. Nor on Windows, where agents on
+/// a remote are not done and offering one would only fail after the
+/// choice (`reach_remote`). A mirador.json that does not parse lists no
+/// computers and says why, rather than blocking a start that does not
+/// need the file; the pane's remote is then named by its host.
+pub(crate) fn start_places_from(
+    state: &AppState,
+    pane_id: Option<String>,
+    role: Option<String>,
+    harness: Option<cmux_protocol::Harness>,
+    team: Option<String>,
+) -> Result<cmux_protocol::StartPlaces, String> {
     // Where it runs here unless another folder is picked, as the start
     // reads it: offered whatever else is.
-    let here = crate::teams::cwd_of(&state, pane_id.as_deref());
-    let none = cmux_protocol::StartPlaces { here: here.clone(), ..Default::default() };
-    // Agents on a remote are not done on Windows: offering one would only
-    // fail after the choice (`reach_remote`).
+    let here = crate::teams::cwd_of(state, pane_id.as_deref());
     if cfg!(windows) {
-        return Ok(none);
+        return Ok(cmux_protocol::StartPlaces { here, ..Default::default() });
     }
     // The pane given, as the start will read it (`remote_of_source`):
     // never the focused one in its place.
-    let Some(source) = pane_id.filter(|p| state.meta.lock().unwrap().contains_key(p)) else { return Ok(none) };
+    let source = pane_id.filter(|p| state.meta.lock().unwrap().contains_key(p));
     let role = role.filter(|r| !r.trim().is_empty());
-    let can_run_there = if let Some(team) = team {
-        let catalog = cmux_core::roles::catalog(crate::teams::cwd_of(&state, Some(&source)).as_deref().map(std::path::Path::new));
-        catalog.teams.iter().find(|t| t.name == team).is_some_and(|def| {
-            cmux_core::teams::seats(def).iter().all(|seat| cmux_core::roles::refuse_on_remote(&catalog, &seat.role).is_ok())
-        })
-    } else if let Some(role) = role.as_deref() {
-        let catalog = cmux_core::roles::catalog(crate::teams::cwd_of(&state, Some(&source)).as_deref().map(std::path::Path::new));
-        !joins_team(&state, role, &source, false) && cmux_core::roles::refuse_on_remote(&catalog, role).is_ok()
-    } else {
-        cmux_core::agents::plain_harness(harness)? == cmux_protocol::Harness::Claude
-    };
-    if !can_run_there {
-        return Ok(none);
-    }
-    let cfg = crate::settings::saved_config().unwrap_or_default();
-    let place = |label: String, host: &str, dir: String| cmux_protocol::StartWhere { label, host: cmux_core::ssh::display_host(host), dir };
-    let mut computers: Vec<_> =
-        cmux_core::config::computers_in(&cfg).into_iter().map(|c| place(c.name, &c.host, c.dir)).collect();
-    let mut pane_remote = None;
-    if let Some((host, dir)) = state.meta.lock().unwrap().get(&source).and_then(cmux_core::state::PaneMeta::start_remote) {
-        match cmux_core::config::computer_label(&cfg, &host, &dir) {
-            Some(name) => {
-                if let Some(i) = computers.iter().position(|c| c.label == name) {
-                    let here = computers.remove(i);
-                    computers.insert(0, here);
-                }
-            }
-            None => pane_remote = Some(place(cmux_core::ssh::display_host(&host), &host, dir)),
+    if let (Some(role), Some(source)) = (role.as_deref(), source.as_deref()) {
+        if joins_team(state, role, source, false) {
+            return Ok(cmux_protocol::StartPlaces { here, ..Default::default() });
         }
     }
-    Ok(cmux_protocol::StartPlaces { here, computers, pane_remote })
+    let catalog = || cmux_core::roles::catalog(crate::teams::cwd_of(state, source.as_deref()).as_deref().map(std::path::Path::new));
+    let unavailable = if source.is_none() {
+        Some(cmux_core::teams::STARTED_FROM_NO_PANE.to_string())
+    } else if let Some(team) = team {
+        let catalog = catalog();
+        match catalog.teams.iter().find(|t| t.name == team) {
+            None => Some(format!("no team `{team}`")),
+            Some(def) => def.problem.as_ref().map(|p| format!("team `{team}`: {p}")).or_else(|| def.remote.clone()),
+        }
+    } else if let Some(role) = role.as_deref() {
+        cmux_core::roles::refuse_on_remote(&catalog(), role).err()
+    } else {
+        cmux_core::agents::refuse_plain_on_remote(cmux_core::agents::plain_harness(harness)?).err()
+    };
+    let pane_remote = source.and_then(|s| state.meta.lock().unwrap().get(&s).and_then(cmux_core::state::PaneMeta::start_remote));
+    Ok(cmux_core::teams::start_places(crate::settings::saved_config(), pane_remote, here, unavailable))
 }
 
 /// The directories on the remote `place` stands for that complete what
@@ -2617,9 +2633,7 @@ pub fn open_agent_from(
         None => crate::teams::cwd_of(&state, Some(&source)),
     };
     if let Some((host, dir)) = remote {
-        if plain != cmux_protocol::Harness::Claude {
-            return Err(format!("{} on a remote is not done yet: start Claude Code there", plain.label()));
-        }
+        cmux_core::agents::refuse_plain_on_remote(plain)?;
         return open_remote_agent(app, state, &host, &dir, role.as_deref(), cwd.as_deref(), task, &source, tab, title, from);
     }
     let launch = prepare_launch(role.as_deref(), plain, None, cwd.as_deref(), &[], None, task.as_deref(), None)?;

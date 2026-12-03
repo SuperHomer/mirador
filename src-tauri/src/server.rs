@@ -551,6 +551,9 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
             let tab = crate::teams::start_team_from(app.clone(), app.state(), team, task, pane_id, title, from, remote, cwd)?;
             Ok(json!({ "tabId": tab }))
         }
+        Request::StartPlaces { pane_id, role, harness, team } => {
+            Ok(json!(crate::commands::start_places_from(&state, pane_id, role, harness, team)?))
+        }
         Request::TeamList => Ok(json!({ "teams": crate::teams::team_list(&state) })),
         Request::TeamCost { team, pane_id } => Ok(json!({ "weight": crate::teams::team_cost(app.state(), team, pane_id)? })),
         Request::TeamExport { team, pane_id } => Ok(json!({ "bundle": crate::teams::team_export(&state, &team, pane_id)? })),

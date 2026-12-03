@@ -503,6 +503,15 @@ pub fn plain_harness(harness: Option<Harness>) -> Result<Harness, String> {
     }
 }
 
+/// Refuses `plain`, a harness started without a role, for a remote: only
+/// Claude Code is done there yet.
+pub fn refuse_plain_on_remote(plain: Harness) -> Result<(), String> {
+    if plain == Harness::Claude {
+        return Ok(());
+    }
+    Err(format!("{} on a remote is not done yet: start Claude Code there", plain.label()))
+}
+
 /// The command line that starts an agent in a shell pane: Claude Code, or
 /// the role's harness, with the role's model and prompt, and the task as
 /// its first message; without a role, `plain` ([`plain_harness`]). `quote`
