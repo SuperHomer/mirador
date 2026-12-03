@@ -312,6 +312,62 @@ impl PaneMeta {
         self.agent_config_dir.as_deref().filter(|_| self.remote_host.is_none())
     }
 
+    /// Moves the pane's `cwd` to the folder its Claude Code conversation
+    /// was started in, so the shell a restore starts there and the
+    /// `claude --resume` it types runs where Claude Code keeps that
+    /// conversation: under the project of the folder it was started in,
+    /// and nowhere else. The saved `cwd` cannot be trusted for it: an old
+    /// poller left `C:\WINDOWS` there, and an agent's hooks the folder it
+    /// had `cd`'d into, so the resume asked to trust a folder nobody chose
+    /// and found no conversation. The transcript says where: the hooks
+    /// report its path (`agent_transcript`), it is kept in that project's
+    /// folder, and its first entry that maps to it records the folder
+    /// Claude was started in ([`started_in`]).
+    ///
+    /// Before the restore builds the pane's resume, which looks up its role
+    /// where the pane works. Only for a pane the restore would type a resume
+    /// into (`agents::restore_pane`: a local `claude-fg` session, not a
+    /// command pane's), whose transcript is this session's, and
+    /// not under a relative config directory (`inherited`, the
+    /// `CLAUDE_CONFIG_DIR` the pane's shell inherits, when none is
+    /// recorded), which the pane's `cwd` locates. A session whose
+    /// transcript is gone — the restore starts a new conversation then —
+    /// has nothing to read, and is not moved. A pane whose settings file is
+    /// gone is moved all the same: whether the restore then drops its
+    /// resume depends on its role, which is looked up after the move, and
+    /// a plain shell opens as well in the folder the conversation is from.
+    /// Not a held pane's, whose Claude is still running where it is: the
+    /// caller's to leave out. Any doubt leaves the `cwd` as it is. Says
+    /// whether it moved.
+    pub fn resume_where_started(&mut self, inherited: Option<&str>) -> bool {
+        let resumed = crate::agents::restore_pane(
+            self.command.as_deref(),
+            self.remote_host.is_some(),
+            self.agent_session.as_deref(),
+            crate::agents::ResumeFlags::default(),
+            None,
+            crate::agents::AUTO_RESUME,
+        );
+        let configured = self.agent_config_dir.as_deref().or(inherited.filter(|d| !d.is_empty()));
+        if resumed.startup_input.is_none() || configured.is_some_and(|d| std::path::Path::new(d).is_relative()) {
+            return false;
+        }
+        let Some(session) = self.agent_session.as_deref().and_then(|s| s.strip_prefix("claude-fg:")) else {
+            return false;
+        };
+        let Some(transcript) =
+            self.agent_transcript.as_deref().filter(|t| crate::transcript::is_transcript_of(t, session))
+        else {
+            return false;
+        };
+        let Some(folder) = started_in(transcript) else { return false };
+        if self.cwd.as_deref() == Some(folder.as_str()) {
+            return false;
+        }
+        self.cwd = Some(folder);
+        true
+    }
+
     /// Applies what the process table shows on the pane's terminal now —
     /// `running` is its agent, if any — and says whether anything a
     /// snapshot shows changed. `auto_resume` is
@@ -476,6 +532,43 @@ impl PaneMeta {
     pub fn status(&self) -> Option<cmux_protocol::AgentStatus> {
         self.agent_status.or(self.agent_session_status)
     }
+}
+
+/// How much of a transcript [`started_in`] reads: its first entries, never
+/// the whole of a conversation that may run to megabytes.
+const TRANSCRIPT_HEAD: u64 = 64 * 1024;
+
+/// The folder a Claude Code conversation was started in, from its
+/// transcript: the `cwd` of the first entry whose `cwd` is absolute and
+/// maps to the project folder the transcript is kept in
+/// ([`claude_project_folder`]). Entries before it that map elsewhere — a
+/// Git Bash `/c/...`, a folder the agent had `cd`'d into — are passed
+/// over. That first one is where Claude was started; when it is no longer
+/// a folder, None, and the pane keeps its saved one: the mapping is lossy
+/// (`a_b` and `a-b` map alike), so a later entry that maps to the same
+/// project may be a `cd`'d folder, and none is taken in its place. None
+/// too when nothing maps in the first [`TRANSCRIPT_HEAD`] bytes, or the
+/// file cannot be read. A line cut off there is not JSON and is passed
+/// over.
+fn started_in(transcript: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    use std::path::Path;
+    let project = transcript.parent()?.file_name()?.to_str()?;
+    let mut head = Vec::new();
+    std::fs::File::open(transcript).ok()?.take(TRANSCRIPT_HEAD).read_to_end(&mut head).ok()?;
+    let started = String::from_utf8_lossy(&head)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|entry| entry["cwd"].as_str().map(String::from))
+        .find(|cwd| Path::new(cwd).is_absolute() && claude_project_folder(cwd) == project)?;
+    Path::new(&started).is_dir().then_some(started)
+}
+
+/// The name Claude Code gives a folder's project under `projects`: every
+/// character but an ASCII letter or digit made `-`, so `C:\Workspace` is
+/// `C--Workspace`.
+fn claude_project_folder(folder: &str) -> String {
+    folder.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
 }
 
 #[derive(Debug)]
@@ -1554,6 +1647,250 @@ mod tests {
         assert_eq!(remote.local_config_dir(), None);
         assert_eq!(remote.agent_config_dir.as_deref(), Some(dir.as_str()), "still recorded");
         assert_eq!(PaneMeta::default().local_config_dir(), None);
+    }
+
+    /// A folder of its own for one test, made.
+    fn test_folder(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("mira-started-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The transcript of `s1`, as Claude Code keeps it: in a config
+    /// directory of its own, under the project folder it names for
+    /// `started`, its entries recording `cwds` in order after a first entry
+    /// that records none, as a summary does.
+    fn started_transcript(name: &str, started: &std::path::Path, cwds: &[&str]) -> std::path::PathBuf {
+        let project = test_folder(&format!("{name}-config")).join("projects").join(claude_project_folder(&started.to_string_lossy()));
+        std::fs::create_dir_all(&project).unwrap();
+        let mut lines = String::from("{\"type\":\"summary\"}\n");
+        for cwd in cwds {
+            lines.push_str(&format!("{}\n", serde_json::json!({ "type": "user", "cwd": cwd })));
+        }
+        let transcript = project.join("s1.jsonl");
+        std::fs::write(&transcript, lines).unwrap();
+        transcript
+    }
+
+    /// A pane saved in `cwd` whose restore will type the resume of `s1`,
+    /// its transcript where the hooks reported it.
+    fn resuming_pane(cwd: &std::path::Path, transcript: &std::path::Path) -> PaneMeta {
+        PaneMeta {
+            cwd: Some(cwd.to_string_lossy().into_owned()),
+            agent_session: Some("claude-fg:s1".into()),
+            agent_role: Some("reviewer".into()),
+            agent_transcript: Some(transcript.to_path_buf()),
+            ..Default::default()
+        }
+    }
+
+    /// A pane saved elsewhere resumes in the folder its conversation was
+    /// started in: the first `cwd` its transcript records that names the
+    /// transcript's project, past a Git Bash form and a folder the agent
+    /// had `cd`'d into. Once there, it stays.
+    #[test]
+    fn a_resume_runs_where_its_conversation_was_started() {
+        let started = test_folder("work");
+        let moved_into = started.join("worktree");
+        std::fs::create_dir_all(&moved_into).unwrap();
+        let elsewhere = test_folder("elsewhere");
+        let (started_str, moved_str) = (started.to_string_lossy(), moved_into.to_string_lossy());
+        let transcript = started_transcript("started", &started, &["/c/work", &moved_str, &started_str, &moved_str]);
+
+        let mut pane = resuming_pane(&elsewhere, &transcript);
+        assert!(pane.resume_where_started(None));
+        assert_eq!(pane.cwd.as_deref(), Some(&*started_str));
+        assert_eq!(pane.agent_session.as_deref(), Some("claude-fg:s1"));
+        // Already where it was started: nothing moves.
+        assert!(!pane.resume_where_started(None));
+        assert_eq!(pane.cwd.as_deref(), Some(&*started_str));
+        // Under a config directory of its own, recorded as an absolute one.
+        let config = transcript.parent().unwrap().parent().unwrap().parent().unwrap();
+        let mut recorded = PaneMeta { agent_config_dir: Some(config.to_string_lossy().into_owned()), ..resuming_pane(&elsewhere, &transcript) };
+        assert!(recorded.resume_where_started(None));
+        assert_eq!(recorded.cwd.as_deref(), Some(&*started_str));
+    }
+
+    /// A pane whose hooks never reported its transcript (a session file
+    /// from before they were kept) has nothing to go by, and stays.
+    #[test]
+    fn a_pane_with_no_transcript_saved_stays_where_it_was() {
+        let started = test_folder("no-transcript");
+        let elsewhere = test_folder("no-transcript-elsewhere");
+        let transcript = started_transcript("no-transcript", &started, &[&started.to_string_lossy()]);
+        let mut pane = PaneMeta { agent_transcript: None, ..resuming_pane(&elsewhere, &transcript) };
+        assert!(!pane.resume_where_started(None));
+        assert_eq!(pane.cwd.as_deref(), Some(&*elsewhere.to_string_lossy()));
+    }
+
+    /// Any doubt about where a conversation was started leaves the pane
+    /// where it was saved.
+    #[test]
+    fn doubt_leaves_a_resumed_panes_folder_alone() {
+        let started = test_folder("doubt");
+        let moved_into = started.join("worktree");
+        std::fs::create_dir_all(&moved_into).unwrap();
+        let elsewhere = test_folder("doubt-elsewhere");
+        let (started_str, moved_str) = (started.to_string_lossy(), moved_into.to_string_lossy());
+        let stays = |mut pane: PaneMeta, inherited: Option<&str>, why: &str| {
+            let before = pane.cwd.clone();
+            assert!(!pane.resume_where_started(inherited), "{why}");
+            assert_eq!(pane.cwd, before, "{why}");
+        };
+
+        // No entry names the project: a `cd`'d folder, a Git Bash form, a relative one.
+        let none = started_transcript("doubt-none", &started, &[&moved_str, "/c/work", "work"]);
+        stays(resuming_pane(&elsewhere, &none), None, "no qualifying entry");
+        // Only within the first entries: one past them is not read.
+        let far = started_transcript("doubt-far", &started, &[]);
+        let padding = serde_json::json!({ "type": "summary", "text": "x".repeat(TRANSCRIPT_HEAD as usize) });
+        std::fs::write(&far, format!("{padding}\n{}\n", serde_json::json!({ "cwd": started_str }))).unwrap();
+        stays(resuming_pane(&elsewhere, &far), None, "past the head");
+        // Not JSON at all.
+        std::fs::write(&far, "\u{0}\u{1}not json\n").unwrap();
+        stays(resuming_pane(&elsewhere, &far), None, "unreadable entries");
+        // The transcript's name, but a folder.
+        let odd = started_transcript("doubt-odd", &started, &[]);
+        std::fs::remove_file(&odd).unwrap();
+        std::fs::create_dir_all(&odd).unwrap();
+        stays(resuming_pane(&elsewhere, &odd), None, "transcript not a file");
+        // Another session's transcript: not this conversation's.
+        let other = started_transcript("doubt-other", &started, &[&started_str]);
+        let renamed = other.with_file_name("s2.jsonl");
+        std::fs::rename(&other, &renamed).unwrap();
+        stays(resuming_pane(&elsewhere, &renamed), None, "another session's transcript");
+
+        let good = started_transcript("doubt-good", &started, &[&started_str]);
+        // A command pane runs its own command, never a resume: not moved.
+        stays(PaneMeta { command: Some("mira run claude".into()), ..resuming_pane(&elsewhere, &good) }, None, "command pane");
+        // A relative config directory, recorded or inherited, is found from
+        // the pane's cwd: moving it would lose it. An absolute one moves.
+        stays(PaneMeta { agent_config_dir: Some("relative-config".into()), ..resuming_pane(&elsewhere, &good) }, None, "recorded relative");
+        stays(resuming_pane(&elsewhere, &good), Some("relative-config"), "inherited relative");
+        assert!(resuming_pane(&elsewhere, &good).resume_where_started(Some("")), "an empty one is none");
+        // The folder it was started in is gone.
+        std::fs::remove_dir_all(&started).unwrap();
+        stays(resuming_pane(&elsewhere, &good), None, "folder gone");
+        // The transcript is gone: the restore starts a new conversation
+        // (`agents::claude_session_gone`), and there is nothing to read.
+        let restarted = test_folder("doubt-gone-start");
+        let gone = started_transcript("doubt-gone", &restarted, &[&restarted.to_string_lossy()]);
+        std::fs::remove_file(&gone).unwrap();
+        stays(resuming_pane(&elsewhere, &gone), None, "session gone");
+    }
+
+    /// The first entry that maps to the project is where Claude was
+    /// started. When that folder is gone, the pane keeps its saved one: a
+    /// later entry that maps to the same project may be a `cd`'d folder
+    /// whose name only collides with it (`a_b`, `a-b`), and is never taken.
+    #[test]
+    fn a_gone_launch_folder_is_not_replaced_by_a_later_one() {
+        let parent = test_folder("collide");
+        let launched = parent.join("a_b");
+        let collides = parent.join("a-b");
+        std::fs::create_dir_all(&collides).unwrap();
+        let elsewhere = test_folder("collide-elsewhere");
+        let (launched_str, collides_str) = (launched.to_string_lossy(), collides.to_string_lossy());
+        assert_eq!(claude_project_folder(&launched_str), claude_project_folder(&collides_str));
+
+        // `a_b` was deleted; `a-b` exists and maps to the same project.
+        let transcript = started_transcript("collide", &launched, &[&launched_str, &collides_str]);
+        let mut pane = resuming_pane(&elsewhere, &transcript);
+        assert!(!pane.resume_where_started(None));
+        assert_eq!(pane.cwd.as_deref(), Some(&*elsewhere.to_string_lossy()));
+
+        // The same with no collision: a gone launch folder, then itself again.
+        let gone = parent.join("gone");
+        let gone_str = gone.to_string_lossy();
+        let transcript = started_transcript("collide-gone", &gone, &[&gone_str]);
+        std::fs::create_dir_all(&gone).unwrap();
+        assert!(resuming_pane(&elsewhere, &transcript).resume_where_started(None), "control: there, it moves");
+        std::fs::remove_dir_all(&gone).unwrap();
+        assert!(!resuming_pane(&elsewhere, &transcript).resume_where_started(None));
+        // Gone launch folder first, an existing one that maps alike after it.
+        let transcript = started_transcript("collide-later", &launched, &[&launched_str, &collides_str, &collides_str]);
+        assert!(!resuming_pane(&elsewhere, &transcript).resume_where_started(None));
+    }
+
+    /// A pane whose settings file is gone is moved too, as one whose file
+    /// is there: whether its resume is then typed, or it comes back a plain
+    /// shell, is the restore's to decide after the move, by the role it
+    /// finds there.
+    #[test]
+    fn a_pane_whose_settings_file_is_gone_is_moved_all_the_same() {
+        let started = test_folder("settings");
+        let elsewhere = test_folder("settings-elsewhere");
+        let transcript = started_transcript("settings", &started, &[&started.to_string_lossy()]);
+        let with_settings = |file: &std::path::Path| PaneMeta {
+            agent_settings: Some(file.to_string_lossy().into_owned()),
+            ..resuming_pane(&elsewhere, &transcript)
+        };
+
+        let mut gone = with_settings(&elsewhere.join("settings-gone.json"));
+        assert!(gone.resume_where_started(None));
+        assert_eq!(gone.cwd.as_deref(), Some(&*started.to_string_lossy()));
+
+        let file = elsewhere.join("settings.json");
+        std::fs::write(&file, "{}").unwrap();
+        let mut there = with_settings(&file);
+        assert!(there.resume_where_started(None));
+        assert_eq!(there.cwd.as_deref(), Some(&*started.to_string_lossy()));
+    }
+
+    /// What the restore's role lookup gets once the folder is recovered:
+    /// it reads the roles of the repository the pane's `cwd` is in, so a
+    /// pane saved in another repository resumes with the role as the
+    /// folder its conversation was started in defines it. Pins that the
+    /// move changes the `cwd` the lookup reads; that `run` moves it before
+    /// building the resume is its ordering, not tested here.
+    #[test]
+    fn a_recovered_folder_s_roles_are_the_ones_looked_up() {
+        let started = test_folder("roles-started");
+        let elsewhere = test_folder("roles-elsewhere");
+        let role = |repo: &std::path::Path, model: &str| {
+            let roles = repo.join(".mirador").join("roles");
+            std::fs::create_dir_all(&roles).unwrap();
+            std::fs::write(roles.join("reviewer.md"), format!("---\nmodel: {model}\n---\nReviews.")).unwrap();
+        };
+        role(&started, "opus");
+        role(&elsewhere, "haiku");
+        let model_where = |m: &PaneMeta| {
+            let repo = crate::roles::repo_dir(std::path::Path::new(m.cwd.as_deref().unwrap()));
+            let global = test_folder("roles-global");
+            let catalog = crate::roles::catalog_in(repo.as_deref(), &global, &[]);
+            catalog.roles.into_iter().find(|r| r.name == "reviewer").and_then(|r| r.model)
+        };
+        let transcript = started_transcript("roles", &started, &[&started.to_string_lossy()]);
+        let mut pane = resuming_pane(&elsewhere, &transcript);
+        assert_eq!(model_where(&pane).as_deref(), Some("haiku"));
+        assert!(pane.resume_where_started(None));
+        assert_eq!(model_where(&pane).as_deref(), Some("opus"));
+    }
+
+    /// Only a local Claude Code conversation's resume is moved: a remote
+    /// pane's folder is over there, and a daemon job or another harness's
+    /// session has no transcript of this kind.
+    #[test]
+    fn only_a_local_claude_resume_is_moved() {
+        let started = test_folder("only");
+        let elsewhere = test_folder("only-elsewhere");
+        let transcript = started_transcript("only", &started, &[&started.to_string_lossy()]);
+        let mut remote = PaneMeta { remote_host: Some("devbox".into()), ..resuming_pane(&elsewhere, &transcript) };
+        assert!(!remote.resume_where_started(None));
+        for session in ["claude-bg:s1", "codex:s1", "claude:s1"] {
+            let mut m = PaneMeta { agent_session: Some(session.into()), ..resuming_pane(&elsewhere, &transcript) };
+            assert!(!m.resume_where_started(None), "{session}");
+            assert_eq!(m.cwd.as_deref(), Some(&*elsewhere.to_string_lossy()), "{session}");
+        }
+    }
+
+    #[test]
+    fn claude_names_a_project_folder_by_its_path() {
+        assert_eq!(claude_project_folder(r"C:\Workspace"), "C--Workspace");
+        assert_eq!(claude_project_folder(r"C:\Workspace\mirador-needsyou"), "C--Workspace-mirador-needsyou");
+        assert_eq!(claude_project_folder(r"C:\My Projects\snake_case.d"), "C--My-Projects-snake-case-d");
+        assert_eq!(claude_project_folder("/home/me/work"), "-home-me-work");
     }
 
     #[test]

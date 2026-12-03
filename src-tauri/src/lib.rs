@@ -173,6 +173,26 @@ pub fn run() {
             (workspace, meta)
         }
     };
+    // Panes whose holder survived the quit are still running: nothing about
+    // them is restored, so no resume is typed and no keypress is waited for.
+    // Checked whatever `persistSessions` says now — turning it off must not
+    // strand processes that are already running.
+    let mut workspace = workspace;
+    let held_at_launch = live_holders(&mut workspace);
+    // A Claude Code conversation is resumed in the folder it was started
+    // in, which its transcript records: Claude Code keeps it under that
+    // folder's project, and the pane's saved directory may be another (an
+    // old `C:\WINDOWS`, a folder the agent had `cd`'d into). Before the
+    // resume is built below, whose role is looked up where the pane works.
+    // Not a held pane's, whose Claude is still running where it is. A
+    // pane's shell inherits this process's CLAUDE_CONFIG_DIR, and so does
+    // its resume.
+    let inherited = std::env::var("CLAUDE_CONFIG_DIR").ok();
+    for (id, m) in meta.iter_mut() {
+        if !held_at_launch.contains(id) {
+            m.resume_where_started(inherited.as_deref());
+        }
+    }
     // Panes that ran Claude Code come back as the shell they were, with
     // `claude --resume <id>` (or `claude attach <job>` for a daemon
     // session; `codex resume <id>` for a Codex) typed into it — no
@@ -338,12 +358,7 @@ pub fn run() {
         .filter_map(|f| f.as_ref().map(std::path::PathBuf::from))
         .collect();
     cmux_core::roles::prune_prompts(&keep);
-    // Panes whose holder survived the quit are still running: nothing about
-    // them is restored, so no resume is typed and no keypress is waited for.
-    // Checked whatever `persistSessions` says now — turning it off must not
-    // strand processes that are already running.
-    let mut workspace = workspace;
-    let held_at_launch = live_holders(&mut workspace);
+    // A held pane's resume, built above with the rest, is not typed.
     for id in &held_at_launch {
         if let Some(m) = meta.get_mut(id) {
             m.startup_input = None;
