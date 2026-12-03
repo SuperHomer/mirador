@@ -362,6 +362,9 @@ pub struct StartWhere {
 #[serde(rename_all = "camelCase")]
 pub struct StartPlaces {
     pub here: Option<String>,
+    /// The person's `defaultCwd` folder, offered first on this computer,
+    /// when it is not `here`.
+    pub default_dir: Option<String>,
     pub computers: Vec<StartWhere>,
     pub pane_remote: Option<StartWhere>,
 }
