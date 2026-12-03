@@ -509,6 +509,53 @@ fn an_agent_runs_on_a_saved_computer_named_by_on() {
     assert_eq!(listed["remoteHost"], "box", "{listed}");
 }
 
+/// The palette's *Where* lists the saved computers even for a start no
+/// remote can run, and says why, rather than dropping them unexplained:
+/// the omakase team, whose reviewer runs Codex, and a plain Codex. A
+/// plain Claude Code has nothing to explain. A mirador.json that does not
+/// parse lists no computers, and says so.
+#[test]
+fn where_a_start_could_run_says_why_a_remote_cannot() {
+    e2e!();
+    let mut sb = Sandbox::new("rwhy");
+    let path = sb.config.join("mirador/mirador.json");
+    let mut cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    cfg["computers"] = serde_json::json!([{ "name": "devbox", "host": "box", "dir": "~/work" }]);
+    std::fs::write(&path, cfg.to_string()).unwrap();
+    sb.launch();
+    let first = sb.first_pane();
+    let places = |role: Option<&str>, harness: Option<cmux_protocol::Harness>, team: Option<&str>| {
+        sb.call(Request::StartPlaces {
+            pane_id: Some(first.clone()),
+            role: role.map(String::from),
+            harness,
+            team: team.map(String::from),
+        })
+    };
+    let labels = |p: &serde_json::Value| -> Vec<String> {
+        p["computers"].as_array().unwrap().iter().map(|c| c["label"].as_str().unwrap().to_string()).collect()
+    };
+
+    let team = places(None, None, Some("omakase"));
+    assert_eq!(labels(&team), ["devbox"], "{team}");
+    let why = team["unavailable"].as_str().unwrap_or_else(|| sb.fail(&format!("no reason: {team}")));
+    assert!(why.contains("reviewer (omakase-reviewer) runs Codex"), "{why}");
+
+    let codex = places(None, Some(cmux_protocol::Harness::Codex), None);
+    assert_eq!(labels(&codex), ["devbox"], "{codex}");
+    assert!(codex["unavailable"].as_str().is_some_and(|w| w.contains("Codex on a remote is not done yet")), "{codex}");
+
+    let claude = places(None, None, None);
+    assert_eq!(labels(&claude), ["devbox"], "{claude}");
+    assert_eq!(claude["unavailable"], serde_json::Value::Null, "{claude}");
+    assert_eq!(claude["configProblem"], serde_json::Value::Null, "{claude}");
+
+    std::fs::write(&path, r#"{ "computers": [ }"#).unwrap();
+    let broken = places(None, None, None);
+    assert!(broken["configProblem"].as_str().is_some_and(|p| p.contains("mirador.json")), "{broken}");
+    assert_eq!(labels(&broken), Vec::<String>::new(), "{broken}");
+}
+
 /// `--dir` beside `--on` moves the agent off the computer's own
 /// directory and keeps its host: the agent runs on the remote in the
 /// directory given, a `~` there being the remote's home, as ever.

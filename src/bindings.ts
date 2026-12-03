@@ -124,6 +124,8 @@ export interface AgentTeam {
   source: RoleSource;
   path: string;
   problem: string | null;
+  /** Why it can only run on this computer: a member a remote cannot run yet. */
+  remote: string | null;
 }
 
 export interface AgentPane {
@@ -691,6 +693,8 @@ export interface AgentRole {
   path: string | null;
   /** Why it cannot start, when it cannot. */
   problem: string | null;
+  /** Why it can only run on this computer, when a remote cannot run it. */
+  remote: string | null;
 }
 
 export interface AgentWay {
@@ -1069,6 +1073,9 @@ export const openTreeFileInEditor = (paneId: string, path: string) =>
  *  `diffOpensIn` says. */
 export const openTreeFileDiff = (paneId: string, path: string) =>
   invoke<string>("open_tree_file_diff", { paneId, path });
+/** What a role or team that a remote cannot run says beside its name;
+ *  why is its `remote`. */
+export const LOCAL_ONLY = "this computer only";
 /** What a role's menu entry says beside its name. */
 export const roleHint = (r: AgentRole): string =>
   r.problem
@@ -1080,6 +1087,7 @@ export const roleHint = (r: AgentRole): string =>
         r.profile ? `profile: ${r.profile}` : null,
         r.way ? `way: ${r.way}` : null,
         r.mcp || r.plugins || r.skills || r.tools ? "limited" : null,
+        r.remote ? LOCAL_ONLY : null,
         r.source === "repo"
           ? "repo"
           : r.source === "builtin"
@@ -1474,6 +1482,10 @@ export interface StartPlaces {
   here: string | null;
   computers: StartWhere[];
   paneRemote: StartWhere | null;
+  /** Why no remote can run this start: the places are listed, not picked. */
+  unavailable: string | null;
+  /** Why mirador.json cannot be read: no computers are listed then. */
+  configProblem: string | null;
 }
 /** Where the person chose that a start runs (`StartPlace`). Never a host:
  *  Rust reads the pane's remote from the pane, a computer from the config.

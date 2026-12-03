@@ -16,6 +16,7 @@ import {
   sshHosts,
   openAgent,
   roleHint,
+  LOCAL_ONLY,
   setActiveTab,
   StartPlace,
   remoteDirs,
@@ -45,6 +46,11 @@ interface Entry {
   /** It moves on to the next step of the same start (Where › Path)
    *  rather than running: the palette stays open. */
   keepOpen?: boolean;
+  /** Listed to be read, not picked: choosing it does nothing, and the
+   *  palette stays open. Its hint says why. */
+  disabled?: boolean;
+  /** Shown on hover: what the hint has no room for. */
+  tooltip?: string;
   run: () => void;
 }
 
@@ -160,6 +166,7 @@ const teamHint = (t: AgentTeam) =>
     ? `can't start: ${t.problem}`
     : [
         t.members.map((m) => (m.count > 1 ? `${m.role}×${m.count}` : m.role)).join(", "),
+        t.remote ? LOCAL_ONLY : null,
         t.source === "repo" ? "repo" : t.source === "builtin" ? "built-in" : null,
       ]
         .filter(Boolean)
@@ -308,6 +315,7 @@ export function CommandPalette() {
           id: `agent:${r.name}`,
           title: r.name,
           hint: roleHint(r),
+          tooltip: r.remote ?? undefined,
           run: () => {
             const pane = focusedPane();
             startHere(pane, { role: r.name }, `Start ${r.name}`, (place) =>
@@ -331,6 +339,7 @@ export function CommandPalette() {
           id: `team:${t.name}`,
           title: t.name,
           hint: teamHint(t),
+          tooltip: t.remote ?? undefined,
           run: () => {
             const pane = focusedPane();
             startHere(pane, { team: t.name }, `Start team ${t.name}`, (place) => startTeam(t.name, null, pane, place));
@@ -414,6 +423,10 @@ export function CommandPalette() {
     setStepId("path");
     setQuery("");
   };
+  // A remote that cannot run this start is listed all the same, dimmed,
+  // with why in its hint: hiding it left the person guessing (#315).
+  const unavailable = pending?.places.unavailable ?? null;
+  const placeHint = (host: string, dir: string) => (unavailable ? `can't run there: ${unavailable}` : `${host} · ${dir}`);
   const whereStep = useMemo<Step | null>(() => pending && {
     id: "where",
     title: "Where",
@@ -432,17 +445,26 @@ export function CommandPalette() {
       ...(pending.places.paneRemote ? [pending.places.paneRemote] : []).map((r) => ({
         id: "where:remote",
         title: `On ${r.label}`,
-        hint: `${r.host} · ${r.dir}`,
+        hint: placeHint(r.host, r.dir),
+        tooltip: unavailable ?? undefined,
         keepOpen: true,
+        disabled: unavailable !== null,
         run: () => toPath({ place: { kind: "paneRemote" }, on: r.label, dir: r.dir }),
       })),
       ...pending.places.computers.map((c) => ({
         id: `where:computer:${c.label}`,
         title: `On ${c.label}`,
-        hint: `${c.host} · ${c.dir}`,
+        hint: placeHint(c.host, c.dir),
+        tooltip: unavailable ?? undefined,
         keepOpen: true,
+        disabled: unavailable !== null,
         run: () => toPath({ place: { kind: "computer", name: c.label }, on: c.label, dir: c.dir }),
       })),
+      // No computers listed because mirador.json does not parse: say so
+      // where they would be.
+      ...(pending.places.configProblem
+        ? [{ id: "where:config", title: "Saved computers", hint: pending.places.configProblem, tooltip: pending.places.configProblem, disabled: true, run: () => {} }]
+        : []),
     ],
   }, [pending]);
   // The place picked, else this computer when Path is asked first.
@@ -767,6 +789,11 @@ export function CommandPalette() {
       enter(row.step);
       return;
     }
+    // Listed to be read: nothing runs, nothing is remembered or closed.
+    if (row.entry.disabled) {
+      inputRef.current?.focus();
+      return;
+    }
     // By the id it has inside its step, so a deep entry and the same
     // entry picked in its step are one recent command.
     if (row.entry.keepOpen) {
@@ -841,10 +868,13 @@ export function CommandPalette() {
                   const hint = row.kind === "entry" ? row.entry.hint : row.step.hint;
                   const accel = row.kind === "entry" ? row.entry.accel : undefined;
                   const command = row.kind === "entry" && row.entry.command;
+                  const disabled = row.kind === "entry" && row.entry.disabled;
                   return (
                     <div
                       key={rowId(row)}
-                      className={`palette-item${i === selected ? " selected" : ""}`}
+                      className={`palette-item${i === selected ? " selected" : ""}${disabled ? " disabled" : ""}`}
+                      aria-disabled={disabled || undefined}
+                      title={row.kind === "entry" ? row.entry.tooltip : undefined}
                       onMouseEnter={() => select(i)}
                       onClick={() => choose(row)}
                     >

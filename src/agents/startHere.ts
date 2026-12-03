@@ -11,10 +11,13 @@ export interface StartWhat {
 /**
  * Starts an agent or a team from `pane`, as the person asked. The
  * palette's Where step asks here, on the pane's remote or on a saved
- * computer, when there is any remote to offer (`start_places` says:
- * not for Codex, a role a remote refuses, a role joining its tab's
- * team); its Path step then asks the directory there, the place's own or
- * another. A team always gets the Path step, Where or not: it is how a
+ * computer, whenever it has one to show — or mirador.json's problem in
+ * their place. A start no remote can run (`start_places`' `unavailable`:
+ * Codex, a role or team member a remote refuses, a start from no pane)
+ * lists them dimmed with why, and only This computer starts it; a role
+ * joining its tab's team gets none, and nor does a start with no
+ * computer saved and nothing to say (#279). Its Path step then asks the
+ * directory there, the place's own or another. A team always gets the Path step, Where or not: it is how a
  * team starts in another folder. An agent with no remote to offer starts
  * at once, here, as a shortcut means it to. `label` ("Start reviewer")
  * is the step's crumb and names a failure in the error bar. `run` starts
@@ -32,7 +35,7 @@ export function startHere(
     void run(place, on).catch((e) => reportFailure(label, e));
   startPlaces(pane, what.role ?? null, what.harness ?? null, what.team ?? null).then(
     (places) => {
-      const remote = places.paneRemote !== null || places.computers.length > 0;
+      const remote = places.paneRemote !== null || places.computers.length > 0 || places.configProblem !== null;
       if (!remote && !what.team) return start({ kind: "local" });
       useUiStore.getState().askWhere({ label, pane, places, first: remote ? "where" : "path", go: start });
     },

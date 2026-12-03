@@ -125,7 +125,7 @@ export function FrameMenu({
             <button
               key={r.name}
               disabled={!!r.problem}
-              title={r.problem ?? r.description ?? undefined}
+              title={r.problem ?? ([r.description, r.remote].filter(Boolean).join("\n") || undefined)}
               onClick={agent(r.name, `Start ${r.name}`)}
             >
               <span>{r.name}</span>

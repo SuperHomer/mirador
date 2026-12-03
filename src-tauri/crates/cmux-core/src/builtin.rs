@@ -52,6 +52,11 @@ mod tests {
         assert_eq!((team.source, team.problem.as_deref()), (RoleSource::Builtin, None));
         let seats: Vec<_> = crate::teams::seats(team).into_iter().map(|s| (s.name, s.lead)).collect();
         assert_eq!(seats, [("planner".into(), true), ("worker".into(), false), ("reviewer".into(), false)]);
+        // Its reviewer runs Codex, so it runs only here, and says who.
+        assert_eq!(
+            team.remote.as_deref(),
+            Some("reviewer (omakase-reviewer) runs Codex: Codex on a remote is not done yet")
+        );
 
         let role = |n: &str| cat.roles.iter().find(|r| r.name == n).unwrap().clone();
         assert_eq!(role("omakase-planner").model.as_deref(), Some("claude-opus-5-5"));

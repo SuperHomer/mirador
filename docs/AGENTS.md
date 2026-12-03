@@ -1477,7 +1477,11 @@ the names there are; none opens a pane. `agent new` and `team start` ask
 nothing and follow no pane: without `--host` or `--on` they run here,
 even when run from a remote pane. (In the app, a start asks *Where* —
 *This computer*, the pane's remote, or a saved computer by name — and
-then *Path*; that is the person's question, not the socket's.) The remote
+then *Path*; that is the person's question, not the socket's. The
+socket's `start_places` request — `paneId`, and `role`, `harness` or
+`team` — gives what *Where* lists: `computers` and `paneRemote`, and
+when no remote can run the start, why in `unavailable`; when mirador.json
+does not parse, why in `configProblem`.) The remote
 needs Linux on x86_64 or aarch64 (other systems: see its `mira`, below),
 ssh by key or agent (nothing answers a password prompt), and Claude
 Code, installed and signed in (`claude setup-token` for agents nobody
@@ -1643,8 +1647,8 @@ browser_history browser_wait browser_console browser_network browser_storage
 browser_screenshot ssh_open ssh_hosts
 ssh_forward diff_open task_list task_add task_move recap next agent_history agent_board
 agent_trail agent_trail_detail usage usage_open gpu gpu_open computer_list computer_add
-computer_update computer_remove computer_test computer_open telegram_connect
-telegram_disconnect telegram_status`. Requests are
+computer_update computer_remove computer_test computer_open start_places
+telegram_connect telegram_disconnect telegram_status`. Requests are
 snake_case-tagged (`"cmd"`); responses are `{id, ok, data|error}`.
 
 ## Other agents (Codex, OpenCode, Gemini CLI…)

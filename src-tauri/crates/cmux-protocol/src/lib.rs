@@ -364,6 +364,15 @@ pub struct StartPlaces {
     pub here: Option<String>,
     pub computers: Vec<StartWhere>,
     pub pane_remote: Option<StartWhere>,
+    /// Why no remote can run this start, when none can: the places are
+    /// still listed, to be shown and not picked, so the person sees why
+    /// it runs here.
+    #[serde(default)]
+    pub unavailable: Option<String>,
+    /// Why mirador.json cannot be read, when it cannot: no computers are
+    /// listed then.
+    #[serde(default)]
+    pub config_problem: Option<String>,
 }
 
 /// Where the person chose that a start from the app runs. Never a host:
@@ -905,6 +914,19 @@ pub enum Request {
     /// Opens the team save `name` in a tab of its own, each member
     /// resuming its conversation.
     TeamResume { name: String },
+    /// Where a start from `pane_id` — of `role`, of the plain `harness`,
+    /// or of `team` — could run besides this computer, and why none can
+    /// when none can: what the app's palette asks *Where* from.
+    StartPlaces {
+        #[serde(default)]
+        pane_id: Option<String>,
+        #[serde(default)]
+        role: Option<String>,
+        #[serde(default)]
+        harness: Option<Harness>,
+        #[serde(default)]
+        team: Option<String>,
+    },
     /// What team `team` — the one `pane_id`'s directory sees — tells its
     /// members, in tokens, and the least that costs each turn.
     TeamCost {
@@ -1702,6 +1724,10 @@ pub struct AgentRole {
     /// role you wrote — so this says what to fix.
     #[serde(skip_deserializing)]
     pub problem: Option<String>,
+    /// Why it can only run on this computer, when a remote cannot run it;
+    /// none when one can, or when it has a `problem`.
+    #[serde(skip_deserializing)]
+    pub remote: Option<String>,
 }
 
 /// A role's permission rules: what it may do without asking, and what it
@@ -1742,6 +1768,10 @@ pub struct AgentTeam {
     pub path: String,
     /// Why it cannot start, when it cannot.
     pub problem: Option<String>,
+    /// Why it can only run on this computer, when a remote cannot run one
+    /// of its members; none when one can, or when it has a `problem`.
+    #[serde(default)]
+    pub remote: Option<String>,
 }
 
 /// One line of a team's `members`: a role, how many of it, and what to

@@ -138,6 +138,13 @@ pub fn catalog_in(repo: Option<&Path>, global: &Path, config_roles: &[AgentRole]
             problems.push(format!("{}: {problem}", team.path));
         }
     }
+    // Only what can start at all can say whether a remote can run it.
+    for role in roles.iter_mut().filter(|r| r.problem.is_none()) {
+        role.remote = remote_cause(role).map(|cause| format!("role `{}` {cause}", role.name));
+    }
+    for team in teams.iter_mut().filter(|t| t.problem.is_none()) {
+        team.remote = crate::teams::remote_cause(team, &roles);
+    }
     roles.sort_by(|a, b| a.name.cmp(&b.name));
     ways.sort_by(|a, b| a.name.cmp(&b.name));
     teams.sort_by(|a, b| a.name.cmp(&b.name));
@@ -213,6 +220,31 @@ pub fn role_layers(catalog: &RoleCatalog, name: &str) -> Result<(AgentRole, Vec<
         layers.push(PromptLayer { kind: PromptLayerKind::RoleWay, source: way.path.clone(), text: way.prompt.clone() });
     }
     Ok((role.clone(), layers))
+}
+
+/// Why a remote cannot run `role`, if it cannot, said of the role: no
+/// harness but Claude Code is done there yet, nor a role that keeps only
+/// some skills or plugins — listing them runs Claude Code here, which says
+/// nothing of the remote's.
+pub fn remote_cause(role: &AgentRole) -> Option<String> {
+    if role.harness != Harness::Claude {
+        let harness = role.harness.label();
+        return Some(format!("runs {harness}: {harness} on a remote is not done yet"));
+    }
+    if crate::role_limits::needs_inventory(role) {
+        return Some("limits skills or plugins, which is not done on a remote yet".into());
+    }
+    None
+}
+
+/// Refuses the role `name` (from `catalog`) for a remote, before anything
+/// opens or touches it ([`remote_cause`]).
+pub fn refuse_on_remote(catalog: &RoleCatalog, name: &str) -> Result<(), String> {
+    let (role, _) = role_layers(catalog, name)?;
+    match remote_cause(&role) {
+        Some(cause) => Err(format!("role `{name}` {cause}")),
+        None => Ok(()),
+    }
 }
 
 /// The prompt an agent is given, from its layers: the role's and its
@@ -702,6 +734,49 @@ mod tests {
     fn write(path: &Path, text: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
+    }
+
+    /// What a remote cannot run says so, on the role and on each team it
+    /// is in, naming the member; what cannot start at all says only that.
+    #[test]
+    fn says_why_a_remote_cannot_run_a_role_or_team() {
+        let root = tree("remote");
+        let global = root.join("global");
+        write(&global.join("roles/coder.md"), "You code.");
+        write(&global.join("roles/charts.md"), "---\nskills: [pdf]\n---\nCharts.");
+        write(&global.join("roles/plugged.md"), "---\nplugins: []\n---\nPlugged.");
+        write(&global.join("roles/checker.md"), "---\nharness: codex\n---\nYou check.");
+        write(&global.join("roles/lost.md"), "---\nharness: codex\nway: nowhere\n---\n");
+        write(&global.join("teams/solo.md"), "---\nmembers: [{role: coder, count: 2}]\n---\n");
+        write(&global.join("teams/pair.md"), "---\nmembers: [{role: coder}, {role: checker, name: gate}, {role: charts}]\n---\n");
+        write(&global.join("teams/broken.md"), "---\nmembers: [{role: coder}, {role: lost}]\n---\n");
+        let cat = catalog_in(None, &global, &[]);
+        let role = |n: &str| cat.roles.iter().find(|r| r.name == n).unwrap().remote.clone();
+        let team = |n: &str| cat.teams.iter().find(|t| t.name == n).unwrap().remote.clone();
+
+        assert_eq!(role("coder"), None);
+        assert_eq!(role("checker").as_deref(), Some("role `checker` runs Codex: Codex on a remote is not done yet"));
+        assert_eq!(
+            role("charts").as_deref(),
+            Some("role `charts` limits skills or plugins, which is not done on a remote yet")
+        );
+        assert_eq!(
+            role("plugged").as_deref(),
+            Some("role `plugged` limits skills or plugins, which is not done on a remote yet")
+        );
+        assert_eq!(team("solo"), None);
+        // The first member a remote refuses, by its name in the team.
+        assert_eq!(team("pair").as_deref(), Some("gate (checker) runs Codex: Codex on a remote is not done yet"));
+        // A problem is the reason; a remote has nothing to add.
+        assert_eq!(role("lost"), None);
+        assert!(cat.teams.iter().find(|t| t.name == "broken").unwrap().problem.is_some());
+        assert_eq!(team("broken"), None);
+
+        // Refusing a start says the same of the role, and passes what it can run.
+        assert_eq!(refuse_on_remote(&cat, "coder"), Ok(()));
+        assert_eq!(refuse_on_remote(&cat, "checker").unwrap_err(), role("checker").unwrap());
+        assert!(refuse_on_remote(&cat, "lost").unwrap_err().contains("nowhere"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
