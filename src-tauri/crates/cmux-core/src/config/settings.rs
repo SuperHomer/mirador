@@ -128,6 +128,8 @@ pub fn settings() -> Vec<Setting> {
             "Where Focus shows the wall's other agents and tools: a column on the right, tabs in the header of the one shown large, or a row of tabs under it."),
         setting("focusRailWidth", "Agents", pixels(&FOCUS_RAIL_WIDTH), "a third of the wall",
             "The width of Focus's column beside the agent shown large, in pixels. Dragging its edge sets it; a double-click on the edge clears it."),
+        setting("agentMessageColor", "Agents", Text, super::AGENT_MESSAGE_COLOR,
+            "The color of messages agents send each other with mira agent send, in an agent's pane: a CSS hex color (#8b5cf6), or none to leave them as the agent draws them."),
         setting("teamCostWarnUsd", "Agents", Number { min: f64::MIN_POSITIVE, max: f64::MAX }, "0.5",
             "What starting a team may cost, in US dollars, before its weight in the editor warns."),
         setting("agentClick", "Agents", choice(&["wall", "pane"]), "wall",

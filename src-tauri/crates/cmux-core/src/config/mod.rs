@@ -101,6 +101,12 @@ pub struct Config {
     /// large) or "bottom" (a row of tabs under it). Anything else is
     /// "right". A string for the same reason as `agent_click`.
     pub focus_rail_position: Option<String>,
+    /// The color of the messages agents send each other with `mira agent
+    /// send`, in the receiving agent's pane: `#rgb` or `#rrggbb`, or
+    /// "none" or `false` to leave them as the agent draws them. Anything
+    /// else is [`AGENT_MESSAGE_COLOR`]. Any JSON value, so `false` is one
+    /// and a bad value is ignored instead of failing the whole file.
+    pub agent_message_color: Option<serde_json::Value>,
     pub keybindings: HashMap<String, String>,
     pub custom_commands: Vec<CustomCommand>,
     /// Named ways to start a Claude Code agent, each with its own model
@@ -660,7 +666,31 @@ pub fn resolve(cfg: &Config) -> ResolvedConfig {
             Some("bottom") => RailPosition::Bottom,
             _ => RailPosition::Right,
         },
+        agent_message_color: agent_message_color(cfg.agent_message_color.as_ref()),
     }
+}
+
+/// The default color of a received message: a mid violet that reads on a
+/// light and a dark terminal alike, 4.23:1 against #ffffff and 3.94:1
+/// against #1e1e1e (WCAG contrast; 3:1 is the floor for large text).
+pub const AGENT_MESSAGE_COLOR: &str = "#8b5cf6";
+
+/// `agentMessageColor` as the page uses it: a hex color, lowercased, or
+/// `None` when turned off; unset or anything else is the default.
+fn agent_message_color(value: Option<&serde_json::Value>) -> Option<String> {
+    use serde_json::Value;
+    match value {
+        Some(Value::Bool(false)) => None,
+        Some(Value::String(s)) if s.trim() == "none" => None,
+        Some(Value::String(s)) if is_hex_color(s.trim()) => Some(s.trim().to_lowercase()),
+        _ => Some(AGENT_MESSAGE_COLOR.into()),
+    }
+}
+
+/// `#rgb` or `#rrggbb`.
+fn is_hex_color(s: &str) -> bool {
+    s.strip_prefix('#')
+        .is_some_and(|hex| matches!(hex.len(), 3 | 6) && hex.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
 /// "tab" or "split"; anything else, or nothing, is `default`.
@@ -1076,6 +1106,24 @@ mod tests {
         assert_eq!(position(r#"{ "focusRailPosition": "off" }"#), RailPosition::Right);
         assert_eq!(position(r#"{ "focusRailPosition": "left" }"#), RailPosition::Right);
         assert_eq!(position(r#"{ "focusRailPosition": "Top" }"#), RailPosition::Right);
+    }
+
+    #[test]
+    fn received_messages_are_violet_unless_set_to_a_color_or_none() {
+        let color = |value: &str| {
+            let json = format!("{{ \"agentMessageColor\": {value} }}");
+            resolve(&serde_json::from_str(&json).unwrap()).agent_message_color
+        };
+        let violet = Some("#8b5cf6".to_string());
+        assert_eq!(resolve(&Config::default()).agent_message_color, violet);
+        assert_eq!(color("\"#E0700B\""), Some("#e0700b".into()));
+        assert_eq!(color("\"#0af\""), Some("#0af".into()));
+        assert_eq!(color("\"none\""), None);
+        assert_eq!(color("false"), None);
+        // A value it does not take is the default, not a failed file.
+        for bad in ["\"violet\"", "\"#12345\"", "\"8b5cf6\"", "\"#ggg\"", "\"\"", "true", "12", "null"] {
+            assert_eq!(color(bad), violet, "{bad}");
+        }
     }
 
     #[test]

@@ -863,6 +863,10 @@ export interface ResolvedConfig {
    *  a third of the wall. */
   focusRailWidth: number | null;
   focusRailPosition: RailPosition;
+  /** The color of messages agents send each other with `mira agent send`,
+   *  in the receiving agent's pane, as `#rgb` or `#rrggbb`; null to leave
+   *  them as the agent draws them. */
+  agentMessageColor: string | null;
 }
 
 /** Where Focus shows the wall's other agents and tools: the rail on the
