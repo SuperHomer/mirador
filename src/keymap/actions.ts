@@ -451,7 +451,15 @@ export const actions: ActionDef[] = [
     group: "app",
     // mirador.json's settings: the one pane, wherever it is, or a new one
     // where the editor would open.
-    run: () => void openSettings(focusedPane() ?? null, opensInTab("editor")),
+    run: () => openSettingsSearch(null),
+  },
+  {
+    id: "settings_search",
+    title: "Settings: Search…",
+    group: "app",
+    hint: "in the Settings pane",
+    // The pane with its search field taking the keys.
+    run: () => openSettingsSearch(""),
   },
   {
     id: "usage",
@@ -559,6 +567,18 @@ export function openComputersPane(draft: boolean) {
   openComputers(focusedPane() ?? null, opensInTab("editor")).catch(() =>
     useUiStore.getState().setComputerDraft(false),
   );
+}
+
+/** mirador.json's settings: the one pane, wherever it is, or a new one
+ *  where the editor would open, as Usage does; searching for `query` when
+ *  there is one, its field focused. */
+export function openSettingsSearch(query: string | null) {
+  if (query !== null) useUiStore.getState().setSettingsSearch(query);
+  // No pane to take the search: it must not wait for the next one to open.
+  openSettings(focusedPane() ?? null, opensInTab("editor")).catch((e) => {
+    useUiStore.getState().setSettingsSearch(null);
+    reportFailure("Settings", e);
+  });
 }
 
 /** A zoom that could not be written: mirador.json does not parse. */

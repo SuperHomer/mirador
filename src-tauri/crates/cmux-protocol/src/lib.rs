@@ -2577,6 +2577,8 @@ pub struct ChoiceOption {
 pub struct SettingRow {
     /// The key in mirador.json ("fontSize").
     pub key: String,
+    /// The key as words, for a person to read and search ("Font size").
+    pub label: String,
     /// "Appearance", "Terminal", "Agents", "Panes" or "Advanced".
     pub group: String,
     pub kind: SettingKind,

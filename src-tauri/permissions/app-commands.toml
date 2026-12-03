@@ -81,6 +81,7 @@ permissions = [
   "allow-open-settings",
   "allow-settings-view",
   "allow-set-config-value",
+  "allow-set-config-text",
   "allow-zoom-terminals",
   "allow-open-computers",
   "allow-list-computers",

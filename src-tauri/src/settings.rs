@@ -40,17 +40,20 @@ pub fn open_settings(
     Ok(pane)
 }
 
-/// Every setting with the value mirador.json gives it, or the reason the
+/// Every setting `query` matches (all of them without one), in the
+/// pane's order, with the value mirador.json gives it, or the reason the
 /// file cannot be read. Off the main thread: on Windows the view looks at
 /// each PATH folder for conpty's choices, and an open Settings pane, in
 /// any tab, reads it again after every config change, a zoom step
 /// included. A PATH folder on a drive that does not answer then slows the
 /// pane's refresh, not the app.
 #[tauri::command]
-pub async fn settings_view() -> Result<Vec<SettingRow>, String> {
-    tauri::async_runtime::spawn_blocking(cmux_core::config::settings::settings_view)
+pub async fn settings_view(query: Option<String>) -> Result<Vec<SettingRow>, String> {
+    let rows = tauri::async_runtime::spawn_blocking(cmux_core::config::settings::settings_view)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())??;
+    let query = query.unwrap_or_default();
+    Ok(rows.into_iter().filter(|row| cmux_core::config::settings::matches(row, &query)).collect())
 }
 
 /// Sets `key` in mirador.json to `value`, or removes it when null. The
@@ -58,6 +61,14 @@ pub async fn settings_view() -> Result<Vec<SettingRow>, String> {
 #[tauri::command]
 pub fn set_config_value(key: String, value: Option<serde_json::Value>) -> Result<(), String> {
     cmux_core::config::settings::set_config_value(&key, value)
+}
+
+/// Sets `key` in mirador.json to the value `text` reads as for its kind,
+/// or removes it when `text` is blank: what a person types, in the pane
+/// or the palette, refused with the same reason in both.
+#[tauri::command]
+pub fn set_config_text(key: String, text: String) -> Result<(), String> {
+    cmux_core::config::settings::set_config_text(&key, &text)
 }
 
 /// Zooms every terminal `steps` whole points, or back to the default with
