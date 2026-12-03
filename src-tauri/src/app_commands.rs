@@ -86,6 +86,7 @@ pub const APP_COMMANDS: &[&str] = &[
     "open_settings",
     "settings_view",
     "set_config_value",
+    "set_config_text",
     "zoom_terminals",
     "open_computers",
     "list_computers",

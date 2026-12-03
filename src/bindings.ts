@@ -1226,6 +1226,8 @@ export type SettingKind =
 /** A mirador.json key, and what the file sets it to (`SettingRow`). */
 export interface SettingRow {
   key: string;
+  /** The key as words ("Font size"). */
+  label: string;
   group: string;
   kind: SettingKind;
   /** The value in effect when the file does not set it, for a person. */
@@ -1242,11 +1244,17 @@ export interface SettingRow {
 /** Shows the settings pane, or opens one beside `paneId` or in a tab. */
 export const openSettings = (paneId: string | null, tab: boolean) =>
   invoke<string>("open_settings", { paneId, tab });
-/** Every setting, or why mirador.json cannot be read. */
-export const settingsView = () => invoke<SettingRow[]>("settings_view");
+/** Every setting `query` matches (all without one), or why mirador.json
+ *  cannot be read. */
+export const settingsView = (query?: string) =>
+  invoke<SettingRow[]>("settings_view", { query: query ?? null });
 /** Sets `key` in mirador.json, or removes it with null. */
 export const setConfigValue = (key: string, value: unknown) =>
   invoke<void>("set_config_value", { key, value });
+/** Sets `key` to what `text` reads as for its kind, or removes it when
+ *  `text` is blank; refused with the reason the pane shows. */
+export const setConfigText = (key: string, text: string) =>
+  invoke<void>("set_config_text", { key, text });
 /** Zooms every terminal `steps` whole points, or back to the default with
  *  0 (`fontSize`). Resolves to the new size. */
 export const zoomTerminals = (steps: number) => invoke<number>("zoom_terminals", { steps });

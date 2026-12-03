@@ -528,6 +528,7 @@ pub fn run() {
             settings::open_settings,
             settings::settings_view,
             settings::set_config_value,
+            settings::set_config_text,
             settings::zoom_terminals,
             settings::open_computers,
             settings::list_computers,

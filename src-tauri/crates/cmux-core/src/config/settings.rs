@@ -216,6 +216,7 @@ fn settings_view_in(path: &Path, ghostty: &Path, wezterm_colors: Option<&Path>) 
                 set: obj.contains_key(s.key),
                 valid: value.as_ref().is_none_or(|v| accepts(&s, v)),
                 key: s.key.into(),
+                label: label(s.key),
                 group: s.group.into(),
                 kind,
                 default: s.default,
@@ -224,6 +225,33 @@ fn settings_view_in(path: &Path, ghostty: &Path, wezterm_colors: Option<&Path>) 
             }
         })
         .collect())
+}
+
+/// `key` as words a person reads: "fontSize" is "Font size".
+fn label(key: &str) -> String {
+    let mut words = String::new();
+    for c in key.chars() {
+        if c.is_uppercase() && !words.is_empty() {
+            words.push(' ');
+        }
+        words.extend(c.to_lowercase());
+    }
+    let mut chars = words.chars();
+    chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
+/// Whether `row` is one a search for `query` finds: every word of it is in
+/// the key, the label, the description or the group, whatever the case. A
+/// blank query finds every row. Words, not a fuzzy subsequence: a long
+/// description holds the letters of almost anything in order. The pane
+/// and the palette both find settings with it, so one found in one is
+/// found in the other.
+pub fn matches(row: &SettingRow, query: &str) -> bool {
+    let haystack = [&row.key, &row.label, &row.description, &row.group].map(|s| s.to_lowercase());
+    query.split_whitespace().all(|word| {
+        let word = word.to_lowercase();
+        haystack.iter().any(|field| field.contains(&word))
+    })
 }
 
 /// themeSource's options as the pane offers them, from the file and the
@@ -304,6 +332,50 @@ pub(super) fn set_config_value_in(path: &Path, key: &str, value: Option<Value>) 
         }
     }
     write_object(path, obj)
+}
+
+/// Sets `key` in mirador.json to what `text` reads as, or removes it when
+/// `text` is blank.
+pub fn set_config_text(key: &str, text: &str) -> Result<(), String> {
+    set_config_text_in(&config_path(), key, text)
+}
+
+/// Sets `key` in the file at `path` to the value `text` reads as for the
+/// key's kind, through [`set_config_value_in`], so a value out of range or
+/// not offered is refused as it refuses it. Blank text removes the key: the
+/// default is back. A number is read as one (a whole one as an integer,
+/// which a `u32` key reads), a bool as true or false, a choice as the
+/// option written as `text` (so "6" is agentsPerTab's number 6), and text
+/// as it is.
+pub(super) fn set_config_text_in(path: &Path, key: &str, text: &str) -> Result<(), String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return set_config_value_in(path, key, None);
+    }
+    let kind = settings().into_iter().find(|s| s.key == key).map(|s| s.kind);
+    let value = match kind {
+        Some(SettingKind::Number { .. }) => {
+            let number = trimmed
+                .parse::<i64>()
+                .map(Value::from)
+                .ok()
+                .or_else(|| trimmed.parse::<f64>().ok().and_then(serde_json::Number::from_f64).map(Value::Number));
+            number.ok_or_else(|| format!("{key} takes a number, not {trimmed}"))?
+        }
+        Some(SettingKind::Bool) => match trimmed {
+            "true" => Value::Bool(true),
+            "false" => Value::Bool(false),
+            _ => return Err(format!("{key} takes true or false, not {trimmed}")),
+        },
+        Some(SettingKind::Choice { options }) => options
+            .into_iter()
+            .map(|o| o.value)
+            .find(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string) == trimmed)
+            .unwrap_or_else(|| json!(trimmed)),
+        // Text as typed; an unknown or read-only key is refused below.
+        _ => json!(text),
+    };
+    set_config_value_in(path, key, Some(value))
 }
 
 fn write_object(path: &Path, obj: serde_json::Map<String, Value>) -> Result<(), String> {
@@ -760,6 +832,87 @@ mod tests {
 
         set_config_value_in(&path, "fontSize", None).unwrap();
         assert_eq!(read(&path), json!({ "zeta": 1 }));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn a_label_is_the_key_as_words() {
+        assert_eq!(label("fontSize"), "Font size");
+        assert_eq!(label("macOptionIsMeta"), "Mac option is meta");
+        assert_eq!(label("teamCostWarnUsd"), "Team cost warn usd");
+        assert_eq!(label("shell"), "Shell");
+    }
+
+    /// The keys a search finds, in the pane's order.
+    fn found(query: &str) -> Vec<String> {
+        let path = temp_config("search");
+        let rows = settings_view_in(&path, &no_ghostty(&path), Some(&wezterm_colors(&path))).unwrap();
+        rows.into_iter().filter(|r| matches(r, query)).map(|r| r.key).collect()
+    }
+
+    #[test]
+    fn a_search_finds_a_setting_by_key_label_description_or_group() {
+        assert_eq!(found("fontsize"), ["fontSize"], "the key, whatever the case");
+        assert_eq!(found("Font size"), ["fontSize"], "the label's words");
+        assert!(found("ConPTY").contains(&"conpty".to_string()), "a word of the description");
+        let agents = found("agents");
+        for s in settings().iter().filter(|s| s.group == "Agents") {
+            assert!(agents.contains(&s.key.to_string()), "the group finds {}", s.key);
+        }
+        assert_eq!(found("sidebar width"), ["sidebarWidth"], "every word, not any");
+        assert!(found("sidebar nothing-like-this").is_empty());
+        assert!(found("zzzz").is_empty());
+        assert_eq!(found("").len(), settings().len(), "a blank query finds every row");
+        assert_eq!(found("  \t ").len(), settings().len());
+    }
+
+    #[test]
+    fn a_search_finds_a_setting_of_every_kind() {
+        for (query, key) in [
+            ("rail position", "focusRailPosition"), // choice
+            ("option meta", "macOptionIsMeta"),     // bool
+            ("scrollback", "scrollback"),           // number
+            ("external editor", "externalEditor"),  // text
+            ("keybindings", "keybindings"),         // read-only
+        ] {
+            assert!(found(query).contains(&key.to_string()), "{query} finds {key}");
+        }
+    }
+
+    #[test]
+    fn typed_text_is_written_as_its_kind_or_refused_with_why() {
+        let path = temp_config("text");
+        for (key, text, written) in [
+            ("focusRailPosition", "top", json!("top")),
+            ("agentsPerTab", " 6 ", json!(6)), // a choice of numbers
+            ("persistSessions", "false", json!(false)),
+            ("fontSize", "14", json!(14)),
+            ("teamCostWarnUsd", "1.25", json!(1.25)),
+            ("externalEditor", "subl -n", json!("subl -n")),
+        ] {
+            set_config_text_in(&path, key, text).unwrap();
+            assert_eq!(read(&path)[key], written, "{key} = {text:?}");
+        }
+        let before = std::fs::read_to_string(&path).unwrap();
+        for (key, text, says) in [
+            ("focusRailPosition", "left", "focusRailPosition does not take \"left\""),
+            ("agentsPerTab", "5", "agentsPerTab does not take \"5\""),
+            ("persistSessions", "yes", "persistSessions takes true or false, not yes"),
+            ("fontSize", "abc", "fontSize takes a number, not abc"),
+            ("fontSize", "200", "fontSize does not take 200"),
+            ("scrollback", "1.5", "scrollback does not take 1.5"),
+            ("keybindings", "{}", "keybindings is edited in mirador.json itself"),
+            ("noSuchKey", "1", "mirador.json has no setting noSuchKey"),
+        ] {
+            assert_eq!(set_config_text_in(&path, key, text).unwrap_err(), says, "{key} = {text:?}");
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before, "a refused value changes nothing");
+
+        for key in ["focusRailPosition", "agentsPerTab", "persistSessions", "fontSize", "externalEditor"] {
+            set_config_text_in(&path, key, "  ").unwrap();
+            assert!(read(&path).get(key).is_none(), "blank text removes {key}");
+        }
+        assert_eq!(read(&path), json!({ "teamCostWarnUsd": 1.25 }));
         let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 
