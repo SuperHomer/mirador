@@ -4014,6 +4014,13 @@ button.inbox-update:hover {
   color: var(--subtext);
 }
 
+/* An idle tile's line: its words shrink, and its Send link stays. */
+.grid-tile-idle {
+  display: flex;
+  align-items: baseline;
+  gap: 0.3em;
+}
+
 /* Its terminal, and its subagent sheet over it when open. */
 .grid-tile-body {
   position: relative;
@@ -4161,6 +4168,18 @@ button.inbox-update:hover {
 
 .focus-note {
   color: var(--subtext);
+  display: flex;
+  align-items: baseline;
+  gap: 0.3em;
+}
+
+/* A line's words before a link that must stay: the only part that
+   shrinks, cut with an ellipsis (a flex row's only shrinkable item). */
+.line-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Its terminal, and its subagent sheet over it when open. */

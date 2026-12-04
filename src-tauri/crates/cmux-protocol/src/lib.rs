@@ -610,6 +610,10 @@ pub enum Request {
         /// Absent from older CLIs, which then only record the session.
         #[serde(default)]
         event: Option<String>,
+        /// Why a `session-start` came (Claude Code's `source`: "startup",
+        /// "resume", "clear", "compact"); absent from older CLIs.
+        #[serde(default)]
+        source: Option<String>,
         /// The session's transcript (`transcript_path` in the hook's
         /// payload): where its subagents' transcripts are found.
         #[serde(default)]
@@ -1430,6 +1434,11 @@ pub struct AgentInfo {
     /// from its transcript when it started waiting; absent otherwise.
     #[serde(default)]
     pub asking: Option<Asking>,
+    /// The shells a Claude Code agent left running in the background when
+    /// its turn ended and has not heard the end of; empty unless it is
+    /// idle.
+    #[serde(default)]
+    pub background: Vec<BackgroundTask>,
     /// What its own terminal title says it is on — the session's name or a
     /// task summary — when that adds to the role (`agents::title_topic`).
     #[serde(default)]
@@ -1511,6 +1520,18 @@ pub struct TelegramBridge {
 pub struct Asking {
     pub tool: String,
     pub summary: String,
+}
+
+/// A shell an agent started in the background and has not yet heard the
+/// end of: Claude Code's id for it, what it runs in a line (its
+/// description, else its command), and when the call that started it was
+/// made.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundTask {
+    pub id: String,
+    pub summary: String,
+    pub started_ms: Option<u64>,
 }
 
 /// What one transcript adds up to: the model, the tokens, the tasks.

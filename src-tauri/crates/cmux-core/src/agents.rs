@@ -460,6 +460,14 @@ pub fn model_flag(args: &str) -> Option<String> {
 /// prompt, a question) or the reminder that it has been idle a while, which
 /// changes nothing — it already stopped. Claude Code names the kind in
 /// `notification_type`; without it the message is all there is.
+/// Whether a hook says the agent's process (re)started its session: a
+/// `session-start`, except the one Claude Code sends after compacting,
+/// from the same process with its background shells still running. One
+/// with no `source`, from an older `mira`, counts as a start.
+pub fn marks_session_start(event: &str, source: Option<&str>) -> bool {
+    event == "session-start" && source != Some("compact")
+}
+
 pub fn hook_status(
     event: &str,
     notification_type: Option<&str>,
@@ -1712,6 +1720,15 @@ mod tests {
     }
 
     #[test]
+    fn only_a_session_start_not_from_compacting_marks_a_start() {
+        for source in [Some("startup"), Some("resume"), Some("clear"), None] {
+            assert!(marks_session_start("session-start", source), "{source:?}");
+        }
+        assert!(!marks_session_start("session-start", Some("compact")), "the same process, its shells still running");
+        assert!(!marks_session_start("stop", None));
+    }
+
+    #[test]
     fn hook_events_set_the_status() {
         use AgentStatus::*;
         assert_eq!(hook_status("prompt-submit", None, None), Some(Working));
@@ -2160,6 +2177,7 @@ mod tests {
             status: None,
             message: None,
             asking: None,
+            background: Vec::new(),
             topic: None,
             since_ms: None,
             cwd: None,

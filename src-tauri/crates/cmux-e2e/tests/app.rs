@@ -269,6 +269,7 @@ fn a_codex_reports_its_turn_through_notify_and_keeps_the_persons_own() {
         session_id: Some(thread.clone()),
         job: None,
         event: Some("stop".into()),
+        source: None,
         transcript_path: None,
         notification_type: None,
         message: None,

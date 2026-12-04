@@ -22,7 +22,13 @@
 //!   ([`bash_verdict`]): denied, it is refused; asked, or matched by no
 //!   rule, it raises the permission prompt `!ask` does; allowed, it runs
 //!   through `sh` with no prompt, then the turn goes on as any message's.
-//!   Each is logged as a `bash` event. `/exit` exits.
+//!   Each is logged as a `bash` event. `!bg <description>` writes its
+//!   turn as a Bash call run in the background, the shell left running
+//!   when the turn ends; `!bgdone` writes the `<task-notification>` that
+//!   shell's end wakes Claude Code with, as the next turn's prompt. A
+//!   message containing `!compact` first sends the `session-start` hook
+//!   Claude Code sends after compacting (`source: compact`).
+//!   `/exit` exits.
 //!   `!size` (as either) prints its terminal's size, `stty size`'s rows and
 //!   columns: the size whatever draws the pane last gave its PTY. `!menu`
 //!   (as either) draws a numbered menu as its last lines, `❯ 1. Yes`, and
@@ -238,6 +244,55 @@ fn transcript_turn(path: &std::path::Path, n: u32, message: &str) {
             "stop_reason": "end_turn",
         } }),
     ];
+    append(path, &lines);
+}
+
+/// Appends a turn that leaves a shell in the background, as Claude Code
+/// writes one: the call with `run_in_background`, and a result that only
+/// says it started, its task id in `toolUseResult`.
+fn background_turn(path: &std::path::Path, n: u32, message: &str, description: &str, task: &str) {
+    let id = format!("toolu_{}_{n}", std::process::id());
+    let at = cmux_e2e::timestamp();
+    let input = serde_json::json!({ "command": "sleep 600", "description": description, "run_in_background": true });
+    append(path, &[
+        serde_json::json!({ "type": "user", "timestamp": at, "message": { "role": "user", "content": message } }),
+        serde_json::json!({ "type": "assistant", "timestamp": at, "message": {
+            "id": format!("msg_{}_{n}", std::process::id()),
+            "role": "assistant",
+            "content": [{ "type": "tool_use", "id": id, "name": "Bash", "input": input }],
+        } }),
+        serde_json::json!({ "type": "user", "timestamp": at, "message": { "role": "user", "content": [
+            { "type": "tool_result", "tool_use_id": id, "content": format!("Command running in background with ID: {task}."), "is_error": false }
+        ] }, "toolUseResult": { "stdout": "", "stderr": "", "backgroundTaskId": task } }),
+        serde_json::json!({ "type": "assistant", "timestamp": at, "message": {
+            "id": format!("msg_{}_{n}_reply", std::process::id()),
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "started it in the background" }],
+            "stop_reason": "end_turn",
+        } }),
+    ]);
+}
+
+/// Appends the turn a background shell's end starts: its notification as
+/// the prompt, and a reply.
+fn notified_turn(path: &std::path::Path, n: u32, task: &str) {
+    let at = cmux_e2e::timestamp();
+    let notification = format!(
+        "<task-notification>\n<task-id>{task}</task-id>\n<status>completed</status>\n<summary>Background command completed (exit code 0)</summary>\n</task-notification>"
+    );
+    append(path, &[
+        serde_json::json!({ "type": "user", "timestamp": at, "message": { "role": "user", "content": notification } }),
+        serde_json::json!({ "type": "assistant", "timestamp": at, "message": {
+            "id": format!("msg_{}_{n}_reply", std::process::id()),
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "it finished" }],
+            "stop_reason": "end_turn",
+        } }),
+    ]);
+}
+
+/// Appends `lines` in one write, each a line.
+fn append(path: &std::path::Path, lines: &[serde_json::Value]) {
     let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = f.write_all(text.as_bytes());
@@ -537,6 +592,8 @@ fn main() {
         transcript_turn(path, turns, task);
     }
     let mut sessions = 1;
+    // The shells `!bg` left running, the latest last.
+    let mut shells: Vec<String> = Vec::new();
     let mut rollout = if kind == "codex" { open_rollout(sessions) } else { None };
     let mut editor = LineEditor::new();
     while let Some(message) = editor.next_line() {
@@ -600,6 +657,12 @@ fn main() {
             println!("? allow Bash (fake permission prompt)");
             continue;
         }
+        if message.contains("!compact") {
+            hook(
+                "session-start",
+                serde_json::json!({ "session_id": session, "transcript_path": transcript, "source": "compact" }),
+            );
+        }
         hook("prompt-submit", serde_json::json!({ "session_id": session }));
         if let (Some(command), Some("allow")) = (&bash, verdict) {
             let ok = std::process::Command::new("sh").args(["-c", command]).status().is_ok_and(|s| s.success());
@@ -607,7 +670,17 @@ fn main() {
         }
         if let Some(path) = &transcript {
             turns += 1;
-            transcript_turn(path, turns, &message);
+            if let Some(description) = message.trim().strip_prefix("!bg ") {
+                let task = format!("bg{pid}x{turns}");
+                background_turn(path, turns, &message, description, &task);
+                shells.push(task);
+            } else if message.trim() == "!bgdone" {
+                if let Some(task) = shells.pop() {
+                    notified_turn(path, turns, &task);
+                }
+            } else {
+                transcript_turn(path, turns, &message);
+            }
         }
         std::thread::sleep(turn);
         println!("done: {}", message.lines().next().unwrap_or_default());

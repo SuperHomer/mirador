@@ -344,6 +344,7 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
             session_id,
             job,
             event,
+            source,
             notification_type,
             message,
             transcript_path,
@@ -374,6 +375,7 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
             }
             let pane = resolve_pane(&state, pane_id, tty, job)
                 .ok_or("could not resolve the pane for this agent session")?;
+            let turn_ended = matches!(event.as_deref(), Some("stop" | "stop-failure"));
             let turn = {
                 let mut meta = state.meta.lock().unwrap();
                 if !hook_fits(harness, meta.get(&pane).and_then(|m| m.harness())) {
@@ -396,7 +398,6 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
                 // A turn's end is news even with the status unchanged: a
                 // Codex reports only that, Idle again each turn, and
                 // `agent wait` ends on a status newer than its start.
-                let turn_ended = matches!(event.as_deref(), Some("stop" | "stop-failure"));
                 if let Some(status) = status {
                     if entry.agent_status != Some(status) || turn_ended {
                         entry.agent_status = Some(status);
@@ -411,6 +412,13 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
                     if status != cmux_protocol::AgentStatus::NeedsYou {
                         entry.agent_asking = None;
                     }
+                    if status != cmux_protocol::AgentStatus::Idle {
+                        entry.agent_background.clear();
+                    }
+                }
+                if event.as_deref().is_some_and(|e| cmux_core::agents::marks_session_start(e, source.as_deref())) {
+                    entry.agent_session_started_ms = Some(crate::runs::now_ms());
+                    entry.agent_background.clear();
                 }
                 cmux_core::tasks::status_event(&pane, before, entry.status())
             };
@@ -424,6 +432,15 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
                 let asking = state.trails.lock().unwrap().read(&path).and_then(|t| t.asking());
                 if let Some(entry) = state.meta.lock().unwrap().get_mut(&pane) {
                     entry.agent_asking = asking;
+                }
+            }
+            // What an idle agent still waits on: the shells it left in the
+            // background, read as its turn ends.
+            if let Some(path) = transcript.clone().filter(|_| turn_ended) {
+                let background = state.trails.lock().unwrap().read(&path).map(|t| t.background().to_vec());
+                if let Some(entry) = state.meta.lock().unwrap().get_mut(&pane) {
+                    entry.agent_background =
+                        cmux_core::trail::since_start(background.unwrap_or_default(), entry.agent_session_started_ms);
                 }
             }
             if permission {

@@ -185,7 +185,9 @@ sandbox's PATH as `claude` and `codex`, logs how it was started, records
 its session through the real `mira claude-hook`, and echoes input. As
 `claude` it also answers the skills probe (`E2E_SKILLS`), turns each
 message — a bracketed paste is one — into a turn with `prompt-submit` and
-`stop` hooks (`E2E_TURN_MS`), and raises a permission prompt on `!ask`.
+`stop` hooks (`E2E_TURN_MS`), raises a permission prompt on `!ask`,
+leaves a shell in the background on `!bg <description>`, ended by
+`!bgdone`, and sends the after-compacting `session-start` on `!compact`.
 As either, it draws an input box when ready for a message (`❯ `, `› `),
 which a send waits for; `!menu` draws a numbered menu no hook reports;
 and `E2E_WELCOME=1` starts it on a welcome screen with no input box. So a

@@ -39,12 +39,13 @@ downloads, the feature tour and the keybinding reference.
   for its agents' live terminals in one grid — Claude Code, Codex,
   OpenCode, Pi, Gemini CLI, Amp, Aider and more, found by their process —
   each with its role, model and (Claude Code) whether it is working, idle,
-  or waiting on you; type into any of them from there. The tab's other
-  panes — terminals, browsers, diffs and graphs — come after them as
-  **Tools**, live too, and the sidebar lists them under the tab. The same
-  key switches back, and each tab remembers its view across restarts. The
-  sidebar's **Splits · Wall · Tasks · Board** switch turns it over to the
-  tab's task board.
+  or waiting on you — an idle one also says which background shells it
+  left running, until each ends; type into any of them from there. The
+  tab's other panes — terminals, browsers, diffs and graphs — come after
+  them as **Tools**, live too, and the sidebar lists them under the tab.
+  The same key switches back, and each tab remembers its view across
+  restarts. The sidebar's **Splits · Wall · Tasks · Board** switch turns
+  it over to the tab's task board.
   **Agent roles** (`.mirador/roles/*.md` in the repository, or your own)
   start Claude Code, Codex, Pi or OpenCode with their own model, prompt
   and shared way of working (`mira agent new --role reviewer "…"`). **Teams**

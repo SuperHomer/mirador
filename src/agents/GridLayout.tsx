@@ -13,7 +13,7 @@ import { useUiStore, WallFilter } from "../state/uiStore";
 import { getTerminal } from "../terminal/registry";
 import { modelName, useAgentActivity } from "./ActivityPanel";
 import { AgentStatusBar } from "./AgentStatusBar";
-import { STATUS_LABEL, StatusMark, StatusPip } from "./StatusMark";
+import { STATUS_LABEL, StatusMark, StatusPip, capitalize, shellList, waitingOn } from "./StatusMark";
 import { SubagentSheet } from "./SubagentSheet";
 import { elapsed } from "./time";
 import { AskingLine } from "./AskingLine";
@@ -122,7 +122,7 @@ export function GridLayout({
               >
                 <span>{i + 1}</span>
                 {agentsOn.map((a) => (
-                  <StatusPip key={a.paneId} status={a.status} />
+                  <StatusPip key={a.paneId} status={a.status} background={a.background} />
                 ))}
                 {i !== page && asking > 0 && <span className="grid-page-asking">{asking}</span>}
               </button>
@@ -192,6 +192,7 @@ function GridTile({
   const [sheetOpen, setSheetOpen] = useState(false);
   const { activity } = useAgentActivity(pane, visible && agent.hasActivity);
   const status = agent.status;
+  const shells = waitingOn(agent.background, true);
   const model = modelName(activity?.session.model ?? null) ?? modelName(agent.model);
   const task = agent.topic ?? activity?.session.tasks?.current ?? null;
   const focus = () => {
@@ -202,7 +203,7 @@ function GridTile({
     <div className={`grid-tile${status ? ` ${status}` : ""}${unread ? " unread" : ""}`}>
       <div className="grid-tile-head">
         <div className="grid-tile-line">
-          <StatusMark status={status} small />
+          <StatusMark status={status} background={agent.background} small />
           <span className="grid-tile-name">{agentLabel(agent)}</span>
           {status && (
             <span className={`grid-tile-status ${status}`}>
@@ -217,9 +218,13 @@ function GridTile({
         {status === "needsYou" ? (
           <AskingLine agent={agent} className="grid-tile-ask" />
         ) : status === "idle" ? (
-          (agent.topic || canSend) && (
-            <div className="grid-tile-task">
-              {agent.topic ? `Last: ${agent.topic} ` : ""}
+          (shells || agent.topic || canSend) && (
+            <div className="grid-tile-task grid-tile-idle">
+              {(shells || agent.topic) && (
+                <span className="line-text" title={shells ? shellList(agent.background, now) : undefined}>
+                  {[shells && `${capitalize(shells)}.`, agent.topic && `Last: ${agent.topic}`].filter(Boolean).join(" ")}
+                </span>
+              )}
               {canSend && <SendNextTask pane={agent.paneId} label="Send next task…" />}
             </div>
           )

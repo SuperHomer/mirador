@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::io::BufRead;
 use std::path::Path;
 
-use cmux_protocol::{ActionDetail, ActionKind, ActionStatus, TrailAction, TrailTurn};
+use cmux_protocol::{ActionDetail, ActionKind, ActionStatus, BackgroundTask, TrailAction, TrailTurn};
 use serde_json::Value;
 
 use crate::transcript::{parse_timestamp, text, Feed};
@@ -34,6 +34,11 @@ pub struct Trail {
     turns: Vec<TrailTurn>,
     /// Calls awaiting their result: where their action is.
     pending: HashMap<String, (usize, usize)>,
+    /// What each pending shell command says it does, for the shell it
+    /// becomes if it goes to the background.
+    described: HashMap<String, String>,
+    /// Shells running in the background, in the order they started.
+    background: Vec<BackgroundTask>,
 }
 
 impl Feed for Trail {
@@ -56,6 +61,13 @@ impl Feed for Trail {
                 }
             }
             Some("user") => self.user(&entry, ms),
+            // The same notification, queued while the agent was busy: the
+            // queue's line when it arrives, the attachment when the agent
+            // takes it in mid-turn. Whichever comes first ends the shell.
+            Some("queue-operation") => self.notified(entry["content"].as_str()),
+            Some("attachment") if entry["attachment"]["type"] == "queued_command" => {
+                self.notified(entry["attachment"]["prompt"].as_str())
+            }
             _ => {}
         }
     }
@@ -78,11 +90,42 @@ impl Trail {
         Some(cmux_protocol::Asking { tool: action.tool.clone(), summary: action.summary.clone() })
     }
 
+    /// The shells the agent left running in the background and has not
+    /// heard the end of, oldest first: what it waits on when it looks idle.
+    pub fn background(&self) -> &[BackgroundTask] {
+        &self.background
+    }
+
+    /// A `<task-notification>` says a background task ended. A Monitor's
+    /// events come the same way, but its id was never a shell's.
+    fn notified(&mut self, text: Option<&str>) {
+        let Some(id) = text.filter(|t| t.trim_start().starts_with("<task-notification>")).and_then(|t| tag(t, "task-id")) else {
+            return;
+        };
+        self.background.retain(|task| task.id != id);
+    }
+
     fn assistant(&mut self, message: &Value, ms: Option<u64>) {
         let blocks = message["content"].as_array().map(Vec::as_slice).unwrap_or(&[]);
         for block in blocks.iter().filter(|b| b["type"] == "tool_use") {
             let Some(id) = text(&block["id"]) else { continue };
             let tool = text(&block["name"]).unwrap_or_default();
+            let input = &block["input"];
+            match tool.as_str() {
+                "Bash" => {
+                    if let Some(description) = text(&input["description"]) {
+                        self.described.insert(id.clone(), one_line(&description));
+                    }
+                }
+                // The agent ending a shell itself, by today's tool or the
+                // one before it.
+                "TaskStop" | "KillShell" => {
+                    if let Some(task) = text(&input["task_id"]).or_else(|| text(&input["shell_id"])) {
+                        self.background.retain(|b| b.id != task);
+                    }
+                }
+                _ => {}
+            }
             if self.turns.is_empty() {
                 self.turns.push(turn(None, ms));
             }
@@ -90,7 +133,7 @@ impl Trail {
             let actions = &mut self.turns[t].actions;
             self.pending.insert(id.clone(), (t, actions.len()));
             actions.push(TrailAction {
-                summary: summarize(&tool, &block["input"]),
+                summary: summarize(&tool, input),
                 kind: action_kind(&tool),
                 id,
                 tool,
@@ -109,7 +152,9 @@ impl Trail {
         let mut results = false;
         for block in blocks.iter().filter(|b| b["type"] == "tool_result") {
             results = true;
-            let Some((t, a)) = block["tool_use_id"].as_str().and_then(|id| self.pending.remove(id)) else {
+            let Some(id) = block["tool_use_id"].as_str() else { continue };
+            let described = self.described.remove(id);
+            let Some((t, a)) = self.pending.remove(id) else {
                 continue;
             };
             // Its own turn's, which a late result is not the latest of.
@@ -123,6 +168,12 @@ impl Trail {
                 action.exit_code = exit_code(&output);
             }
             action.output = head(&output);
+            // A command run in the background, or moved there when it ran
+            // past its timeout: its result is only that it started.
+            if let Some(task) = text(&entry["toolUseResult"]["backgroundTaskId"]) {
+                let summary = described.unwrap_or_else(|| action.summary.clone());
+                self.background.push(BackgroundTask { id: task, summary, started_ms: action.started_ms.or(ms) });
+            }
         }
         if results {
             return;
@@ -133,6 +184,7 @@ impl Trail {
             _ => blocks.iter().find(|b| b["type"] == "text").and_then(|b| b["text"].as_str()),
         };
         let Some(prompt) = prompt else { return };
+        self.notified(Some(prompt));
         // A call still awaiting its result when the agent moves on never
         // gets one, unless it comes late — which then wins.
         for &(t, a) in self.pending.values() {
@@ -207,6 +259,22 @@ pub(crate) fn summarize(tool: &str, input: &Value) -> String {
         Some((_, s)) => one_line(&format!("{tool}: {s}")),
         None => tool.to_string(),
     }
+}
+
+/// The background shells that can still be running in a session started
+/// (or resumed) at `session_start`: a Claude Code that quits kills its
+/// shells and writes nothing of it, so one from before the start is gone.
+/// One with no time is kept only when no start is known either.
+pub fn since_start(tasks: Vec<BackgroundTask>, session_start: Option<u64>) -> Vec<BackgroundTask> {
+    let Some(start) = session_start else { return tasks };
+    tasks.into_iter().filter(|t| t.started_ms.is_some_and(|ms| ms >= start)).collect()
+}
+
+/// What a `<name>…</name>` tag holds, the first of them.
+fn tag<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let start = text.find(&format!("<{name}>"))? + name.len() + 2;
+    let len = text[start..].find(&format!("</{name}>"))?;
+    Some(text[start..start + len].trim()).filter(|t| !t.is_empty())
 }
 
 /// A result's text: a string, or its text blocks, an image as `[image]`.
@@ -380,6 +448,119 @@ mod tests {
             trail.feed(line);
         }
         trail.asking().map(|a| (a.tool, a.summary))
+    }
+
+    fn background(lines: &[&str]) -> Vec<(String, String)> {
+        let mut trail = Trail::default();
+        for line in lines {
+            trail.feed(line);
+        }
+        trail.background().iter().map(|b| (b.id.clone(), b.summary.clone())).collect()
+    }
+
+    /// A Bash call's result once Claude Code has put it in the background.
+    fn backgrounded(call_id: &str, task: &str, at: &str) -> String {
+        format!(r#"{{"type":"user","timestamp":"2026-10-25T09:00:{at}.000Z","message":{{"role":"user","content":[{{"tool_use_id":"{call_id}","type":"tool_result","content":"Command running in background with ID: {task}. Output is being written to: /tmp/tasks/{task}.output.","is_error":false}}]}},"toolUseResult":{{"stdout":"","stderr":"","interrupted":false,"isImage":false,"noOutputExpected":false,"backgroundTaskId":"{task}"}}}}"#)
+    }
+
+    fn notification(task: &str, status: &str) -> String {
+        format!(r#"<task-notification>\n<task-id>{task}</task-id>\n<tool-use-id>toolu_x</tool-use-id>\n<output-file>/tmp/tasks/{task}.output</output-file>\n<status>{status}</status>\n<summary>Background command \"Run the tests\" {status} (exit code 0)</summary>\n</task-notification>"#)
+    }
+
+    #[test]
+    fn keeps_the_shells_left_running_in_the_background() {
+        let start = call("b1", "Bash", r#"{"command":"cargo test --workspace","description":"Run the tests","run_in_background":true}"#, "01");
+        let lines = [prompt("Test it", "00"), start.clone(), backgrounded("b1", "bzi7p9e6c", "02")];
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        assert_eq!(background(&lines), vec![("bzi7p9e6c".into(), "Run the tests".into())], "its description, not its command");
+        let mut trail = Trail::default();
+        for line in &lines {
+            trail.feed(line);
+        }
+        assert_eq!(trail.background()[0].started_ms, Some(1_792_918_801_000), "when the call was made");
+        assert_eq!(trail.asking(), None, "a background shell asks nothing");
+        // With no description, its command; and one moved there past its
+        // timeout, never asked to run in the background, counts the same.
+        let timed_out = call("b2", "Bash", r#"{"command":"npm run build"}"#, "01");
+        assert_eq!(
+            background(&[&prompt("Build", "00"), &timed_out, &backgrounded("b2", "bw9e33vv4", "09")]),
+            vec![("bw9e33vv4".into(), "npm run build".into())]
+        );
+        // An ordinary command's result starts nothing.
+        let plain = call("b3", "Bash", r#"{"command":"ls","description":"List"}"#, "01");
+        assert_eq!(background(&[&prompt("Look", "00"), &plain, &result("b3", r#""a\nb""#, false, "02")]), vec![]);
+    }
+
+    #[test]
+    fn a_shell_ends_at_its_notification_in_whichever_form_it_comes() {
+        let start = call("b1", "Bash", r#"{"command":"sleep 60","description":"Wait","run_in_background":true}"#, "01");
+        let started = backgrounded("b1", "bzi7p9e6c", "02");
+        let ended = notification("bzi7p9e6c", "completed");
+        // As the prompt that wakes an idle agent.
+        let woken = format!(r#"{{"type":"user","timestamp":"2026-10-25T09:00:30.000Z","message":{{"role":"user","content":"{ended}"}}}}"#);
+        assert_eq!(background(&[&prompt("Go", "00"), &start, &started, &woken]), vec![]);
+        // Queued while the agent was busy: the queue's line, then the
+        // attachment it is taken in as; either alone ends it.
+        let queued = format!(r#"{{"type":"queue-operation","operation":"enqueue","timestamp":"2026-10-25T09:00:30.000Z","sessionId":"s","content":"{ended}"}}"#);
+        let attached = format!(r#"{{"parentUuid":"p","isSidechain":false,"attachment":{{"type":"queued_command","prompt":"{ended}","commandMode":"task-notification"}},"type":"attachment","uuid":"u","timestamp":"2026-10-25T09:00:31.000Z"}}"#);
+        assert_eq!(background(&[&prompt("Go", "00"), &start, &started, &queued]), vec![]);
+        assert_eq!(background(&[&prompt("Go", "00"), &start, &started, &attached]), vec![]);
+        assert_eq!(background(&[&prompt("Go", "00"), &start, &started, &queued, &attached]), vec![]);
+        // Failed or killed, it has ended all the same.
+        let failed = format!(r#"{{"type":"queue-operation","operation":"enqueue","content":"{}"}}"#, notification("bzi7p9e6c", "failed"));
+        assert_eq!(background(&[&prompt("Go", "00"), &start, &started, &failed]), vec![]);
+    }
+
+    #[test]
+    fn a_shell_ends_when_the_agent_stops_it() {
+        let start = call("b1", "Bash", r#"{"command":"npm run dev","run_in_background":true}"#, "01");
+        let started = backgrounded("b1", "b6a2qq1p3", "02");
+        let stop = call("s1", "TaskStop", r#"{"task_id":"b6a2qq1p3"}"#, "05");
+        assert_eq!(background(&[&prompt("Serve", "00"), &start, &started, &stop]), vec![]);
+        let kill = call("s1", "KillShell", r#"{"shell_id":"b6a2qq1p3"}"#, "05");
+        assert_eq!(background(&[&prompt("Serve", "00"), &start, &started, &kill]), vec![]);
+    }
+
+    #[test]
+    fn a_notification_for_another_task_changes_nothing() {
+        let start = call("b1", "Bash", r#"{"command":"sleep 60","run_in_background":true}"#, "01");
+        let started = backgrounded("b1", "bzi7p9e6c", "02");
+        // A Monitor's event: an id of its own, and no status.
+        let event = r#"<task-notification>\n<task-id>m4k2</task-id>\n<summary>Monitor event: build finished</summary>\n</task-notification>"#;
+        let monitor = format!(r#"{{"type":"user","timestamp":"2026-10-25T09:00:30.000Z","message":{{"role":"user","content":"{event}"}}}}"#);
+        assert_eq!(background(&[&prompt("Go", "00"), &start, &started, &monitor]), vec![("bzi7p9e6c".into(), "sleep 60".into())]);
+    }
+
+    #[test]
+    fn of_two_shells_the_one_still_running_stays() {
+        let first = call("b1", "Bash", r#"{"command":"npm run dev","description":"Serve the app","run_in_background":true}"#, "01");
+        let second = call("b2", "Bash", r#"{"command":"cargo test","description":"Run the tests","run_in_background":true}"#, "03");
+        let ended = format!(r#"{{"type":"queue-operation","operation":"enqueue","content":"{}"}}"#, notification("bbbbbbbb2", "completed"));
+        let both = [
+            prompt("Go", "00"),
+            first,
+            backgrounded("b1", "baaaaaaa1", "02"),
+            second,
+            backgrounded("b2", "bbbbbbbb2", "04"),
+        ];
+        let mut lines: Vec<&str> = both.iter().map(String::as_str).collect();
+        assert_eq!(
+            background(&lines),
+            vec![("baaaaaaa1".into(), "Serve the app".into()), ("bbbbbbbb2".into(), "Run the tests".into())],
+            "in the order they started"
+        );
+        lines.push(&ended);
+        assert_eq!(background(&lines), vec![("baaaaaaa1".into(), "Serve the app".into())]);
+    }
+
+    #[test]
+    fn a_shell_from_before_the_session_s_start_is_gone() {
+        let shell = |id: &str, ms: Option<u64>| BackgroundTask { id: id.into(), summary: "s".into(), started_ms: ms };
+        let ids = |tasks: Vec<BackgroundTask>| tasks.into_iter().map(|t| t.id).collect::<Vec<_>>();
+        let tasks = vec![shell("before", Some(1_000)), shell("at", Some(2_000)), shell("after", Some(3_000)), shell("untimed", None)];
+        assert_eq!(ids(since_start(tasks.clone(), Some(2_000))), ["at", "after"]);
+        // No start known: nothing to tell them by, so all stay.
+        assert_eq!(ids(since_start(tasks, None)), ["before", "at", "after", "untimed"]);
     }
 
     #[test]

@@ -2515,8 +2515,19 @@ fn render_agents(agents: &[serde_json::Value]) {
         if let Some(message) = a["message"].as_str() {
             line.push_str(&format!("  — {message}"));
         }
+        if let Some(waiting) = waiting_on(&a["background"]) {
+            line.push_str(&format!("  — {waiting}"));
+        }
         println!("{line}");
     }
+}
+
+/// What an idle agent still waits on, in a few words: its background
+/// shells, by what each runs.
+fn waiting_on(background: &serde_json::Value) -> Option<String> {
+    let shells: Vec<&str> = background.as_array()?.iter().filter_map(|b| b["summary"].as_str()).collect();
+    let plural = if shells.len() == 1 { "" } else { "s" };
+    (!shells.is_empty()).then(|| format!("waiting on {} background shell{plural}: {}", shells.len(), shells.join("; ")))
 }
 
 /// An agent's activity: the session's line, then one per subagent with
@@ -3419,6 +3430,7 @@ fn claude_hook(event: &str) -> Result<(), String> {
             session_id: Some(session_id.to_string()),
             job: job.clone(),
             event: Some(event.to_string()),
+            source: payload["source"].as_str().map(String::from),
             transcript_path: payload["transcript_path"].as_str().map(String::from),
             notification_type: payload["notification_type"].as_str().map(String::from),
             message: payload["message"].as_str().map(String::from),
@@ -3493,6 +3505,7 @@ fn agent_hook(harness: cmux_protocol::Harness, event: &str, session_id: Option<S
         session_id,
         job: None,
         event: Some(event.to_string()),
+        source: None,
         transcript_path: None,
         notification_type: None,
         message,
@@ -3632,6 +3645,16 @@ fn install() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_idle_agent_s_line_names_the_shells_it_waits_on() {
+        let one = serde_json::json!([{ "id": "b1", "summary": "Run the tests", "startedMs": 1 }]);
+        assert_eq!(waiting_on(&one).as_deref(), Some("waiting on 1 background shell: Run the tests"));
+        let two = serde_json::json!([{ "id": "b1", "summary": "Serve" }, { "id": "b2", "summary": "Test" }]);
+        assert_eq!(waiting_on(&two).as_deref(), Some("waiting on 2 background shells: Serve; Test"));
+        assert_eq!(waiting_on(&serde_json::json!([])), None);
+        assert_eq!(waiting_on(&serde_json::Value::Null), None, "an older app sends none");
+    }
 
     /// A Pi's activity is what it reported, and nothing it never counted:
     /// no tokens, no subagents, no cost.

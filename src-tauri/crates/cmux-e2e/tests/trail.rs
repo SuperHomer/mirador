@@ -135,3 +135,49 @@ fn an_agent_s_activity_says_what_it_cost() {
     assert!(line.contains("$0.0023"), "{line}");
     assert!(out.lines().any(|l| l.starts_with("cost      $0.0023  at API list prices")), "{out}");
 }
+
+/// An agent whose turn ended with a shell left in the background (#336):
+/// idle, and waiting on that shell, by what it runs, until the shell's
+/// notification comes.
+#[test]
+fn an_idle_agent_says_which_background_shells_it_waits_on() {
+    e2e!();
+    let mut sb = Sandbox::new("bgshell");
+    sb.set_env("E2E_TURN_MS", "200");
+    sb.launch();
+    let shell = sb.first_pane();
+    let (code, out, err) = sb.mira(Some(&shell), &["agent", "new"]);
+    assert_eq!(code, 0, "{err}");
+    let pane = out.trim().to_string();
+    sb.wait_for("the agent's session", LONG, || sb.events("hooked", &pane).into_iter().next());
+    let me = || {
+        let agents = sb.call(Request::AgentList)["agents"].as_array().cloned().unwrap_or_default();
+        agents.into_iter().find(|a| a["paneId"] == pane.as_str())
+    };
+
+    let (code, _, err) = sb.mira(Some(&shell), &["agent", "send", &pane, "--wait", "--timeout", "40", "!bg Run the tests"]);
+    assert_eq!(code, 0, "{err}");
+    let agent = sb.wait_for("the shell it waits on", LONG, || me().filter(|a| a["background"].as_array().is_some_and(|b| !b.is_empty())));
+    assert_eq!(agent["status"], "idle", "{agent}");
+    let shells = agent["background"].as_array().unwrap();
+    assert_eq!(shells.len(), 1, "{agent}");
+    assert_eq!(shells[0]["summary"], "Run the tests", "{agent}");
+    let listed = sb.mira(Some(&shell), &["agent", "list"]).1;
+    assert!(listed.contains("idle") && listed.contains("waiting on 1 background shell: Run the tests"), "{listed}");
+
+    // Compacting starts the session again in the same process, the shell
+    // still running: it is still waited on after the next turn.
+    let compacted = sb.events("turn-done", &pane).len() + 1;
+    let (code, _, err) = sb.mira(Some(&shell), &["agent", "send", &pane, "--wait", "--timeout", "40", "go on !compact"]);
+    assert_eq!(code, 0, "{err}");
+    sb.wait_for("the turn after compacting", LONG, || (sb.events("turn-done", &pane).len() >= compacted).then_some(()));
+    let agent = me().unwrap();
+    assert_eq!(agent["status"], "idle", "{agent}");
+    assert_eq!(agent["background"][0]["summary"], "Run the tests", "the shell survives compacting: {agent}");
+
+    // The shell's end wakes it, and once that turn is over it waits on nothing.
+    let (code, _, err) = sb.mira(Some(&shell), &["agent", "send", &pane, "--wait", "--timeout", "40", "!bgdone"]);
+    assert_eq!(code, 0, "{err}");
+    let agent = sb.wait_for("no shell left", LONG, || me().filter(|a| a["background"].as_array().is_some_and(Vec::is_empty)));
+    assert_eq!(agent["status"], "idle", "{agent}");
+}
