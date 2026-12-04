@@ -288,8 +288,15 @@ export const actions: ActionDef[] = [
       const ui = useUiStore.getState();
       const fromBar = !!document.activeElement?.closest(".find-bar");
       const pane = (fromBar ? ui.findPane : null) ?? actionPane();
-      // Only terminals for now: on any other pane, nothing.
-      if (pane && getTerminal(pane)) ui.openFind(pane);
+      if (!pane) return;
+      if (getTerminal(pane)) {
+        ui.openFind(pane);
+        return;
+      }
+      // Settings has a search of its own. Searching the text of the other
+      // panes (diff, graph, notes, browser…) is left for later: nothing.
+      const { snapshot } = useWorkspaceStore.getState();
+      if (snapshot?.settingsPanes.some((s) => s.paneId === pane)) openSettingsSearch("");
     },
   },
   {

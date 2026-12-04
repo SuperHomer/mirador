@@ -15,6 +15,8 @@ const KEYS: [string, string, string][] = [
   ["Inbox", "⌘I", "Ctrl+Shift+I"],
   ["Toggle sidebar", "⌘B", "Ctrl+Shift+B"],
   ["Copy / paste", "⌘C · ⌘V", "Ctrl+Shift+C · Ctrl+Shift+V"],
+  // Not plain Ctrl+F: readline's forward-char.
+  ["Find in a pane", "⌘F", "Ctrl+Shift+F"],
   // Plain Ctrl on purpose, as in Windows Terminal: these type nothing a
   // shell needs.
   ["Zoom terminals in / out", "⌘= · ⌘-", "Ctrl+= · Ctrl+-"],

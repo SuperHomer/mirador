@@ -1,8 +1,12 @@
-type Feature = { icon: string; title: string; body: string; code?: string };
+import { BothKeys } from "./Keys";
+
+/** `keys`, the card's shortcut, ends its last sentence: [macOS, Windows/Linux]. */
+type Feature = { icon: string; title: string; body: string; code?: string; keys?: [string, string] };
 
 const FEATURES: Feature[] = [
   { icon: "⧉", title: "Tabs & splits", body: "Horizontal and vertical splits, rearranged when you like: drag a tab up or down the sidebar, drag a pane by its grip onto another to swap the two or to one of its edges to dock it there, swap a pane with its neighbor, rotate them all, even out their sizes, or lay the tab out side by side, stacked, as a grid or as one main pane beside a stack — from the palette, the swap keys, or <mira layout grid>. Each pane’s terminal moves with it, still running. WebGL rendering with fallback, and flow-controlled PTY streaming — a runaway <cat> can’t freeze the UI. A path a terminal prints, like <src/main.rs:42>, is a link when it exists: a click shows the file in Finder or Explorer — never runs it — or opens the folder. In zsh and PowerShell panes, Tab completes <mira>’s commands and flags (zsh once your <.zshrc> runs <compinit>); anywhere else, <mira completions> prints the script." },
   { icon: "⊕", title: "Terminal zoom", body: "Every terminal’s text a point bigger or smaller at a time — the zoom keys, or Ctrl + wheel over a terminal — and it stays: the size is kept in <mirador.json> as <fontSize> and shows in the Settings pane, and View: Reset Terminal Zoom brings the default back. A program that reads the mouse, like tmux or vim, still gets its own Ctrl + wheel; the keys zoom there too." },
+  { icon: "⌕", title: "Find in a terminal", body: "Search a terminal’s whole scrollback, an agent’s history included. Every match is highlighted in your theme’s colors and counted, and the search can match case, whole words or a regex. Open it with", keys: ["⌘F", "Ctrl+Shift+F"] },
   { icon: "⇣", title: "Drop or paste a file in", body: "Drag files onto a pane and their paths are typed in — onto an agent’s tile on the wall, and they go to that agent. Paste a screenshot and it is saved as a file whose path is typed, so Claude Code attaches it. In an SSH pane, from macOS or Linux, the file is sent to the remote first and the remote’s path is typed: the agent there can read it. Or from a script: <mira send-file shot.png>." },
   { icon: "◎", title: "Inbox & notifications", body: "Panes get an attention ring and tabs light up on OSC 9/99/777 or <mira notify>, and an agent’s alerts say which agent, in which tab — in a team, only a member that needs you, or the team as a whole stopping. <mira hooks setup> lights a tab when a Codex, Pi or OpenCode turn ends too. The Inbox puts every Claude Code agent waiting on you first, across every tab, with what each is asking and Open to go to it — then what happened while you looked away: turns ended, cards moved, notifications. Native alerts when the window is unfocused." },
   { icon: "◔", title: "Agent status bar", body: "Every agent’s pane has a status bar: its harness, model and effort, how full its context is — a Claude Code’s or a Codex’s, and a Pi’s or an OpenCode’s after <mira hooks setup> — and a Claude Code’s subagents: open the sheet for each one with its task list done as a percentage, its model, tokens and run time, running ones first, read from its own transcripts, or with <mira agent activity>. A Claude Code session also shows what it has cost: every reply at its model’s API list price — on a subscription, what it would have cost, not what is billed. What a harness does not report, it says so." },
@@ -60,6 +64,12 @@ export default function Features() {
             <h3 style={{ fontSize: 17, fontWeight: 650 }}>{f.title}</h3>
             <p style={{ color: "var(--subtext)", fontSize: 13.5, lineHeight: 1.6, marginTop: 8 }}>
               <Body text={f.body} />
+              {f.keys && (
+                <>
+                  {" "}
+                  <BothKeys mac={f.keys[0]} other={f.keys[1]} />.
+                </>
+              )}
             </p>
           </div>
         ))}

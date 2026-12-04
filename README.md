@@ -406,6 +406,7 @@ pairs macOS spells with Shift take a second letter instead.
 | ⌘I | Ctrl+Shift+I | Inbox |
 | ⌘B | Ctrl+Shift+B | toggle sidebar |
 | ⌘C / ⌘V (menu) | Ctrl+Shift+C / Ctrl+Shift+V | copy / paste |
+| ⌘F | Ctrl+Shift+F | find in the focused terminal (Settings: its search) |
 | ⌘= / ⌘- | Ctrl+= or Ctrl+Plus / Ctrl+Minus | zoom the terminals in / out |
 | — | Ctrl+0 | reset the terminals' zoom |
 
