@@ -977,7 +977,8 @@ pub struct ResumeFlags<'a> {
 /// typed into a shell, so anything but a plain id is refused rather than
 /// quoted — the session file is not trusted to hold only what we wrote.
 /// A daemon session keeps running on whatever it had, and attaching takes
-/// none of `flags`.
+/// none of `flags`; a lost one starts fresh on them instead (see
+/// [`restore_pane`]).
 pub fn restore_command(agent_session: &str, flags: ResumeFlags) -> Option<String> {
     let (agent, id) = agent_session.split_once(':')?;
     if !is_safe_id(id) {
@@ -1055,13 +1056,26 @@ pub fn claude_session_gone(transcript: Option<&std::path::Path>, id: &str) -> bo
     transcript_config_dir(transcript).is_some_and(|config| config.join("projects").is_dir()) && !transcript.exists()
 }
 
+/// Whether Claude Code's daemon is known to have lost the job `job`: the
+/// hooks reported `transcript` for its session, which says the config
+/// directory it runs under, that directory's `jobs` is there, and the
+/// job's own directory in it (its `CLAUDE_JOB_DIR`, see [`job_from_dir`])
+/// is not. Its attach would then exit at once with "No session matching"
+/// and, on Windows, be offered again on every keypress. With no
+/// transcript known, one not where Claude Code writes it, or no `jobs`
+/// directory (perhaps not this computer's), it tells nothing.
+pub fn claude_job_gone(transcript: Option<&std::path::Path>, job: &str) -> bool {
+    let Some(jobs) = transcript.and_then(transcript_config_dir).map(|config| config.join("jobs")) else { return false };
+    jobs.is_dir() && !jobs.join(job).exists()
+}
+
 /// Decides how a saved pane is restored, given its saved `command`, whether
 /// it is remote, its `agent_session`, its role's `flags` (see
 /// [`restore_command`]), what to say first when the harness has lost the
-/// conversation of a `codex:` or `claude-fg:` record (None while it keeps
-/// it, or cannot tell; [`conversation_gone`] as the pane's shell says
-/// it), and [`AUTO_RESUME`] (parameters so neither the real config
-/// directories nor the platform decide what tests see).
+/// conversation of a `codex:`, `claude-fg:` or `claude-bg:` record (None
+/// while it keeps it, or cannot tell; [`conversation_gone`] as the pane's
+/// shell says it), and [`AUTO_RESUME`] (parameters so neither the real
+/// config directories nor the platform decide what tests see).
 pub fn restore_pane(
     command: Option<&str>,
     remote: bool,
@@ -1089,11 +1103,12 @@ pub fn restore_pane(
     let Some(session) = agent_session.filter(|_| command.is_none() && !remote) else {
         return keep;
     };
-    // Lost: started fresh on the same flags, saying so. A daemon's attach
-    // and a Pi's or an OpenCode's start on their id need no such thing.
+    // Lost: started fresh on the same flags, saying so — a daemon's job
+    // too, in the pane, since its attach has nothing to attach to. A Pi's
+    // or an OpenCode's start on their id needs no such thing.
     let input = restore_command(session, flags).map(|resume| match (gone_notice, session.split_once(':')) {
         (Some(notice), Some(("codex", _))) => format!("{notice}{}", flags.launch.unwrap_or("codex")),
-        (Some(notice), Some(("claude-fg", _))) => format!("{notice}claude{}", claude_flags(flags)),
+        (Some(notice), Some(("claude-fg" | "claude-bg", _))) => format!("{notice}claude{}", claude_flags(flags)),
         _ => resume,
     });
     if let Some(input) = input {
@@ -1618,6 +1633,40 @@ mod tests {
     }
 
     #[test]
+    fn knows_when_claude_codes_daemon_has_lost_a_job() {
+        let root = std::env::temp_dir().join(format!("mira-claude-job-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let config = root.join(".claude-work");
+        let transcript = config.join("projects/-u-w/s1.jsonl");
+        let known = Some(transcript.as_path());
+        // No `jobs` directory: perhaps not this computer's, so nothing known.
+        assert!(!claude_job_gone(known, "j9"));
+        std::fs::create_dir_all(config.join("jobs")).unwrap();
+        assert!(claude_job_gone(known, "j9"), "no job directory, so nothing to attach to");
+        std::fs::create_dir_all(config.join("jobs/j9")).unwrap();
+        assert!(!claude_job_gone(known, "j9"));
+        // No transcript known, or one not where Claude Code writes it.
+        assert!(!claude_job_gone(None, "j8"));
+        assert!(!claude_job_gone(Some(&config.join("s1.jsonl")), "j8"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_claude_daemon_pane_whose_job_is_gone_starts_a_new_session_on_the_same_flags() {
+        let flags = ResumeFlags { model: Some("'opus'"), effort: Some("'max'"), ..Default::default() };
+        let notice = "echo 'The previous Claude Code conversation was not found, starting a new one.'; ";
+        let fresh = format!("{notice}claude --model 'opus' --effort 'max'");
+
+        // Typed in on unix, offered on a keypress on Windows.
+        assert_eq!(restore_pane(None, false, Some("claude-bg:j9"), flags, Some(notice), true), Restored { command: None, startup_input: Some(fresh.clone()) });
+        assert_eq!(restore_pane(None, false, Some("claude-bg:j9"), flags, Some(notice), false), Restored { command: Some(fresh.clone()), startup_input: None });
+        // Kept, or not known lost: attached as before, with no flags.
+        assert_eq!(restore_pane(None, false, Some("claude-bg:j9"), flags, None, true).startup_input.as_deref(), Some("claude attach j9"));
+        // Saved back as a command pane: the next launch takes the new record.
+        assert_eq!(restore_pane(Some(&fresh), false, Some("claude-bg:j10"), flags, None, false).command.as_deref(), Some("claude attach j10"));
+    }
+
+    #[test]
     fn a_claude_pane_whose_session_is_gone_starts_a_new_one_on_the_same_flags() {
         let flags = ResumeFlags {
             model: Some("'opus'"),
@@ -1637,8 +1686,7 @@ mod tests {
         assert_eq!(restore_pane(None, false, Some("claude-fg:s1"), flags, Some(notice), false), Restored { command: Some(fresh.clone()), startup_input: None });
         // Kept, or not known lost: resumed as before.
         assert_eq!(restore_pane(None, false, Some("claude-fg:s1"), flags, None, true).startup_input, Some(format!("claude --resume s1{role}")));
-        // A daemon's attach and an older record are left as they were.
-        assert_eq!(restore_pane(None, false, Some("claude-bg:j9"), flags, Some(notice), true).startup_input.as_deref(), Some("claude attach j9"));
+        // An older record is left as it was.
         assert_eq!(restore_pane(None, false, Some("claude:old"), flags, Some(notice), true).command.as_deref(), Some("claude --resume old"));
 
         // Saved back as a command pane, in either shell's words: once the
