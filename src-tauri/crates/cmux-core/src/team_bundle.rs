@@ -316,6 +316,7 @@ fn prepare(
                 profile: r.profile,
                 tools_allow,
                 tools_deny,
+                mira: r.mira,
                 mcp: r.mcp,
                 plugins: r.plugins,
                 skills: r.skills,

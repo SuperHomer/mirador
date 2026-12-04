@@ -2376,6 +2376,9 @@ fn import_plan_lines(plan: &cmux_protocol::TeamImportPlan) -> Vec<String> {
         if !g.tools_deny.is_empty() {
             parts.push(format!("denies {}", g.tools_deny.join(", ")));
         }
+        if g.mira == Some(false) {
+            parts.push("no mira unasked".into());
+        }
         for (what, value) in [("MCP", &g.mcp), ("plugins", &g.plugins), ("skills", &g.skills)] {
             if let Some(v) = value {
                 parts.push(format!("{what} only: {}", list(v)));
@@ -3661,6 +3664,7 @@ mod tests {
             profile: None,
             tools_allow: vec![],
             tools_deny: vec![],
+            mira: None,
             mcp: None,
             plugins: None,
             skills: None,

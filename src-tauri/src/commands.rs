@@ -2972,7 +2972,7 @@ pub(crate) fn prepare_launch(
             } else {
                 None
             };
-            let settings = cmux_core::role_limits::settings(r, inventory.as_ref())
+            let settings = cmux_core::role_limits::settings(r, inventory.as_ref(), &Default::default())
                 .map_err(|e| format!("role `{}`: {e}", r.name))?;
             Some(
                 cmux_core::roles::write_settings(&r.name, &settings)

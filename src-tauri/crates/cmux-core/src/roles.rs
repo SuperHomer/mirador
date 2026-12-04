@@ -347,6 +347,7 @@ struct RoleFront {
     plugins: Option<Vec<String>>,
     skills: Option<Vec<String>>,
     tools: Option<ToolRules>,
+    mira: Option<bool>,
     #[serde(flatten)]
     other: std::collections::BTreeMap<String, serde_yaml_ng::Value>,
 }
@@ -390,6 +391,7 @@ pub(crate) fn parse_role(name: &str, text: &str) -> Result<(AgentRole, Vec<Strin
         plugins: front.plugins.map(names),
         skills: front.skills.map(names),
         tools: front.tools.map(|t| ToolRules { allow: names(t.allow), deny: names(t.deny) }),
+        mira: front.mira,
         ..Default::default()
     };
     Ok((role, front.other.into_keys().collect()))
@@ -590,6 +592,11 @@ fn problem_of(role: &AgentRole, ways: &[AgentWay]) -> Option<String> {
     }
     if role.profile.is_some() && role.harness != Harness::Codex {
         return Some(format!("`profile` is Codex's: a {} role has none", role.harness.label()));
+    }
+    // Only Claude Code is given the default `mira` rules
+    // (`role_limits::mira_rules`), so only it has any to turn off.
+    if role.mira.is_some() && role.harness != Harness::Claude {
+        return Some(format!("`mira` is Claude Code's: a {} role has none", role.harness.label()));
     }
     // A profile can turn the sandbox and the approvals off, and it is the
     // person's to choose, like `tools.allow`: a repository never picks one.
@@ -818,6 +825,9 @@ mod tests {
         assert_eq!(limited.tools, Some(ToolRules { allow: vec![], deny: vec!["Bash(git push *)".into()] }));
         assert_eq!((limited.prompt, limited.harness), (None, Harness::Claude));
         assert!(parse_role("x", "---\nmcp: github\n---\n").unwrap_err().starts_with("frontmatter"));
+        assert_eq!(limited.mira, None);
+        let (quiet, ignored) = parse_role("quiet", "---\nmira: false\n---\n").unwrap();
+        assert_eq!((quiet.mira, ignored.len()), (Some(false), 0));
 
         // No frontmatter: a Claude Code role that is all prompt.
         let (plain, _) = parse_role("plain", "Be terse.").unwrap();
@@ -1161,9 +1171,30 @@ mod tests {
             problem(AgentRole { profile: Some("fast".into()), ..pi.clone() }).as_deref(),
             Some("`profile` is Codex's: a Pi role has none")
         );
-        let limited = AgentRole { mcp: Some(vec![]), ..pi };
+        let limited = AgentRole { mcp: Some(vec![]), ..pi.clone() };
         assert!(problem(limited).is_some_and(|p| p.starts_with("a Pi role cannot limit")));
         assert!(problem(role(Harness::Gemini)).is_some_and(|p| p.contains("only Claude Code, Codex, Pi and OpenCode")));
+    }
+
+    /// Only Claude Code is given Mirador's `mira` rules, so only its role
+    /// can turn them off — a repository's included, since that only takes
+    /// away.
+    #[test]
+    fn mira_is_claude_codes_and_a_repository_may_turn_it_off() {
+        let role = |harness| AgentRole { name: "dev".into(), harness, mira: Some(false), ..Default::default() };
+        let problem = |r: AgentRole| problem_of(&r, &[]);
+        assert_eq!(problem(role(Harness::Codex)).as_deref(), Some("`mira` is Claude Code's: a Codex role has none"));
+        assert_eq!(problem(role(Harness::Claude)), None);
+        assert_eq!(problem(AgentRole { source: RoleSource::Repo, ..role(Harness::Claude) }), None);
+        // The default `mira` rules are Mirador's: a repository is still
+        // refused rules of its own.
+        let allowing = AgentRole {
+            source: RoleSource::Repo,
+            mira: None,
+            tools: Some(ToolRules { allow: vec!["Bash(mira send-input *)".into()], deny: vec![] }),
+            ..role(Harness::Claude)
+        };
+        assert!(problem(allowing).is_some_and(|p| p.contains("cannot allow tools")));
     }
 
     #[test]
