@@ -119,7 +119,7 @@ fn apple() -> GpuReport {
 /// deadline and was killed. Both pipes are read on threads of their own
 /// while it runs: ioreg writes tens of KB, near a pipe's buffer, and a
 /// pipe left unread would hold it up as surely as a hang.
-fn run(program: &str, args: &[&str], deadline: Duration) -> io::Result<String> {
+pub(crate) fn run(program: &str, args: &[&str], deadline: Duration) -> io::Result<String> {
     let mut child = command(program)
         .args(args)
         .stdin(Stdio::null())
