@@ -1189,15 +1189,17 @@ mod tests {
         let problem = |r: AgentRole| problem_of(&r, &[]);
         let agy = AgentRole { name: "scout".into(), harness: Harness::Antigravity, ..Default::default() };
         let ok = AgentRole { model: Some("gemini-4-hydrogen-high".into()), effort: Some("xhigh".into()), ..agy.clone() };
-        if cfg!(windows) {
-            assert_eq!(problem(ok).as_deref(), Some("an Antigravity role is not done on Windows yet"));
-        } else {
-            assert_eq!(problem(ok), None);
-        }
+        // Checked before the platform, as OpenCode's model and effort are.
         assert_eq!(
             problem(AgentRole { effort: Some("ultra".into()), ..agy.clone() }).as_deref(),
             Some("effort `ultra` is not one Antigravity takes: low, medium, high, xhigh, max")
         );
+        if cfg!(windows) {
+            assert_eq!(problem(ok).as_deref(), Some("an Antigravity role is not done on Windows yet"));
+            // Refused there before the rest is looked at.
+            return;
+        }
+        assert_eq!(problem(ok), None);
         assert_eq!(
             problem(AgentRole { profile: Some("fast".into()), ..agy.clone() }).as_deref(),
             Some("`profile` is Codex's: a Antigravity role has none")
