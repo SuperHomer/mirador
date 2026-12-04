@@ -30,6 +30,10 @@
   --tint-info: #1e2433;
   --tint-warn: #2e2c25;
   --tint-error-row: #3b2a33;
+  /* A find match in a terminal, and the current one: the background
+     toward warn, as far as the text still reads on it. */
+  --find-match: #6b635b;
+  --find-active-match: #817668;
   /* Ink on a needs-you fill: whichever of bg-alt, text, black or white
      reads best on it. */
   --on-needs-you: #181825;

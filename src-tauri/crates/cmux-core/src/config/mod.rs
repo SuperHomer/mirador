@@ -1282,7 +1282,8 @@ mod tests {
 
     /// Holds a named theme to values typed from its upstream files: the
     /// terminal's four colours and 16 ANSI, every app role (all but the
-    /// tints, which are mixed, not taken), the needs-you ink, the hues.
+    /// tints and find matches, which are mixed, not taken), the needs-you
+    /// ink, the hues.
     fn assert_named_theme(name: &str, terminal: [&str; 4], ansi: [&str; 16], roles: &[(&str, &str)], hues: [&str; 8]) {
         let c = resolve(&serde_json::from_str(&format!(r#"{{ "themeSource": "{name}" }}"#)).unwrap()).colors;
         assert_eq!([&*c.background, &*c.foreground, &*c.cursor, &*c.selection_background], terminal, "{name}: terminal");
@@ -1293,7 +1294,7 @@ mod tests {
             assert_eq!(ui[role], *want, "{name}: {role}");
         }
         // No role left unpinned.
-        for role in ui.as_object().unwrap().keys().filter(|k| !k.starts_with("tint") && *k != "categorical") {
+        for role in ui.as_object().unwrap().keys().filter(|k| !k.starts_with("tint") && !k.starts_with("find") && *k != "categorical") {
             assert!(roles.iter().any(|(r, _)| r == role), "{name}: {role} not pinned");
         }
     }
