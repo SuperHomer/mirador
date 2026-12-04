@@ -2804,6 +2804,13 @@ pub(crate) fn send_remote_launch(remote: &Remote, pane: &str, dir: &str, launch:
             .ok_or("could not read the role's settings")?,
         None => serde_json::json!({}),
     };
+    let quote = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
+    // The file names this computer's `mira`; the agent there calls the
+    // remote's, by its path as the run script spells it.
+    if launch.role.as_ref().and_then(|r| r.mira) != Some(false) {
+        let theirs = cmux_core::role_limits::mira_rules(Some(std::path::Path::new(&remote.mira)), quote);
+        cmux_core::role_limits::add_mira_rules(&mut settings, &theirs)?;
+    }
     let hooks = settings.as_object_mut().ok_or("the role's settings are not an object")?.entry("hooks").or_insert(serde_json::json!({}));
     if let (Some(hooks), serde_json::Value::Object(ours)) =
         (hooks.as_object_mut(), cmux_core::claude_integration::hooks_for(std::path::Path::new(&remote.mira)))
@@ -2816,7 +2823,6 @@ pub(crate) fn send_remote_launch(remote: &Remote, pane: &str, dir: &str, launch:
     }
     let base = format!("{}/.mirador/run/{pane}", remote.home);
     let (run, prompt_file, settings_file) = (format!("{base}.sh"), format!("{base}.prompt.md"), format!("{base}.settings.json"));
-    let quote = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
     let line = cmux_core::agents::launch_command(
         launch.role.as_ref(),
         cmux_protocol::Harness::Claude,
@@ -2952,14 +2958,19 @@ pub(crate) fn prepare_launch(
     };
     layers.extend_from_slice(extra);
     let prompt = cmux_core::roles::join_layers(&layers);
-    // What a Claude Code role may use: its MCP servers, plugins, skills and
-    // tools, as a settings file. A list of skills or plugins to keep needs
-    // every name there is, which only Claude Code knows — asked in the
-    // directory the agent will work in, on the PATH its shell would give
-    // it. Nothing starts if that fails: an agent meant to be limited must
-    // not start with everything.
-    let settings_file = match &role {
-        Some(r) if cmux_core::role_limits::limits(r) => {
+    // Every Claude Code, a role's or plain, gets a settings file: the `mira`
+    // a team talks with, allowed unasked (`role_limits::mira_rules`), by
+    // the path its prompt names it by (`teams::mira_for_prompt`); and for
+    // a role, the MCP servers, plugins, skills and tools it may use. A list
+    // of skills or plugins to keep needs every name there is, which only
+    // Claude Code knows — asked in the directory the agent will work in,
+    // on the PATH its shell would give it. Nothing starts if that fails:
+    // an agent meant to be limited must not start with everything.
+    let harness = role.as_ref().map_or(plain, |r| r.harness);
+    let settings_file = match harness {
+        cmux_protocol::Harness::Claude => {
+            let plain_role = cmux_protocol::AgentRole { name: "claude".into(), ..Default::default() };
+            let r = role.as_ref().unwrap_or(&plain_role);
             let inventory = if cmux_core::role_limits::needs_inventory(r) {
                 #[cfg(unix)]
                 let path = cmux_core::pty::shell::interactive_path();
@@ -2972,11 +2983,12 @@ pub(crate) fn prepare_launch(
             } else {
                 None
             };
-            let settings = cmux_core::role_limits::settings(r, inventory.as_ref(), &Default::default())
+            let mira = cmux_core::role_limits::mira_rules(mira_binary().as_deref(), cmux_core::pty::shell::quote_arg);
+            let settings = cmux_core::role_limits::settings(r, inventory.as_ref(), &mira)
                 .map_err(|e| format!("role `{}`: {e}", r.name))?;
             Some(
                 cmux_core::roles::write_settings(&r.name, &settings)
-                    .map_err(|e| format!("could not write the role's settings: {e}"))?,
+                    .map_err(|e| format!("could not write the agent's settings: {e}"))?,
             )
         }
         _ => None,
@@ -3001,7 +3013,6 @@ pub(crate) fn prepare_launch(
     // The session goes by the member's name; the pane keeps the role's, to
     // find it again on a restore.
     let named = role.clone().map(|r| cmux_protocol::AgentRole { name: name.unwrap_or(&r.name).to_string(), ..r });
-    let harness = role.as_ref().map_or(plain, |r| r.harness);
     // Codex is allowed Mirador's socket on top of the profile it would run
     // on anyway.
     let socket = if harness == cmux_protocol::Harness::Codex { codex_socket(role.as_ref(), cwd) } else { None };
@@ -3092,11 +3103,12 @@ pub(crate) fn mark_launched(entry: &mut cmux_core::state::PaneMeta, launch: Laun
     if launch.session.is_some() {
         entry.agent_session = launch.session;
     }
+    // A plain Claude Code's too: a restore passes it again, as a role's.
+    entry.agent_settings = launch.settings;
     if let Some(role) = launch.role {
         entry.agent_model = role.model;
         entry.agent_effort = role.effort;
         entry.agent_role = Some(role.name);
-        entry.agent_settings = launch.settings;
         entry.agent_prompt = launch.prompt;
     }
 }

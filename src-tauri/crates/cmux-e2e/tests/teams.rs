@@ -250,7 +250,14 @@ fn the_built_in_omakase_team_starts_out_of_the_box() {
 
     let worker = sb.nth_start(&pane_of(&sb, "worker"), 1);
     assert_eq!(cmux_e2e::flag(&worker, "--model").as_deref(), Some("claude-opus-5-5"));
-    assert_eq!(cmux_e2e::flag(&worker, "--settings"), None, "the worker is not limited");
+    // The worker is not limited: its settings only allow the `mira` a
+    // team talks with (#322).
+    let settings: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(cmux_e2e::flag(&worker, "--settings").expect("the worker's settings")).unwrap(),
+    )
+    .unwrap();
+    assert!(settings["permissions"]["deny"].is_null(), "the worker is not limited: {settings}");
+    assert!(settings["permissions"]["allow"].as_array().is_some_and(|a| a.contains(&"Bash(mira agent send *)".into())), "{settings}");
 
     // The reviewer is Codex: its prompt is its developer_instructions.
     let reviewer_pane = pane_of(&sb, "reviewer");
