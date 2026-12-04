@@ -856,6 +856,10 @@ export interface ResolvedConfig {
   editorOpensIn: OpensIn;
   diffOpensIn: OpensIn;
   graphOpensIn: OpensIn;
+  /** What a click on a Markdown file's path in a terminal does, and where
+   *  its Markdown pane opens when that is to view it. */
+  markdownClick: MarkdownClick;
+  markdownOpensIn: OpensIn;
   /** The command that opens a pane's directory in the person's editor:
    *  mirador.json's `externalEditor`, else "code". */
   externalEditor: string;
@@ -881,6 +885,10 @@ export type RailPosition = "right" | "top" | "bottom";
 
 /** A sidebar agent's click: its tab's wall on it, or its pane alone. */
 export type AgentClick = "wall" | "pane";
+
+/** A click on a Markdown file's path in a terminal: reveal it in Finder or
+ *  Explorer, or open it in a Markdown pane (`cmux_protocol::MarkdownClick`). */
+export type MarkdownClick = "reveal" | "view";
 
 /** A pane the app opens: in a tab of its own, or split beside the
  *  focused one (`cmux_protocol::OpensIn`). */

@@ -143,6 +143,10 @@ pub fn settings() -> Vec<Setting> {
         setting("editorOpensIn", "Panes", choice(&["tab", "split"]), "tab", "Where the roles, ways and teams editor opens."),
         setting("diffOpensIn", "Panes", choice(&["tab", "split"]), "split", "Where a diff opens."),
         setting("graphOpensIn", "Panes", choice(&["tab", "split"]), "split", "Where the commit graph opens."),
+        setting("markdownClick", "Panes", choice(&["reveal", "view"]), "reveal",
+            "What a click on a Markdown file a terminal prints does: reveal shows it in Finder or Explorer, view opens it in a Markdown pane."),
+        setting("markdownOpensIn", "Panes", choice(&["tab", "split"]), "split",
+            "Where a Markdown file clicked in a terminal opens, when markdownClick is view."),
         setting("externalEditor", "Panes", Text, crate::external_editor::DEFAULT,
             "The editor a pane's Open in Editor opens its directory in: a command on your PATH, with arguments if it needs them (subl -n). The directory goes last."),
         setting("keybindings", "Advanced", ReadOnly, "the built-in bindings",
@@ -201,6 +205,11 @@ fn settings_view_in(path: &Path, ghostty: &Path, wezterm_colors: Option<&Path>) 
     let obj = read_object(path)?;
     Ok(settings()
         .into_iter()
+        // Where a Markdown file opens means nothing while a click reveals
+        // it, so the pane shows that row only once the click views it. The
+        // view alone: the key is still accepted and written whatever
+        // markdownClick says, by the CLI as by the file.
+        .filter(|s| s.key != "markdownOpensIn" || obj.get("markdownClick") == Some(&json!("view")))
         .map(|s| {
             let value = obj.get(s.key).cloned();
             let kind = match s.kind.clone() {
@@ -801,9 +810,10 @@ mod tests {
     #[test]
     fn the_view_shows_what_the_file_sets_and_whether_it_is_valid() {
         let path = temp_config("view");
-        // No file: every setting, none set.
+        // No file: every setting but where a viewed Markdown file opens,
+        // none set.
         let rows = settings_view_in(&path, &no_ghostty(&path), Some(&wezterm_colors(&path))).unwrap();
-        assert_eq!(rows.len(), settings().len());
+        assert_eq!(rows.len(), settings().len() - 1);
         assert!(rows.iter().all(|r| r.value.is_none() && r.valid));
 
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -818,6 +828,35 @@ mod tests {
         // A file that does not parse is an error, not the defaults.
         std::fs::write(&path, "{ broken").unwrap();
         assert!(settings_view_in(&path, &no_ghostty(&path), Some(&wezterm_colors(&path))).is_err());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn where_a_markdown_file_opens_shows_only_once_a_click_views_it() {
+        let path = temp_config("markdown");
+        let shown = |path: &Path| {
+            let rows = settings_view_in(path, &no_ghostty(path), Some(&wezterm_colors(path))).unwrap();
+            assert!(rows.iter().any(|r| r.key == "markdownClick"));
+            rows.iter().any(|r| r.key == "markdownOpensIn")
+        };
+        assert!(!shown(&path), "no file: a click reveals");
+
+        // Written with markdownClick unset: accepted, and still not shown.
+        set_config_value_in(&path, "markdownOpensIn", Some(json!("tab"))).unwrap();
+        assert_eq!(read(&path), json!({ "markdownOpensIn": "tab" }));
+        assert!(!shown(&path));
+
+        set_config_value_in(&path, "markdownClick", Some(json!("reveal"))).unwrap();
+        assert!(!shown(&path));
+        set_config_value_in(&path, "markdownClick", Some(json!("view"))).unwrap();
+        assert!(shown(&path));
+        set_config_value_in(&path, "markdownClick", None).unwrap();
+        assert!(!shown(&path));
+
+        // Nor is a bad markdownClick a view.
+        set_config_value_in(&path, "markdownOpensIn", None).unwrap();
+        std::fs::write(&path, r#"{ "markdownClick": "View" }"#).unwrap();
+        assert!(!shown(&path));
         let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 
@@ -864,8 +903,9 @@ mod tests {
         assert_eq!(found("sidebar width"), ["sidebarWidth"], "every word, not any");
         assert!(found("sidebar nothing-like-this").is_empty());
         assert!(found("zzzz").is_empty());
-        assert_eq!(found("").len(), settings().len(), "a blank query finds every row");
-        assert_eq!(found("  \t ").len(), settings().len());
+        // Every row the view shows: all but markdownOpensIn, with nothing set.
+        assert_eq!(found("").len(), settings().len() - 1, "a blank query finds every row");
+        assert_eq!(found("  \t ").len(), settings().len() - 1);
     }
 
     #[test]

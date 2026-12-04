@@ -12,7 +12,7 @@ pub mod wezterm;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use cmux_protocol::{AgentClick, AgentRole, CustomCommand, OpensIn, RailPosition, ResolvedColors, ResolvedConfig, UiColors};
+use cmux_protocol::{AgentClick, AgentRole, CustomCommand, MarkdownClick, OpensIn, RailPosition, ResolvedColors, ResolvedConfig, UiColors};
 use serde::{Deserialize, Serialize};
 
 /// Partial theme extracted from an import source; `None` fields fall back.
@@ -82,6 +82,12 @@ pub struct Config {
     pub editor_opens_in: Option<String>,
     pub diff_opens_in: Option<String>,
     pub graph_opens_in: Option<String>,
+    /// What a click on a Markdown file's path a terminal prints does:
+    /// "reveal" (in Finder or Explorer, as any other file; the default) or
+    /// "view" (in a Markdown pane), and where that pane opens: "split", the
+    /// default, or "tab". Strings for the same reason as `agent_click`.
+    pub markdown_click: Option<String>,
+    pub markdown_opens_in: Option<String>,
     /// The command that opens a pane's directory in the person's editor,
     /// with arguments if it needs them ("subl -n"); the directory is put
     /// last. Unset or blank → "code", VS Code.
@@ -650,6 +656,11 @@ pub fn resolve(cfg: &Config) -> ResolvedConfig {
         editor_opens_in: opens_in(cfg.editor_opens_in.as_deref(), OpensIn::Tab),
         diff_opens_in: opens_in(cfg.diff_opens_in.as_deref(), OpensIn::Split),
         graph_opens_in: opens_in(cfg.graph_opens_in.as_deref(), OpensIn::Split),
+        markdown_click: match cfg.markdown_click.as_deref() {
+            Some("view") => MarkdownClick::View,
+            _ => MarkdownClick::Reveal,
+        },
+        markdown_opens_in: opens_in(cfg.markdown_opens_in.as_deref(), OpensIn::Split),
         external_editor: cfg
             .external_editor
             .as_deref()
@@ -1174,6 +1185,20 @@ mod tests {
         // A bad value is the default, not a broken config.
         let bad = cfg(r#"{ "editorOpensIn": "window", "diffOpensIn": "Tab", "graphOpensIn": "pane" }"#);
         assert_eq!((bad.editor_opens_in, bad.diff_opens_in, bad.graph_opens_in), (OpensIn::Tab, OpensIn::Split, OpensIn::Split));
+    }
+
+    #[test]
+    fn a_markdown_click_reveals_and_a_viewed_one_opens_in_a_split_unless_set() {
+        let cfg = |json: &str| resolve(&serde_json::from_str(json).unwrap());
+        let defaults = cfg("{}");
+        assert_eq!((defaults.markdown_click, defaults.markdown_opens_in), (MarkdownClick::Reveal, OpensIn::Split));
+        let set = cfg(r#"{ "markdownClick": "view", "markdownOpensIn": "tab" }"#);
+        assert_eq!((set.markdown_click, set.markdown_opens_in), (MarkdownClick::View, OpensIn::Tab));
+        let revealed = cfg(r#"{ "markdownClick": "reveal", "markdownOpensIn": "split" }"#);
+        assert_eq!((revealed.markdown_click, revealed.markdown_opens_in), (MarkdownClick::Reveal, OpensIn::Split));
+        // A bad value is the default, and costs only itself.
+        let bad = cfg(r#"{ "markdownClick": "View", "markdownOpensIn": "window", "fontSize": 15 }"#);
+        assert_eq!((bad.markdown_click, bad.markdown_opens_in, bad.font_size), (MarkdownClick::Reveal, OpensIn::Split, 15.0));
     }
 
     #[test]
