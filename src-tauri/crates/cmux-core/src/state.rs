@@ -106,6 +106,13 @@ pub struct PaneMeta {
     /// The tool call it waits on a permission for, read from its
     /// transcript when the prompt came; gone once it stops waiting.
     pub agent_asking: Option<cmux_protocol::Asking>,
+    /// The shells it left running in the background, read from its
+    /// transcript when its turn ended; gone once it is busy again.
+    pub agent_background: Vec<cmux_protocol::BackgroundTask>,
+    /// Unix millis of the session's latest start (or resume), as its
+    /// `session-start` hook said: shells from before it died with the
+    /// Claude Code that ran them.
+    pub agent_session_started_ms: Option<u64>,
     /// Unix millis of the last `agent_status` change.
     pub agent_since_ms: Option<u64>,
     /// Agent-editor pane: the role, way and team files its directory sees,
@@ -271,6 +278,8 @@ impl PaneMeta {
         self.agent_status = None;
         self.agent_message = None;
         self.agent_asking = None;
+        self.agent_background.clear();
+        self.agent_session_started_ms = None;
         self.agent_since_ms = None;
     }
 

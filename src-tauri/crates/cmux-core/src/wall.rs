@@ -130,6 +130,7 @@ mod tests {
             status,
             message: None,
             asking: None,
+            background: Vec::new(),
             topic: None,
             since_ms: None,
             cwd: None,

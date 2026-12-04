@@ -261,6 +261,15 @@ pub(crate) fn summarize(tool: &str, input: &Value) -> String {
     }
 }
 
+/// The background shells that can still be running in a session started
+/// (or resumed) at `session_start`: a Claude Code that quits kills its
+/// shells and writes nothing of it, so one from before the start is gone.
+/// One with no time is kept only when no start is known either.
+pub fn since_start(tasks: Vec<BackgroundTask>, session_start: Option<u64>) -> Vec<BackgroundTask> {
+    let Some(start) = session_start else { return tasks };
+    tasks.into_iter().filter(|t| t.started_ms.is_some_and(|ms| ms >= start)).collect()
+}
+
 /// What a `<name>…</name>` tag holds, the first of them.
 fn tag<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     let start = text.find(&format!("<{name}>"))? + name.len() + 2;
@@ -542,6 +551,16 @@ mod tests {
         );
         lines.push(&ended);
         assert_eq!(background(&lines), vec![("baaaaaaa1".into(), "Serve the app".into())]);
+    }
+
+    #[test]
+    fn a_shell_from_before_the_session_s_start_is_gone() {
+        let shell = |id: &str, ms: Option<u64>| BackgroundTask { id: id.into(), summary: "s".into(), started_ms: ms };
+        let ids = |tasks: Vec<BackgroundTask>| tasks.into_iter().map(|t| t.id).collect::<Vec<_>>();
+        let tasks = vec![shell("before", Some(1_000)), shell("at", Some(2_000)), shell("after", Some(3_000)), shell("untimed", None)];
+        assert_eq!(ids(since_start(tasks.clone(), Some(2_000))), ["at", "after"]);
+        // No start known: nothing to tell them by, so all stay.
+        assert_eq!(ids(since_start(tasks, None)), ["before", "at", "after", "untimed"]);
     }
 
     #[test]

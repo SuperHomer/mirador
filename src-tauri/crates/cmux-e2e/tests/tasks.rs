@@ -94,6 +94,7 @@ fn tasks_are_logged_as_agents_work() {
         session_id: Some(session),
         job: None,
         event: Some("post-tool".into()),
+        source: None,
         transcript_path: None,
         notification_type: None,
         message: None,
