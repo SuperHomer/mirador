@@ -172,8 +172,12 @@ export function ActivityPanel() {
         ) : agent.integrationMissing ? (
           <div className="notif-empty">
             The {HARNESS_LABEL[agent.harness]}{" "}
-            {agent.harness === "pi" ? "extension" : "plugin"} that reports its
-            context is not installed.{" "}
+            {agent.harness === "pi"
+              ? "extension that reports its context is"
+              : agent.harness === "antigravity"
+                ? "hooks that report its status are"
+                : "plugin that reports its context is"}{" "}
+            not installed.{" "}
             <button className="agent-bar-setup" onClick={() => void useClaudeStore.getState().run()}>
               Set up
             </button>
@@ -185,7 +189,8 @@ export function ActivityPanel() {
             palette's App: Set Up Claude Code Integration installs them), Codex
             once its session file is found, Pi and OpenCode once the extension
             or plugin that same setup (or <code>mira hooks setup</code>)
-            installs has reported their context.
+            installs has reported their context. Antigravity's hooks report
+            its status, never its context.
           </div>
         ) : !session ? (
           <div className="notif-empty">{error ?? "Reading its transcripts…"}</div>

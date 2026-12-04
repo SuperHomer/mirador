@@ -64,8 +64,8 @@ const ITEMS: Item[] = [
     a: (
       <>
         Claude Code gets the most: tabs that light up when it needs you, per-pane session resume, the{" "}
-        <Code>/mira-diff</Code> and <Code>mira</Code> skills, and your plan's limits. Codex, Pi and OpenCode light
-        their tabs when a turn ends once you run <Code>mira hooks setup</Code>. Gemini, Amp, Cursor Agent, Copilot,
+        <Code>/mira-diff</Code> and <Code>mira</Code> skills, and your plan's limits. Codex, Pi, OpenCode and
+        Antigravity light their tabs when a turn ends once you run <Code>mira hooks setup</Code>. Gemini, Amp, Cursor Agent, Copilot,
         Aider, Goose, Qwen, Crush and Droid are recognized from the pane's process table, on macOS and Linux.
       </>
     ),

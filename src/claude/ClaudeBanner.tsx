@@ -9,7 +9,7 @@ const TRANSIENT_MS = 6000;
  * Foot of the sidebar, above the update banner. Offers the Claude Code
  * integration once — when Claude Code is used here and Mirador's hooks are
  * not installed — rather than editing another tool's settings unasked. It
- * sets up Codex, Pi and OpenCode too, where each is installed.
+ * sets up Codex, Pi, OpenCode and Antigravity too, where each is installed.
  * "Not now" is remembered; the palette's "App: Set Up Claude Code
  * Integration" runs the same setup later and answers here.
  */
@@ -43,8 +43,9 @@ export function ClaudeBanner() {
           <span className="update-banner-note">
             Light up tabs when an agent needs you, add /mira-diff and a mira
             skill that teaches Claude to drive Mirador, and read your plan's
-            limits from Claude Code's status line. Codex, Pi and OpenCode,
-            where installed, light up tabs and report their context too.
+            limits from Claude Code's status line. Codex, Pi, OpenCode and
+            Antigravity, where installed, light up tabs too, and the first
+            three report their context.
           </span>
         </div>
         <button className="update-banner-action" onClick={() => void run()}>
