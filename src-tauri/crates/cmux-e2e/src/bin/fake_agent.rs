@@ -16,7 +16,13 @@
 //!   A message containing `!draft` leaves `leftover` in its input box
 //!   after its turn, the cursor after it, as a box no one typed into.
 //!   A message containing `!ask` raises a permission prompt instead (a
-//!   `permission_prompt` notification) and leaves it up. `/exit` exits.
+//!   `permission_prompt` notification) and leaves it up. `!sh <command>`
+//!   stands for its model running `<command>` with the Bash tool, decided
+//!   as Claude Code decides, from the `permissions` of its `--settings`
+//!   ([`bash_verdict`]): denied, it is refused; asked, or matched by no
+//!   rule, it raises the permission prompt `!ask` does; allowed, it runs
+//!   through `sh` with no prompt, then the turn goes on as any message's.
+//!   Each is logged as a `bash` event. `/exit` exits.
 //!   `!size` (as either) prints its terminal's size, `stty size`'s rows and
 //!   columns: the size whatever draws the pane last gave its PTY. `!menu`
 //!   (as either) draws a numbered menu as its last lines, `❯ 1. Yes`, and
@@ -375,6 +381,43 @@ fn hook(event: &str, payload: serde_json::Value) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// What Claude Code would do with `command` for its Bash tool, given the
+/// `permissions` its settings hold: `deny`, then `ask`, then `allow`, and
+/// `ask` when no rule matches. An approximation of Claude Code's matching,
+/// enough for the rules Mirador writes: `Bash(<pattern>)`, its `*` any
+/// text, and a trailing ` *` also matching the bare command before it, as
+/// Claude Code's docs say `Bash(git log *)` matches `git log`.
+fn bash_verdict(command: &str) -> &'static str {
+    let matches = |rule: &str| {
+        let Some(pattern) = rule.strip_prefix("Bash(").and_then(|r| r.strip_suffix(')')) else { return false };
+        glob(pattern, command) || pattern.strip_suffix(" *").is_some_and(|bare| glob(bare, command))
+    };
+    let permissions = SETTINGS.get().and_then(Option::as_ref).map(|s| s["permissions"].clone()).unwrap_or_default();
+    let listed = |list: &str| {
+        permissions[list].as_array().is_some_and(|rules| rules.iter().filter_map(|r| r.as_str()).any(matches))
+    };
+    if listed("deny") {
+        "deny"
+    } else if listed("ask") {
+        "ask"
+    } else if listed("allow") {
+        "allow"
+    } else {
+        "ask"
+    }
+}
+
+/// Whether `text` matches `pattern`, whose `*` is any text, none included.
+fn glob(pattern: &str, text: &str) -> bool {
+    match pattern.split_once('*') {
+        None => pattern == text,
+        Some((head, rest)) => {
+            let Some(text) = text.strip_prefix(head) else { return false };
+            (0..=text.len()).filter(|&i| text.is_char_boundary(i)).any(|i| glob(rest, &text[i..]))
+        }
+    }
+}
+
 fn main() {
     let mut args = std::env::args();
     let argv0 = args.next().unwrap_or_default();
@@ -540,7 +583,12 @@ fn main() {
             input_box();
             continue;
         }
-        if message.contains("!ask") {
+        let bash = message.trim().strip_prefix("!sh ").map(str::to_string);
+        let verdict = bash.as_deref().map(bash_verdict);
+        if let (Some(command), Some(verdict)) = (&bash, verdict) {
+            log(serde_json::json!({ "event": "bash", "pid": pid, "pane": pane, "command": command, "verdict": verdict }));
+        }
+        if message.contains("!ask") || verdict == Some("ask") {
             hook(
                 "notification",
                 serde_json::json!({
@@ -553,6 +601,10 @@ fn main() {
             continue;
         }
         hook("prompt-submit", serde_json::json!({ "session_id": session }));
+        if let (Some(command), Some("allow")) = (&bash, verdict) {
+            let ok = std::process::Command::new("sh").args(["-c", command]).status().is_ok_and(|s| s.success());
+            log(serde_json::json!({ "event": "bash-ran", "pid": pid, "pane": pane, "ok": ok }));
+        }
         if let Some(path) = &transcript {
             turns += 1;
             transcript_turn(path, turns, &message);
