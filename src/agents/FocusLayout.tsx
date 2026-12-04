@@ -4,7 +4,7 @@ import { useUiStore, WallFilter } from "../state/uiStore";
 import { getTerminal } from "../terminal/registry";
 import { useAgentActivity } from "./ActivityPanel";
 import { AgentStatusBar, ContextMeter } from "./AgentStatusBar";
-import { STATUS_LABEL, StatusMark } from "./StatusMark";
+import { STATUS_LABEL, StatusMark, shellList, waitingOn } from "./StatusMark";
 import { SubagentSheet } from "./SubagentSheet";
 import { elapsed } from "./time";
 import { AskingLine } from "./AskingLine";
@@ -351,12 +351,13 @@ function FocusedTile({
   const [sheetOpen, setSheetOpen] = useState(false);
   const { activity } = useAgentActivity(pane, visible && agent.hasActivity);
   const status = agent.status;
+  const shells = waitingOn(agent.background, true);
   const task = agent.topic ?? activity?.session.tasks?.current ?? null;
   return (
     <div className={`focus-tile${status ? ` ${status}` : ""}`}>
       <div className="focus-head">
         <div className="focus-line">
-          <StatusMark status={status} />
+          <StatusMark status={status} background={agent.background} />
           <span className="focus-name">{agentLabel(agent)}</span>
           {status && (
             <span className={`focus-status ${status}`}>
@@ -377,9 +378,12 @@ function FocusedTile({
           )}
         </div>
         {status === "needsYou" && <AskingLine agent={agent} className="focus-message" />}
-        {status === "idle" && (agent.sinceMs || canSend) && (
+        {status === "idle" && (agent.sinceMs || canSend || shells) && (
           <div className="focus-note">
-            {agent.sinceMs ? `Idle. Its last turn ended ${elapsed(agent.sinceMs, now)} ago. ` : "Idle. "}
+            <span className="line-text" title={shells ? shellList(agent.background, now) : undefined}>
+              {shells ? `Idle, ${shells}.` : "Idle."}
+              {agent.sinceMs ? ` Its last turn ended ${elapsed(agent.sinceMs, now)} ago.` : ""}
+            </span>
             {canSend && <SendNextTask pane={agent.paneId} label="Send next task…" />}
           </div>
         )}
@@ -554,7 +558,7 @@ function MiniTile({
       style={fit.style}
     >
       <div className="mini-head">
-        <StatusMark status={status} small />
+        <StatusMark status={status} background={agent.background} small />
         <span className="mini-name">{agentLabel(agent)}</span>
         {status && agent.sinceMs && (
           <span className={`mini-elapsed ${status}`}>{elapsed(agent.sinceMs, now)}</span>
@@ -754,7 +758,7 @@ function RibbonAgentTab({
       onMouseDown={(e) => e.preventDefault()}
       onClick={() => onPick(agent.paneId)}
     >
-      <StatusMark status={agent.status} small />
+      <StatusMark status={agent.status} background={agent.background} small />
       <span className="ribbon-name">{agentLabel(agent)}</span>
       {agent.status && agent.sinceMs && (
         <span className={`mini-elapsed ${agent.status}`}>{elapsed(agent.sinceMs, now)}</span>
@@ -779,11 +783,14 @@ function IdleLine({
   onPick: (pane: string) => void;
 }) {
   const { activity } = useAgentActivity(agent.paneId, visible && agent.hasActivity);
+  const shells = waitingOn(agent.background, true);
   return (
     <div className="idle-line" title={`Show ${agentLabel(agent)} large`} onClick={() => onPick(agent.paneId)}>
-      <StatusMark status="idle" small />
+      <StatusMark status="idle" background={agent.background} small />
       <span className="idle-name">{agentLabel(agent)}</span>
-      <span className="idle-task">{agent.topic ?? ""}</span>
+      <span className="idle-task" title={shells ? shellList(agent.background, now) : undefined}>
+        {[shells, agent.topic].filter(Boolean).join(" · ")}
+      </span>
       {canSend && <SendNextTask pane={agent.paneId} label="Send task" />}
       <ContextMeter activity={activity} />
       {agent.sinceMs && <span className="idle-elapsed">{elapsed(agent.sinceMs, now)}</span>}

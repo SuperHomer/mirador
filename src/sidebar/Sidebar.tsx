@@ -716,7 +716,7 @@ function AgentRow({
     >
       <div className="agent-line">
         <span className="agent-mark">
-          <StatusMark status={status} small />
+          <StatusMark status={status} background={agent.background} small />
         </span>
         <span className={`agent-name${unread ? " has-unread" : ""}`}>
           {agentLabel(agent)}

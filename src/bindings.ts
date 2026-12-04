@@ -302,6 +302,15 @@ export interface Asking {
   summary: string;
 }
 
+/** A shell an agent left running in the background
+ *  (`cmux_protocol::BackgroundTask`): its id, what it runs in a line, and
+ *  when the call that started it was made. */
+export interface BackgroundTask {
+  id: string;
+  summary: string;
+  startedMs: number | null;
+}
+
 /** The agent program a pane runs (`cmux_protocol::Harness`). */
 export type Harness =
   | "claude"
@@ -381,6 +390,9 @@ export interface AgentInfo {
   message: string | null;
   /** The tool call a Claude Code agent waits on a permission for. */
   asking: Asking | null;
+  /** The shells a Claude Code agent left running in the background and
+   *  has not heard the end of; empty unless it is idle. */
+  background: BackgroundTask[];
   /** What its own terminal title says it is on, when that adds to the role. */
   topic: string | null;
   sinceMs: number | null;
