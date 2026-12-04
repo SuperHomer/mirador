@@ -1513,6 +1513,18 @@ pub struct Asking {
     pub summary: String,
 }
 
+/// A shell an agent started in the background and has not yet heard the
+/// end of: Claude Code's id for it, what it runs in a line (its
+/// description, else its command), and when the call that started it was
+/// made.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundTask {
+    pub id: String,
+    pub summary: String,
+    pub started_ms: Option<u64>,
+}
+
 /// What one transcript adds up to: the model, the tokens, the tasks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
