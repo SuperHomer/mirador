@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   workspaceSnapshot,
   getConfig,
@@ -131,9 +132,14 @@ export default function App() {
     );
     // Files dropped on a pane are typed into it as paths, as a terminal
     // does. A drop on no pane, or on a pane with no terminal, does nothing.
-    const unlistenDrop = getCurrentWebview().onDragDropEvent((e) => {
+    const unlistenDrop = getCurrentWebview().onDragDropEvent(async (e) => {
       if (e.payload.type !== "drop" || e.payload.paths.length === 0) return;
-      const { x, y } = e.payload.position.toLogical(window.devicePixelRatio);
+      // The drop is in the window's physical pixels, and the page's CSS
+      // pixel is scaleFactor * uiScale of them: said from the config rather
+      // than read from devicePixelRatio, which is only known to follow the
+      // zoom on macOS.
+      const scale = (await getCurrentWindow().scaleFactor()) * (useConfigStore.getState().config?.uiScale ?? 1);
+      const { x, y } = e.payload.position.toLogical(scale);
       const pane = document
         .elementFromPoint(x, y)
         ?.closest<HTMLElement>("[data-pane]")?.dataset.pane;

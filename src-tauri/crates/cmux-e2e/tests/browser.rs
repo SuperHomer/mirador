@@ -1573,3 +1573,51 @@ fn a_hidden_card_above_the_window_keeps_its_page_full_height() {
     let (width, _, pixel) = decode_png(&out);
     assert!(is_blue(pixel(width / 2, 2)), "the band at the top: {:?}", pixel(width / 2, 2));
 }
+
+/// Sets `key` in the sandbox's mirador.json, which the app picks up like
+/// any edit, and a launch reads.
+fn set_config(sb: &Sandbox, key: &str, value: serde_json::Value) {
+    let path = sb.config.join("mirador/mirador.json");
+    let mut cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    cfg[key] = value;
+    std::fs::write(&path, cfg.to_string()).unwrap();
+}
+
+/// uiScale zooms the app's own webview, whose CSS pixels are then no
+/// longer the window's: a page placed by them would cover two thirds of
+/// its pane at 1.5. It keeps filling it, live and from a launch, only a
+/// little narrower as the sidebar grows. The sidebar is set to its least
+/// width, so that growth stays small whatever the window's size.
+#[test]
+fn a_page_fills_its_pane_at_any_ui_scale() {
+    e2e!();
+    let mut sb = Sandbox::new("bscale");
+    set_config(&sb, "sidebarWidth", serde_json::json!(160));
+    sb.launch();
+    let first = sb.first_pane();
+    let pane = browser(&sb, &first, &["open", "--tab", &page("/page2")]).trim().to_string();
+    let width = |sb: &Sandbox| -> f64 {
+        browser(sb, &first, &["eval", "--pane", &pane, "innerWidth"]).trim().parse().unwrap()
+    };
+    let at_1 = browser_until(&sb, &first, &["eval", "--pane", &pane, "innerWidth"], "the page's width", |w| {
+        w.trim().parse::<f64>().is_ok_and(|w| w > 100.0)
+    });
+    let at_1: f64 = at_1.trim().parse().unwrap();
+
+    // Live: the watcher zooms the app, and the page is placed again.
+    set_config(&sb, "uiScale", serde_json::json!(1.5));
+    let live = sb.wait_for("the page's width at 1.5", LONG, || Some(width(&sb)).filter(|w| *w != at_1));
+    assert!(live > at_1 * 0.8 && live < at_1, "{live} at 1.5, {at_1} at 1");
+
+    // From a launch: the app comes up zoomed. Setting 1 again must move
+    // the page back, which it would not if the launch had not zoomed.
+    sb.quit();
+    sb.launch();
+    let launched = browser_until(&sb, &first, &["eval", "--pane", &pane, "innerWidth"], "the restored page's width", |w| {
+        w.trim().parse::<f64>().is_ok_and(|w| w > 100.0)
+    });
+    let launched: f64 = launched.trim().parse().unwrap();
+    set_config(&sb, "uiScale", serde_json::json!(1));
+    let back = sb.wait_for("the page's width at 1 again", LONG, || Some(width(&sb)).filter(|w| *w != launched));
+    assert!(launched > back * 0.8 && launched < back, "{launched} launched at 1.5, {back} at 1");
+}

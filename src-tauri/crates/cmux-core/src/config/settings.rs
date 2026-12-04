@@ -8,7 +8,7 @@ use std::path::Path;
 use cmux_protocol::{ChoiceOption, SettingKind, SettingRow};
 use serde_json::{json, Value};
 
-use super::zoom::{FONT_SIZE_MAX, FONT_SIZE_MIN};
+use super::zoom::{FONT_SIZE_MAX, FONT_SIZE_MIN, UI_SCALE_MAX, UI_SCALE_MIN};
 use super::{config_path, default_font_family, Computer, Config, FOCUS_RAIL_WIDTH, SIDEBAR_WIDTH, SIDEBAR_WIDTH_DEFAULT};
 use crate::pty::conpty;
 
@@ -105,6 +105,8 @@ pub fn settings() -> Vec<Setting> {
         setting("fontFamily", "Appearance", Text, default_font_family(), "The terminal font, as a CSS font list."),
         setting("fontSize", "Appearance", Number { min: f64::from(FONT_SIZE_MIN), max: f64::from(FONT_SIZE_MAX) }, "13",
             "The terminal font size, in points. Zooming the terminals (View: Zoom Terminals In / Out, or Ctrl + wheel over one) sets it; resetting their zoom clears it."),
+        setting("uiScale", "Appearance", Number { min: UI_SCALE_MIN, max: UI_SCALE_MAX }, "1",
+            "The size of the whole window (sidebar, panes, terminals), as a browser's page zoom: 1 is the standard size. Zooming the terminals still works on top of it."),
         setting("colors", "Appearance", ReadOnly, "the theme's",
             "Colors that override the theme's: background, foreground, cursor, selection, palette."),
         setting("sidebarWidth", "Appearance", pixels(&SIDEBAR_WIDTH), &SIDEBAR_WIDTH_DEFAULT.to_string(),
@@ -930,6 +932,7 @@ mod tests {
             ("persistSessions", "false", json!(false)),
             ("fontSize", "14", json!(14)),
             ("teamCostWarnUsd", "1.25", json!(1.25)),
+            ("uiScale", "1.25", json!(1.25)),
             ("externalEditor", "subl -n", json!("subl -n")),
         ] {
             set_config_text_in(&path, key, text).unwrap();
@@ -941,6 +944,8 @@ mod tests {
             ("agentsPerTab", "5", "agentsPerTab does not take \"5\""),
             ("persistSessions", "yes", "persistSessions takes true or false, not yes"),
             ("fontSize", "abc", "fontSize takes a number, not abc"),
+            ("uiScale", "big", "uiScale takes a number, not big"),
+            ("uiScale", "2", "uiScale does not take 2"),
             ("fontSize", "200", "fontSize does not take 200"),
             ("scrollback", "1.5", "scrollback does not take 1.5"),
             ("keybindings", "{}", "keybindings is edited in mirador.json itself"),
@@ -950,7 +955,7 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before, "a refused value changes nothing");
 
-        for key in ["focusRailPosition", "agentsPerTab", "persistSessions", "fontSize", "externalEditor"] {
+        for key in ["focusRailPosition", "agentsPerTab", "persistSessions", "fontSize", "uiScale", "externalEditor"] {
             set_config_text_in(&path, key, "  ").unwrap();
             assert!(read(&path).get(key).is_none(), "blank text removes {key}");
         }

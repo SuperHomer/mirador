@@ -852,6 +852,9 @@ export interface UiColors {
 export interface ResolvedConfig {
   fontFamily: string;
   fontSize: number;
+  /** The size of the whole window, 1 being the standard size: the host
+   *  webview's zoom. A logical pixel is `uiScale` of its CSS pixels. */
+  uiScale: number;
   scrollback: number;
   macOptionIsMeta: boolean;
   colors: ResolvedColors;

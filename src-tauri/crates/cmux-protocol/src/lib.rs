@@ -2544,6 +2544,9 @@ pub struct UiColors {
 pub struct ResolvedConfig {
     pub font_family: String,
     pub font_size: f32,
+    /// The size of the whole host window, 1 being the standard size: the
+    /// host webview's zoom. Its CSS pixels are logical ones times this.
+    pub ui_scale: f64,
     pub scrollback: u32,
     pub mac_option_is_meta: bool,
     pub colors: ResolvedColors,
