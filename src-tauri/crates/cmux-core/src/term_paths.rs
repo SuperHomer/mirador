@@ -7,6 +7,8 @@
 
 use std::path::{Path, PathBuf};
 
+use cmux_protocol::MarkdownClick;
+
 /// A word of a line that could be a path, before anyone looks on disk.
 /// `start` and `end` count chars (Unicode scalars), `end` exclusive.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +25,8 @@ pub enum Action {
     Reveal,
     /// Open the folder itself.
     OpenFolder,
+    /// Show the Markdown file in a Markdown pane.
+    ViewMarkdown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -294,18 +298,24 @@ fn links_in_rows_with(rows: &[Row], resolve: impl Fn(&str) -> Option<String>) ->
 }
 
 /// What a click on `path` does. Terminal output is untrusted, so a file is
-/// only ever revealed, never opened: opening a `.sh`, `.command` or `.exe`
-/// would run it. A folder opens, except one with an extension, which is
-/// how a macOS bundle (`Foo.app`) looks — opening that launches it.
-/// Revealing a plain `v1.2` folder instead costs nothing.
+/// never opened by the system: opening a `.sh`, `.command` or `.exe` would
+/// run it. A file is revealed — or, with `markdown` set to view, a Markdown
+/// file is shown in a Markdown pane, which is as safe: that pane only
+/// renders the file as typed blocks, and nothing in it runs. A folder
+/// opens, except one with an extension, which is how a macOS bundle
+/// (`Foo.app`) looks — opening that launches it. Revealing a plain `v1.2`
+/// folder instead costs nothing.
 ///
 /// Decided on the real path, not the name printed: a cloned repository's
 /// `docs -> Evil.app` has no extension of its own, yet opening it would
-/// launch the app it points to.
-pub fn reveal_or_open(path: &Path) -> Action {
+/// launch the app it points to; a `notes.md -> evil.sh` is a script, and a
+/// plain name linked to a `.md` file is Markdown.
+pub fn click_action(path: &Path, markdown: MarkdownClick) -> Action {
     let Ok(real) = std::fs::canonicalize(path) else { return Action::Reveal };
     if real.is_dir() && real.extension().is_none() {
         Action::OpenFolder
+    } else if markdown == MarkdownClick::View && real.is_file() && crate::notes::is_markdown(&real) {
+        Action::ViewMarkdown
     } else {
         Action::Reveal
     }
@@ -600,15 +610,44 @@ mod tests {
     fn a_file_or_a_bundle_is_revealed_and_a_folder_opened() {
         let root = fixture("action");
         let work = root.join("work");
-        assert_eq!(reveal_or_open(&work.join("src/main.rs")), Action::Reveal);
-        assert_eq!(reveal_or_open(&work.join("src")), Action::OpenFolder);
-        assert_eq!(reveal_or_open(&work.join("Foo.app")), Action::Reveal);
+        for markdown in [MarkdownClick::Reveal, MarkdownClick::View] {
+            assert_eq!(click_action(&work.join("src/main.rs"), markdown), Action::Reveal);
+            assert_eq!(click_action(&work.join("src"), markdown), Action::OpenFolder);
+            assert_eq!(click_action(&work.join("Foo.app"), markdown), Action::Reveal);
+        }
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(work.join("Foo.app"), work.join("docs")).unwrap();
             std::os::unix::fs::symlink(work.join("src"), work.join("code")).unwrap();
-            assert_eq!(reveal_or_open(&work.join("docs")), Action::Reveal, "a link to a bundle");
-            assert_eq!(reveal_or_open(&work.join("code")), Action::OpenFolder, "a link to a folder");
+            let click = |name: &str| click_action(&work.join(name), MarkdownClick::Reveal);
+            assert_eq!(click("docs"), Action::Reveal, "a link to a bundle");
+            assert_eq!(click("code"), Action::OpenFolder, "a link to a folder");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_markdown_file_is_viewed_only_when_markdown_click_says_view() {
+        let root = fixture("markdown");
+        let work = root.join("work");
+        for name in ["README.md", "notes.markdown", "LOUD.MD", "Mixed.Markdown"] {
+            std::fs::write(work.join(name), "# x\n").unwrap();
+            assert_eq!(click_action(&work.join(name), MarkdownClick::View), Action::ViewMarkdown, "{name}");
+            assert_eq!(click_action(&work.join(name), MarkdownClick::Reveal), Action::Reveal, "{name}");
+        }
+        std::fs::write(work.join("notes.txt"), "").unwrap();
+        assert_eq!(click_action(&work.join("notes.txt"), MarkdownClick::View), Action::Reveal);
+        // A folder named like Markdown is a folder with an extension.
+        std::fs::create_dir(work.join("x.md")).unwrap();
+        assert_eq!(click_action(&work.join("x.md"), MarkdownClick::View), Action::Reveal);
+        #[cfg(unix)]
+        {
+            std::fs::write(work.join("script.sh"), "").unwrap();
+            std::os::unix::fs::symlink(work.join("script.sh"), work.join("notes.md")).unwrap();
+            std::os::unix::fs::symlink(work.join("README.md"), work.join("plain-name")).unwrap();
+            let click = |name: &str| click_action(&work.join(name), MarkdownClick::View);
+            assert_eq!(click("notes.md"), Action::Reveal, "a .md link to a script");
+            assert_eq!(click("plain-name"), Action::ViewMarkdown, "a link to a .md file");
         }
         let _ = std::fs::remove_dir_all(&root);
     }

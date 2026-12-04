@@ -9,7 +9,7 @@ import {
   TerminalPathLink,
   TerminalRow,
   TerminalRowPos,
-  revealTerminalPath,
+  openTerminalPath,
   terminalMessageRows,
   terminalPathLinks,
 } from "../bindings";
@@ -72,8 +72,8 @@ export function createTerminal(config: ResolvedConfig, paneId: string): Terminal
   // the tooltip get the parser's spelling of it, never the raw string:
   // what the tooltip shows is what opens.
   //
-  // A `file:` address (`ls --hyperlink` prints one per name) is revealed
-  // in Finder or Explorer as a printed path is, never opened. xterm hands
+  // A `file:` address (`ls --hyperlink` prints one per name) does what a
+  // click on a printed path does: never opened by the system. xterm hands
   // the handler a non-http address only with `allowNonHttpProtocols`, so
   // it is on, and every scheme but these three does nothing. The page
   // sends the address as it came: Rust decides whether it is a path on
@@ -84,7 +84,7 @@ export function createTerminal(config: ResolvedConfig, paneId: string): Terminal
       event.preventDefault();
       const url = webUrl(uri);
       if (url) void openUrl(url);
-      else if (fileUrlPath(uri)) reveal(paneId, uri);
+      else if (fileUrlPath(uri)) openPath(paneId, uri);
     },
     hover: (_event, uri) => {
       const shown = webUrl(uri) ?? fileUrlPath(uri);
@@ -125,8 +125,8 @@ function fileUrlPath(uri: string): string | null {
   }
 }
 
-function reveal(paneId: string, text: string) {
-  revealTerminalPath(paneId, text).catch((err) => console.warn("could not reveal", text, err));
+function openPath(paneId: string, text: string) {
+  openTerminalPath(paneId, text).catch((err) => console.warn("could not open", text, err));
 }
 
 /** How long a window's links are kept: long enough for a mouse moving
@@ -156,7 +156,7 @@ interface WindowRow extends TerminalRow {
  * exists.
  *
  * A click sends the word as printed, not the path Rust answered: it is
- * resolved again there, so the page never names what gets revealed.
+ * resolved again there, so the page never names what gets opened.
  */
 function pathLinks(term: Terminal, paneId: string) {
   const cache = new Map<string, { at: number; links: Promise<TerminalPathLink[]> }>();
@@ -234,7 +234,7 @@ function pathLinks(term: Terminal, paneId: string) {
             decorations: { underline: true, pointerCursor: true },
             activate: (event) => {
               event.preventDefault();
-              reveal(paneId, text);
+              openPath(paneId, text);
             },
             hover: () => {
               if (term.element) term.element.title = path;

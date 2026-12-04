@@ -18,7 +18,7 @@ permissions = [
   "allow-open-in-editor",
   "allow-terminal-path-links",
   "allow-terminal-message-rows",
-  "allow-reveal-terminal-path",
+  "allow-open-terminal-path",
   "allow-set-menu-actions",
   "allow-move-tab",
   "allow-split-pane",

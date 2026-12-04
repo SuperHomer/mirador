@@ -1571,11 +1571,12 @@ export interface TerminalMessageSpan {
  *  `terminal_message_rows`. */
 export const terminalMessageRows = (rows: string[]) =>
   invoke<TerminalMessageSpan[]>("terminal_message_rows", { rows });
-/** Shows the path a terminal pane printed as `text` (the word as seen, or
- *  a `file://` URI) in Finder/Explorer; Rust resolves it again and only
- *  reveals a file, never opens it. `reveal_terminal_path`. */
-export const revealTerminalPath = (paneId: string, text: string) =>
-  invoke<void>("reveal_terminal_path", { paneId, text });
+/** Acts on the path a terminal pane printed as `text` (the word as seen,
+ *  or a `file://` URI): Rust resolves it again, opens a folder, reveals a
+ *  file in Finder/Explorer — never opens it — or, with `markdownClick` on
+ *  view, shows a Markdown file in a Markdown pane. `open_terminal_path`. */
+export const openTerminalPath = (paneId: string, text: string) =>
+  invoke<void>("open_terminal_path", { paneId, text });
 /** One entry of the palette's actions, as the menu bar lists it. */
 export interface MenuAction {
   id: string;

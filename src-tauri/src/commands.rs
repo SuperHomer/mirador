@@ -784,25 +784,37 @@ pub async fn terminal_message_rows(rows: Vec<String>) -> Result<Vec<cmux_protoco
         .collect())
 }
 
-/// Shows a path a terminal pane printed in Finder or Explorer. `text` is
-/// the word as the page saw it, resolved again here against the pane's
-/// directory: the page never names a path the app acts on. A file, or a
-/// bundle, is only revealed — opening something terminal output named
-/// could run it; a plain folder is opened.
+/// Acts on a path a terminal pane printed, as `term_paths::click_action`
+/// decides: a folder opens, a file is revealed in Finder or Explorer, and a
+/// Markdown file, when `markdownClick` is view, opens in a Markdown pane —
+/// split beside the pane clicked, or in a tab when `markdownOpensIn` says
+/// so. `text` is the word as the page saw it, resolved again here against
+/// the pane's directory: the page never names a path the app acts on.
 #[tauri::command]
-pub async fn reveal_terminal_path(app: AppHandle, pane_id: String, text: String) -> Result<(), String> {
-    let (cwd, home) = local_path_base(&app.state::<AppState>(), &pane_id)?;
-    tauri::async_runtime::spawn_blocking(move || {
+pub async fn open_terminal_path(app: AppHandle, pane_id: String, text: String) -> Result<(), String> {
+    use cmux_core::term_paths::Action;
+    let state = app.state::<AppState>();
+    let (cwd, home) = local_path_base(&state, &pane_id)?;
+    let (markdown, tab) = {
+        let config = state.config.lock().unwrap();
+        (config.markdown_click, config.markdown_opens_in == cmux_protocol::OpensIn::Tab)
+    };
+    let viewed = tauri::async_runtime::spawn_blocking(move || {
         let path = cmux_core::term_paths::resolve(&text, cwd.as_deref(), home.as_deref())
             .ok_or_else(|| format!("{text} is not a path on this computer"))?;
-        match cmux_core::term_paths::reveal_or_open(&path) {
-            cmux_core::term_paths::Action::Reveal => tauri_plugin_opener::reveal_item_in_dir(&path),
-            cmux_core::term_paths::Action::OpenFolder => tauri_plugin_opener::open_path(&path, None::<&str>),
+        match cmux_core::term_paths::click_action(&path, markdown) {
+            Action::Reveal => tauri_plugin_opener::reveal_item_in_dir(&path).map(|()| None),
+            Action::OpenFolder => tauri_plugin_opener::open_path(&path, None::<&str>).map(|()| None),
+            Action::ViewMarkdown => return Ok(Some(path)),
         }
         .map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+    if let Some(file) = viewed {
+        open_markdown(app.clone(), app.state(), Some(pane_id), file.to_string_lossy().into_owned(), tab)?;
+    }
+    Ok(())
 }
 
 /// Opens a file tree pane's row in the person's editor. `path` is relative
