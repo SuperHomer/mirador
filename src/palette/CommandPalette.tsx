@@ -156,6 +156,7 @@ const SETTING_HINTS: Record<SettingRow["kind"]["kind"], string> = {
   bool: "toggle",
   choice: "pick a value ›",
   number: "type a value ›",
+  slider: "type a value ›",
   text: "type a value ›",
   readOnly: "in the Settings pane",
 };
@@ -236,7 +237,7 @@ export function CommandPalette() {
       // A read-only value is a whole object or list: no title holds it.
       title: kind === "readOnly" ? `Settings: ${s.label}` : `Settings: ${s.label}: ${s.set ? shown(s.value) : s.default}`,
       hint: SETTING_HINTS[kind],
-      keepOpen: kind === "choice" || kind === "number" || kind === "text",
+      keepOpen: kind === "choice" || kind === "number" || kind === "slider" || kind === "text",
       run:
         kind === "bool"
           ? () => {
@@ -595,11 +596,11 @@ export function CommandPalette() {
       ],
     };
   }, [setting]);
-  // A number or text, typed: the query is the value, read as the key's
+  // A number, a slider's included, or text, typed: the query is the value, read as the key's
   // kind in Rust (`setConfigText`), as the Settings pane's field is. The
   // palette stays open until it is written, and says why when it is not.
   const typedSettingStep = useMemo<Step | null>(() => {
-    if (setting?.kind.kind !== "number" && setting?.kind.kind !== "text") return null;
+    if (!setting || !["number", "slider", "text"].includes(setting.kind.kind)) return null;
     const s = setting;
     return {
       id: "setting",

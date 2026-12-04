@@ -2636,6 +2636,10 @@ pub enum SettingKind {
     Choice { options: Vec<ChoiceOption> },
     Bool,
     Number { min: f64, max: f64 },
+    /// A number set by dragging, in steps of `step`, between the words
+    /// `low` and `high` at its two ends ("Small", "Large"): typed, it is
+    /// a Number.
+    Slider { min: f64, max: f64, step: f64, low: String, high: String },
     Text,
     /// Shown, but edited in the file: lists and maps a form cannot hold.
     ReadOnly,

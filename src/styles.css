@@ -7044,6 +7044,30 @@ button.tb-line-row:hover {
   margin: 0;
 }
 
+/* A fixed width: in the value's flex row it would otherwise absorb the
+   overflow and collapse to nothing. */
+.settings-slider {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.settings-slider input {
+  width: 140px;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.settings-slider input.unset {
+  opacity: 0.6;
+}
+
+.settings-slider-end {
+  color: var(--muted);
+  font-size: 10px;
+}
+
 .settings-reset {
   flex-shrink: 0;
   background: var(--surface);

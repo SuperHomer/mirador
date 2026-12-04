@@ -1260,6 +1260,8 @@ export type SettingKind =
   | { kind: "choice"; options: ChoiceOption[] }
   | { kind: "bool" }
   | { kind: "number"; min: number; max: number }
+  /** A number set by dragging, between the words `low` and `high`. */
+  | { kind: "slider"; min: number; max: number; step: number; low: string; high: string }
   | { kind: "text" }
   | { kind: "readOnly" };
 
