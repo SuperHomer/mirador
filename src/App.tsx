@@ -36,6 +36,7 @@ import {
   saveAllScrollbacks,
 } from "./terminal/registry";
 import { quotePath } from "./terminal/pasteImage";
+import { FindBar } from "./terminal/FindBar";
 import { renderedMarkdown } from "./markdown/MarkdownPane";
 import { renderedFileTree } from "./filetree/FileTreePane";
 import { invoke } from "@tauri-apps/api/core";
@@ -222,6 +223,7 @@ export default function App() {
       <CommandPalette />
       <NotificationPanel />
       <ActivityPanel />
+      <FindBar />
     </div>
   );
 }

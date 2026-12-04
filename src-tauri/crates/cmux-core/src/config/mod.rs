@@ -358,6 +358,7 @@ const DEFAULT_KEYBINDINGS: &[(&str, &str)] = &[
     ("mod+plus", "terminal_zoom_in"),
     ("mod+shift+plus", "terminal_zoom_in"),
     ("mod+minus", "terminal_zoom_out"),
+    ("mod+f", "find"),
 ];
 
 /// Windows/Linux: plain Ctrl belongs to the program in the pane — Ctrl+C
@@ -376,6 +377,9 @@ const DEFAULT_KEYBINDINGS: &[(&str, &str)] = &[
 /// equals, plus, minus and zero keys zooms the terminals (plus being the
 /// numpad's, or Shift and whichever key makes it on the layout). They type
 /// nothing a shell needs.
+///
+/// Find is Ctrl+Shift+F, Windows Terminal's key. Plain Ctrl+F stays
+/// unbound: it is readline's forward-char, and agents' TUIs use it too.
 #[cfg(not(target_os = "macos"))]
 const DEFAULT_KEYBINDINGS: &[(&str, &str)] = &[
     ("ctrl+shift+t", "new_tab"),
@@ -416,6 +420,7 @@ const DEFAULT_KEYBINDINGS: &[(&str, &str)] = &[
     ("ctrl+shift+plus", "terminal_zoom_in"),
     ("ctrl+minus", "terminal_zoom_out"),
     ("ctrl+0", "terminal_zoom_reset"),
+    ("ctrl+shift+f", "find"),
 ];
 
 pub fn default_keybindings() -> HashMap<String, String> {
@@ -884,6 +889,19 @@ pub(crate) fn normalize_color(raw: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// Find is Cmd+F on macOS and Ctrl+Shift+F elsewhere, where plain
+    /// Ctrl+F must keep reaching the shell as forward-char.
+    #[test]
+    fn find_is_bound_without_taking_ctrl_f_from_the_shell() {
+        let keys = default_keybindings();
+        if cfg!(target_os = "macos") {
+            assert_eq!(keys.get("mod+f").map(String::as_str), Some("find"));
+        } else {
+            assert_eq!(keys.get("ctrl+shift+f").map(String::as_str), Some("find"));
+            assert_eq!(keys.get("ctrl+f"), None);
+        }
+    }
+
     /// A computer missing a field, or one that cannot be used, is dropped;
     /// the file still loads, and every other setting with it.
     #[test]
@@ -1282,7 +1300,8 @@ mod tests {
 
     /// Holds a named theme to values typed from its upstream files: the
     /// terminal's four colours and 16 ANSI, every app role (all but the
-    /// tints, which are mixed, not taken), the needs-you ink, the hues.
+    /// tints and find matches, which are mixed, not taken), the needs-you
+    /// ink, the hues.
     fn assert_named_theme(name: &str, terminal: [&str; 4], ansi: [&str; 16], roles: &[(&str, &str)], hues: [&str; 8]) {
         let c = resolve(&serde_json::from_str(&format!(r#"{{ "themeSource": "{name}" }}"#)).unwrap()).colors;
         assert_eq!([&*c.background, &*c.foreground, &*c.cursor, &*c.selection_background], terminal, "{name}: terminal");
@@ -1293,7 +1312,7 @@ mod tests {
             assert_eq!(ui[role], *want, "{name}: {role}");
         }
         // No role left unpinned.
-        for role in ui.as_object().unwrap().keys().filter(|k| !k.starts_with("tint") && *k != "categorical") {
+        for role in ui.as_object().unwrap().keys().filter(|k| !k.starts_with("tint") && !k.starts_with("find") && *k != "categorical") {
             assert!(roles.iter().any(|(r, _)| r == role), "{name}: {role} not pinned");
         }
     }

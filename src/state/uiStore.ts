@@ -73,6 +73,14 @@ interface UiStore {
    *  open already or opens for it. */
   settingsSearch: string | null;
   setSettingsSearch: (query: string | null) => void;
+  /** The pane whose terminal the find bar searches, while it is open.
+   *  Not persisted. */
+  findPane: string | null;
+  /** Bumped by each `openFind`, so asking again for the same pane
+   *  refocuses the bar's field. */
+  findAsked: number;
+  openFind: (paneId: string) => void;
+  closeFind: () => void;
   togglePalette: () => void;
   /** Opens the palette on one of its steps. */
   openPalette: (step: string) => void;
@@ -125,6 +133,10 @@ export const useUiStore = create<UiStore>((set) => ({
   setComputerDraft: (computerDraft) => set({ computerDraft }),
   settingsSearch: null,
   setSettingsSearch: (settingsSearch) => set({ settingsSearch }),
+  findPane: null,
+  findAsked: 0,
+  openFind: (findPane) => set((s) => ({ findPane, findAsked: s.findAsked + 1 })),
+  closeFind: () => set({ findPane: null }),
   togglePalette: () =>
     set((s) => ({ paletteOpen: !s.paletteOpen, paletteStep: null, notificationsOpen: false, where: null })),
   openPalette: (step) =>

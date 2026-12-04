@@ -30,6 +30,10 @@
   --tint-info: #1e2433;
   --tint-warn: #2e2c25;
   --tint-error-row: #3b2a33;
+  /* A find match in a terminal, and the current one: the background
+     toward warn, as far as the text still reads on it. */
+  --find-match: #6b635b;
+  --find-active-match: #817668;
   /* Ink on a needs-you fill: whichever of bg-alt, text, black or white
      reads best on it. */
   --on-needs-you: #181825;
@@ -1495,6 +1499,86 @@ body,
    rule came from the original scaffold, not from a fix. */
 .pane .xterm {
   height: auto;
+}
+
+/* ---------- Find bar ---------- */
+
+/* Every place a terminal is drawn: the bar is placed in whichever holds
+   it now (`terminalHost`). A mini tile's host is absolute already. */
+.pane-term,
+.grid-tile-host,
+.focus-term-host {
+  position: relative;
+}
+
+.find-bar {
+  position: absolute;
+  top: 8px;
+  right: 14px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  background: var(--bg-alt);
+  border: 1px solid var(--overlay);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+.find-input {
+  width: 200px;
+  padding: 4px 8px;
+  background: transparent;
+  border: none;
+  color: var(--text);
+  font-size: 13px;
+  outline: none;
+}
+
+.find-button {
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--subtext);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.find-button:hover {
+  background: var(--surface);
+  color: var(--text);
+}
+
+.find-input.invalid {
+  color: var(--danger);
+}
+
+.find-count {
+  min-width: 64px;
+  padding: 0 6px;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+  text-align: right;
+}
+
+.find-toggle {
+  width: auto;
+  min-width: 24px;
+  padding: 0 4px;
+  font-family: var(--mono, monospace);
+}
+
+.find-toggle.whole-word {
+  text-decoration: underline;
+}
+
+.find-toggle[aria-pressed="true"] {
+  background: var(--surface);
+  color: var(--accent);
 }
 
 /* ---------- Browser pane ---------- */

@@ -2498,6 +2498,11 @@ pub struct UiColors {
     pub tint_info: String,
     pub tint_warn: String,
     pub tint_error_row: String,
+    /// A find match's background in a terminal, and the current match's:
+    /// the background toward warn's yellow, as far as the text stays
+    /// readable on it.
+    pub find_match: String,
+    pub find_active_match: String,
     /// Ink on a needs-you fill: the needs-you mark, the board's Open.
     pub on_needs_you: String,
     /// Eight hues told apart from one another, for things that are only

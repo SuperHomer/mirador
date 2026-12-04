@@ -826,6 +826,9 @@ export interface UiColors {
   tintInfo: string;
   tintWarn: string;
   tintErrorRow: string;
+  /** A find match's background in a terminal, and the current match's. */
+  findMatch: string;
+  findActiveMatch: string;
   /** Ink on a needs-you fill. */
   onNeedsYou: string;
   /** Eight distinct hues for the graph's lanes and subagent types. */
