@@ -143,13 +143,131 @@ pub fn keystrokes(message: &str, from: Option<&str>) -> Result<(Vec<u8>, Vec<u8>
         return Err("the message is empty".into());
     }
     let body = match from {
-        Some(from) => format!("[message from {from}, via mira agent send]\n{clean}"),
+        Some(from) => format!("{HEADER_START}{from}{HEADER_END}\n{clean}"),
         None => clean.to_string(),
     };
     let mut paste = b"\x1b[200~".to_vec();
     paste.extend_from_slice(body.as_bytes());
     paste.extend_from_slice(b"\x1b[201~");
     Ok((paste, b"\r".to_vec()))
+}
+
+/// The line [`keystrokes`] puts above a message, around the sender's
+/// name: `[message from <from>, via mira agent send]`. [`received`] finds
+/// it again on screen by the same two halves.
+const HEADER_START: &str = "[message from ";
+const HEADER_END: &str = ", via mira agent send]";
+
+/// What a TUI draws before the text of a prompt in its history: Claude
+/// Code's `❯`, Codex's `›`, a plain `>`, OpenCode's `┃`, a box's `│`.
+const GUTTER: [char; 5] = ['❯', '›', '>', '┃', '│'];
+
+/// A run of one screen row that is part of a message received through
+/// `mira agent send`: chars `start..end` of row `row`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MessageSpan {
+    pub row: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// The messages an agent received with `mira agent send` that `rows`, a
+/// screen's lines as text, show: each its header and body, one span a
+/// row, from the row's text — never the gutter or prompt glyph before it
+/// — to its last non-blank char. Columns count chars.
+///
+/// A header row is, after a leading part of only whitespace and
+/// [`GUTTER`] glyphs, exactly `[message from <name>, via mira agent send]`
+/// up to trailing spaces. Anything else before it — Claude Code's `⏺`, a
+/// shell's `$ mira …`, a quote, words — makes it no header, so an agent
+/// that merely mentions or runs `mira agent send` is not colored. A
+/// header with whitespace alone before it — Pi draws no glyph — counts
+/// only under a blank row, a rule (`─`, `━`) or the screen's top, where
+/// Pi puts its messages: an agent's own output quoting the header on a
+/// row of its own, under the line that introduces it, is none. A
+/// header the TUI wrapped over two rows, as it does in a narrow pane such
+/// as the agent wall's tiles, is found too: one row ends with the
+/// header's first part, cut at a space, and the next, at the same text
+/// column, holds the rest.
+///
+/// The body is the rows after it whose text starts at the header's text
+/// column, with only whitespace and gutter before it, up to the first row
+/// blank after its gutter (Claude Code's and Codex's blank line,
+/// OpenCode's bare `┃`), or starting left of that column (Pi's `──`
+/// rule), or the screen's end. A message with a blank line of its own is
+/// thus colored only up to it — accepted, for a rule that needs nothing
+/// but the screen.
+///
+/// The alternative, remembering the exact text sent to each pane and
+/// matching it, was not taken: the TUI re-wraps, indents and truncates
+/// what it shows, and it would be state kept per pane for little gain.
+pub fn received(rows: &[&str]) -> Vec<MessageSpan> {
+    let rows: Vec<Vec<char>> = rows.iter().map(|r| r.chars().collect()).collect();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < rows.len() {
+        let Some(col) = text_column(&rows[i]) else {
+            i += 1;
+            continue;
+        };
+        let bare = !rows[i].iter().take(col).any(|c| GUTTER.contains(c));
+        if bare && i > 0 && !rows[i - 1].iter().all(|&c| c.is_whitespace() || c == '─' || c == '━') {
+            i += 1;
+            continue;
+        }
+        let first = text(&rows[i], col);
+        let header_rows = if is_header(&first) {
+            1
+        } else if rows.get(i + 1).is_some_and(|next| {
+            text_column(next) == Some(col) && is_header(&format!("{first} {}", text(next, col)))
+        }) {
+            2
+        } else {
+            i += 1;
+            continue;
+        };
+        let mut row = i;
+        while row < i + header_rows {
+            spans.push(span(row, &rows[row], col));
+            row += 1;
+        }
+        while let Some(line) = rows.get(row) {
+            if !line.iter().take(col).all(|&c| is_gutter(c)) || line.iter().skip(col).all(|c| c.is_whitespace()) {
+                break;
+            }
+            spans.push(span(row, line, col));
+            row += 1;
+        }
+        i = row;
+    }
+    spans
+}
+
+fn is_gutter(c: char) -> bool {
+    c.is_whitespace() || GUTTER.contains(&c)
+}
+
+/// Where a row's text starts, after its gutter; none for a blank row.
+fn text_column(row: &[char]) -> Option<usize> {
+    row.iter().position(|&c| !is_gutter(c))
+}
+
+/// A row's text from `col`, trailing spaces off.
+fn text(row: &[char], col: usize) -> String {
+    row.iter().skip(col).collect::<String>().trim_end().to_string()
+}
+
+fn is_header(text: &str) -> bool {
+    text.strip_prefix(HEADER_START)
+        .and_then(|rest| rest.strip_suffix(HEADER_END))
+        .is_some_and(|name| !name.is_empty() && !name.contains(['[', ']']))
+}
+
+/// A row's span from its text at or after `col` to its last non-blank char.
+fn span(row: usize, line: &[char], col: usize) -> MessageSpan {
+    let start = col + line.iter().skip(col).take_while(|c| c.is_whitespace()).count();
+    let end = line.iter().rposition(|c| !c.is_whitespace()).map_or(start, |e| e + 1);
+    MessageSpan { row, start, end }
 }
 
 /// How long to wait between what is typed and its Enter, so the Enter
@@ -1011,8 +1129,9 @@ mod tests {
 ↑1.7k ↓223 1.5%/128k (auto)                                                                               qwen
 ";
 
-    const PI_WORKING: &str = "\
- [message from planner, via mira agent send]
+    // Opened on its first row, not `"\`: a continued line loses its
+    // leading space, and Pi's message starts a column in from its rule.
+    const PI_WORKING: &str = " [message from planner, via mira agent send]
  Reply with only the word PELICAN.
  Second line: ignore it.
 ── ⠹ Working ─────────────────────────────────────────────────────────────────────────────────────────────────
@@ -1417,6 +1536,155 @@ ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path (off) · ctrl+r rena
         assert!(header.contains(">_ OpenAI Codex"), "{header}");
         assert_eq!(showing(&header), Neither);
         assert_eq!(showing("yoanmarti@mac mirador % ls\nREADME.md  src\nyoanmarti@mac mirador % "), Neither);
+    }
+
+    /// Claude Code 2.1.336 after it received `NEXT`: our team's real
+    /// dispatcher, its screen read through `mira read-screen`.
+    const CLAUDE_RECEIVED: &str = "\
+ ▐▛███▛█   Claude Code v2.1.336
+▝▜██████▀  Sonnet 5.5 with medium effort · Claude Max
+ ▝▝   ▝▝   ~/Workspace/mirador
+
+
+❯ /clear
+
+❯ [message from planner, via mira agent send]
+  NEXT
+
+  Ran 10 shell commands
+
+⏺ Picking issue #316 off the queue. I'm creating its branch, then I'll read it and send it to the
+  planner.
+";
+
+    /// Codex 0.173 after it received a two-line message from a `planner`
+    /// and answered: real `codex` on Qwen 3.5 0.8B under `llama-server`,
+    /// set up as `cmux-e2e`'s `tests/local_model.rs` does, the message sent
+    /// by a second Codex role with `mira agent send coder`, the coder's
+    /// screen read through `read-screen`; blank runs and the directory
+    /// shortened.
+    const CODEX_RECEIVED: &str = "\
+  >_ OpenAI Codex (v0.173.0)
+     ~/proj
+
+
+› [message from planner, via mira agent send]
+  Reply with only the word PELICAN.
+  Second line: ignore it.
+
+
+• PELICAN
+
+  Worked for 11s • 00:25
+
+
+› Ask Codex to do anything
+
+  qwen default · ~/proj
+";
+
+    /// Pi 1.7.0 after a second message (taken as [`CODEX_RECEIVED`] was,
+    /// with two Pi roles): blank rows above each message, under the
+    /// update notice's rule or the answer before it. Pi puts no glyph
+    /// before a message. Opened on its first row, as [`PI_WORKING`] is.
+    const PI_RECEIVED_TWICE: &str = "─────────────────────────────────────────────────────────────────────
+
+
+ [message from planner, via mira agent send]
+ Reply with only the word PELICAN.
+ Second line: ignore it.
+
+
+ PELICAN
+
+
+ [message from planner, via mira agent send]
+ Reply with only the word HERON.
+ Second line: ignore it.
+
+
+ HERON
+
+─────────────────────────────────────────────────────────────────────
+";
+
+    /// The spans [`received`] finds on `screen`, each as its row's text.
+    fn colored(screen: &str) -> Vec<String> {
+        let rows: Vec<&str> = screen.lines().collect();
+        received(&rows)
+            .iter()
+            .map(|s| rows[s.row].chars().skip(s.start).take(s.end - s.start).collect())
+            .collect()
+    }
+
+    #[test]
+    fn finds_a_received_message_in_each_harness() {
+        let header = "[message from planner, via mira agent send]";
+        assert_eq!(colored(CLAUDE_RECEIVED), [header, "NEXT"]);
+        assert_eq!(
+            received(&CLAUDE_RECEIVED.lines().collect::<Vec<_>>())[0],
+            MessageSpan { row: 7, start: 2, end: 2 + header.chars().count() }
+        );
+        let pelican = [header, "Reply with only the word PELICAN.", "Second line: ignore it."];
+        assert_eq!(colored(CODEX_RECEIVED), pelican);
+        // Pi stops at its rule, OpenCode at its bare `┃`.
+        assert_eq!(colored(PI_WORKING), pelican);
+        assert_eq!(colored(OPENCODE_WORKING), pelican);
+        let heron = [header, "Reply with only the word HERON.", "Second line: ignore it."];
+        assert_eq!(colored(PI_RECEIVED_TWICE), [pelican, heron].concat());
+    }
+
+    #[test]
+    fn a_mention_of_mira_agent_send_is_no_message() {
+        for screen in [CLAUDE_WORKING, CODEX_WORKING, CLAUDE_IDLE, CODEX_IDLE, PI_IDLE, OPENCODE_IDLE] {
+            assert_eq!(colored(screen), Vec::<String>::new(), "{screen}");
+        }
+        for row in [
+            "⏺ I sent [message from planner, via mira agent send]",
+            "$ mira agent send worker \"[message from planner, via mira agent send]\"",
+            "> \"[message from planner, via mira agent send]\"",
+            "❯ [message from , via mira agent send]",
+            "❯ see [message from planner, via mira agent send]",
+        ] {
+            assert_eq!(colored(&format!("{row}\n  body\n")), Vec::<String>::new(), "{row}");
+        }
+        // An agent quoting the header on a row of its own: no glyph before
+        // it and text above it. The same rows under a blank row, as Pi
+        // draws a message, are one.
+        let quoted = "  [message from planner, via mira agent send]\n  then the text\n";
+        assert_eq!(colored(&format!("⏺ The header is:\n{quoted}")), Vec::<String>::new());
+        assert_eq!(colored(&format!("  The header is:\n{quoted}")), Vec::<String>::new());
+        let message = ["[message from planner, via mira agent send]", "then the text"];
+        assert_eq!(colored(&format!("⏺ The header is:\n\n{quoted}")), message);
+        assert_eq!(colored(&format!("━━━━\n{quoted}")), message);
+    }
+
+    #[test]
+    fn finds_a_header_wrapped_over_two_rows() {
+        // An agent wall tile, too narrow for the header on one row.
+        let tile = "\
+❯ [message from planner, via mira
+  agent send]
+  Tests pass.
+   Indented, still the message.
+
+  Ran 2 shell commands
+";
+        assert_eq!(
+            colored(tile),
+            ["[message from planner, via mira", "agent send]", "Tests pass.", "Indented, still the message."]
+        );
+        // Two rows that do not join into a header are none.
+        assert_eq!(colored("❯ [message from planner, via mira\n  agent sent]\n  hi\n"), Vec::<String>::new());
+        assert_eq!(colored("❯ [message from planner, via mira\n    agent send]\n"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_header_is_the_one_keystrokes_types() {
+        let (paste, _) = keystrokes("hi", Some("dev-1")).unwrap();
+        let typed = String::from_utf8(paste).unwrap();
+        let header = typed.trim_start_matches("\x1b[200~").lines().next().unwrap().to_string();
+        assert_eq!(colored(&format!("› {header}\n  hi\n")), [header.as_str(), "hi"]);
     }
 
     #[test]

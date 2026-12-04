@@ -1,4 +1,4 @@
-import { ILink, Terminal } from "@xterm/xterm";
+import { IBufferLine, IDisposable, ILink, IMarker, ITerminalAddon, Terminal } from "@xterm/xterm";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { ClipboardAddon } from "@xterm/addon-clipboard";
@@ -10,6 +10,7 @@ import {
   TerminalRow,
   TerminalRowPos,
   revealTerminalPath,
+  terminalMessageRows,
   terminalPathLinks,
 } from "../bindings";
 import { toXtermTheme, checkFontAvailable } from "../state/configStore";
@@ -51,6 +52,11 @@ export function createTerminal(config: ResolvedConfig, paneId: string): Terminal
   );
   // Paths the output prints: `ls`'s names, `src/main.rs:42`, `~/notes`.
   term.registerLinkProvider(pathLinks(term, paneId));
+  // Messages from other agents, in agentMessageColor.
+  const messages = new ReceivedMessages();
+  term.loadAddon(messages);
+  messages.setColor(config.agentMessageColor);
+  receivedMessages.set(term, messages);
   // Hyperlinks a program prints (OSC 8: text with an address behind it,
   // which is how Claude Code prints its links) open the same way. With no
   // handler, xterm's default asked on every click with window.confirm
@@ -177,21 +183,7 @@ function pathLinks(term: Terminal, paneId: string) {
   const readRow = (i: number, first: boolean): WindowRow | undefined => {
     const line = buffer().getLine(i);
     if (!line) return undefined;
-    const cellOf: number[] = [];
-    const widthOf: number[] = [];
-    let end = 0; // the cell after the last non-blank one
-    const cell = buffer().getNullCell();
-    for (let x = 0; x < line.length; x++) {
-      line.getCell(x, cell);
-      const width = cell.getWidth();
-      if (!width) continue; // the right half of a wide character
-      const chars = cell.getChars();
-      if (chars.trim()) end = x + width;
-      for (let n = Array.from(chars || " ").length; n > 0; n--) {
-        cellOf.push(x);
-        widthOf.push(width);
-      }
-    }
+    const { cellOf, widthOf, end } = cellsOf(term, line);
     return {
       text: line.translateToString(true),
       wrapped: !first && line.isWrapped,
@@ -258,8 +250,171 @@ function pathLinks(term: Terminal, paneId: string) {
   };
 }
 
+/**
+ * For each char (code point) of a buffer line's text, as translateToString
+ * gives it, the cell it starts in and how many it covers; and the cell
+ * after the last non-blank one. Rust answers in chars, the terminal draws
+ * in cells, and a wide character takes two.
+ */
+function cellsOf(term: Terminal, line: IBufferLine) {
+  const cellOf: number[] = [];
+  const widthOf: number[] = [];
+  let end = 0;
+  const cell = term.buffer.active.getNullCell();
+  for (let x = 0; x < line.length; x++) {
+    line.getCell(x, cell);
+    const width = cell.getWidth();
+    if (!width) continue; // the right half of a wide character
+    const chars = cell.getChars();
+    if (chars.trim()) end = x + width;
+    for (let n = Array.from(chars || " ").length; n > 0; n--) {
+      cellOf.push(x);
+      widthOf.push(width);
+    }
+  }
+  return { cellOf, widthOf, end };
+}
+
+/** Each terminal's highlighter, for applyConfig to give a new color. */
+const receivedMessages = new WeakMap<Terminal, ReceivedMessages>();
+/** Rows read above the screen, so a message whose header just scrolled
+ *  off still colors the body under it. */
+const MESSAGE_ROWS_ABOVE = 30;
+/** The most a pass waits after output, a scroll or a resize. */
+const MESSAGE_PASS_MS = 100;
+
+/**
+ * Colors the messages agents send each other with `mira agent send` in
+ * the pane of the agent that received them, so a person watching can
+ * tell a teammate's message from the person's own prompt.
+ *
+ * It reads the screen rather than remembering what was sent: the agent's
+ * TUI re-wraps, indents and truncates a message, so the text sent is not
+ * the text shown. Which rows are a message is decided in Rust
+ * (`handoff::received`), where it is tested on real screens; this only
+ * reads rows, maps the chars Rust answers in to cells, and draws.
+ *
+ * A pass runs at most `MESSAGE_PASS_MS` after output, a scroll or a
+ * resize — not reset by each write, so a pane streaming output is not
+ * starved of passes. It reads the screen and `MESSAGE_ROWS_ABOVE` rows
+ * above it, and asks Rust only when a row holds `[message`, which every
+ * header starts with, even one the TUI wrapped. The decorations of the
+ * last pass stay while the next finds the same spans and xterm has not
+ * dropped them (a full repaint, `CSI J`, disposes the markers on the rows
+ * it clears), so a busy pane does not flicker. An answer that comes after
+ * a newer pass began is dropped, and a span is placed only on a row that
+ * still reads as it was sent: with full scrollback each new line shifts
+ * every row's index while Rust answers.
+ *
+ * The color is a decoration's foregroundColor, which the WebGL and DOM
+ * renderers both draw per cell, on whichever buffer is active, by row
+ * alone. So the decorations go the moment the buffer switches, or a
+ * message on the normal screen would color the same row of an editor on
+ * the alternate one; a pass then reads the buffer now showing.
+ */
+class ReceivedMessages implements ITerminalAddon {
+  private term: Terminal | null = null;
+  private color: string | null = null;
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  private pass = 0;
+  private drawn: { key: string; markers: IMarker[] } = { key: "", markers: [] };
+  private subscriptions: IDisposable[] = [];
+
+  activate(term: Terminal) {
+    this.term = term;
+    const schedule = () => this.schedule();
+    this.subscriptions = [
+      term.onWriteParsed(schedule),
+      term.onScroll(schedule),
+      term.onResize(schedule),
+      term.buffer.onBufferChange(() => {
+        this.clear();
+        this.schedule();
+      }),
+    ];
+  }
+
+  /** Null leaves messages as the agent draws them, and does no work. */
+  setColor(color: string | null) {
+    if (color === this.color) return;
+    this.color = color;
+    this.clear();
+    this.schedule();
+  }
+
+  dispose() {
+    clearTimeout(this.timer);
+    this.pass++;
+    this.subscriptions.forEach((s) => s.dispose());
+    this.clear();
+    this.term = null;
+  }
+
+  private schedule() {
+    if (!this.color || !this.term || this.timer !== undefined) return;
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      void this.run();
+    }, MESSAGE_PASS_MS);
+  }
+
+  private clear() {
+    // A marker's decorations go with it.
+    this.drawn.markers.forEach((m) => m.dispose());
+    this.drawn = { key: "", markers: [] };
+  }
+
+  private async run() {
+    const pass = ++this.pass;
+    const term = this.term;
+    if (!term || !this.color) return;
+    const buffer = term.buffer.active;
+    const first = Math.max(0, buffer.viewportY - MESSAGE_ROWS_ABOVE);
+    const last = Math.min(buffer.length - 1, buffer.viewportY + term.rows - 1);
+    const rows: string[] = [];
+    for (let i = first; i <= last; i++) rows.push(buffer.getLine(i)?.translateToString(true) ?? "");
+    if (!rows.some((row) => row.includes("[message"))) return this.clear();
+    let spans;
+    try {
+      spans = await terminalMessageRows(rows);
+    } catch (err) {
+      console.warn("mirador: could not find received messages", err);
+      return;
+    }
+    const color = this.color;
+    if (pass !== this.pass || this.term !== term || !color || term.buffer.active !== buffer) return;
+    let moved = false;
+    const placed = spans.flatMap(({ row, start, end }) => {
+      const line = buffer.getLine(first + row);
+      // Scrolled or rewritten since it was read: the next pass places it.
+      if (!line || line.translateToString(true) !== rows[row]) {
+        moved = true;
+        return [];
+      }
+      if (end <= start) return [];
+      const { cellOf, widthOf } = cellsOf(term, line);
+      const x = cellOf[start];
+      return [{ y: first + row, x, width: cellOf[end - 1] + widthOf[end - 1] - x }];
+    });
+    if (moved) this.schedule();
+    const key = JSON.stringify([color, placed]);
+    if (key === this.drawn.key && !this.drawn.markers.some((m) => m.isDisposed)) return;
+    this.clear();
+    const cursor = buffer.baseY + buffer.cursorY;
+    const markers: IMarker[] = [];
+    for (const { y, x, width } of placed) {
+      const marker = term.registerMarker(y - cursor);
+      if (!marker) continue;
+      markers.push(marker);
+      term.registerDecoration({ marker, x, width, foregroundColor: color });
+    }
+    this.drawn = { key, markers };
+  }
+}
+
 /** Applies a hot-reloaded config to a live terminal. */
 export function applyConfig(term: Terminal, config: ResolvedConfig): void {
+  receivedMessages.get(term)?.setColor(config.agentMessageColor);
   checkFontAvailable(config.fontFamily);
   term.options.theme = toXtermTheme(config);
   term.options.fontFamily = config.fontFamily;

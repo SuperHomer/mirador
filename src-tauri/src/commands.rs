@@ -767,6 +767,23 @@ pub async fn terminal_path_links(
     .map_err(|e| e.to_string())
 }
 
+/// The messages agents sent each other with `mira agent send` that some
+/// rows of a terminal show, for the page to color: what counts as one is
+/// decided in `handoff::received`, where it is tested. Refused past a few
+/// screens of rows.
+#[tauri::command]
+pub async fn terminal_message_rows(rows: Vec<String>) -> Result<Vec<cmux_protocol::TerminalMessageSpan>, String> {
+    const MAX_ROWS: usize = 500;
+    if rows.len() > MAX_ROWS {
+        return Err(format!("{} rows asked, at most {MAX_ROWS}", rows.len()));
+    }
+    let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+    Ok(cmux_core::handoff::received(&rows)
+        .into_iter()
+        .map(|s| cmux_protocol::TerminalMessageSpan { row: s.row, start: s.start, end: s.end })
+        .collect())
+}
+
 /// Shows a path a terminal pane printed in Finder or Explorer. `text` is
 /// the word as the page saw it, resolved again here against the pane's
 /// directory: the page never names a path the app acts on. A file, or a

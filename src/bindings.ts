@@ -863,6 +863,10 @@ export interface ResolvedConfig {
    *  a third of the wall. */
   focusRailWidth: number | null;
   focusRailPosition: RailPosition;
+  /** The color of messages agents send each other with `mira agent send`,
+   *  in the receiving agent's pane, as `#rrggbb`; null to leave them as
+   *  the agent draws them. */
+  agentMessageColor: string | null;
 }
 
 /** Where Focus shows the wall's other agents and tools: the rail on the
@@ -1541,6 +1545,17 @@ export interface TerminalPathLink {
  *  pane on a remote computer, refused past 64 rows. `terminal_path_links`. */
 export const terminalPathLinks = (paneId: string, rows: TerminalRow[]) =>
   invoke<TerminalPathLink[]>("terminal_path_links", { paneId, rows });
+/** Part of a message an agent received through `mira agent send`: chars
+ *  (code points) `start..end` of row `row` of the rows sent. */
+export interface TerminalMessageSpan {
+  row: number;
+  start: number;
+  end: number;
+}
+/** The received messages `rows` of a terminal show, refused past 500 rows.
+ *  `terminal_message_rows`. */
+export const terminalMessageRows = (rows: string[]) =>
+  invoke<TerminalMessageSpan[]>("terminal_message_rows", { rows });
 /** Shows the path a terminal pane printed as `text` (the word as seen, or
  *  a `file://` URI) in Finder/Explorer; Rust resolves it again and only
  *  reveals a file, never opens it. `reveal_terminal_path`. */
