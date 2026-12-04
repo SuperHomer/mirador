@@ -425,6 +425,71 @@ fn pi_and_opencode_members_send_to_each_other_and_clear() {
     assert_eq!((got(&helper)[1].as_str(), got(&builder)[1].as_str()), ("/new", "/new"));
 }
 
+/// An agy member and a Pi member hand each other work; `wait` ends when
+/// agy's hooks say its turn did; and a clear (`/clear`) moves agy to a new
+/// conversation, whose start its hook records.
+#[test]
+fn an_agy_member_sends_waits_and_clears() {
+    e2e!();
+    let mut sb = Sandbox::new("agysend");
+    sb.set_env("E2E_TURN_MS", "1500");
+    sb.write(".mirador/roles/scout.md", "---\nharness: antigravity\n---\nYou scout.\n");
+    sb.write(".mirador/roles/builder.md", "---\nharness: pi\n---\nYou build.\n");
+    sb.write(
+        ".mirador/teams/duo.md",
+        "---\nmembers:\n  - role: scout\n    lead: true\n  - role: builder\n---\nShip small.\n",
+    );
+    let (code, out, err) = sb.mira(None, &["hooks", "setup"]);
+    assert_eq!(code, 0, "{out}{err}");
+    sb.launch();
+    let first = sb.first_pane();
+    sb.call(Request::TeamStart { title: None, team: "duo".into(), task: None, pane_id: Some(first), host: None, dir: None, on: None, cwd: None });
+    let scout = sb.wait_for("the scout", LONG, || sb.member("scout").and_then(|m| m["pane"].as_str().map(String::from)));
+    let builder = sb.wait_for("the builder", LONG, || sb.member("builder").and_then(|m| m["pane"].as_str().map(String::from)));
+    sb.nth_start(&scout, 1);
+    sb.nth_start(&builder, 1);
+    let first_id = sb.wait_for("the scout's conversation", LONG, || sb.events("agy-session", &scout).into_iter().next())
+        ["conversation"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ok = |from: &str, args: &[&str]| {
+        let (code, out, err) = sb.mira(Some(from), args);
+        assert_eq!(code, 0, "{args:?}: {out}{err}");
+    };
+
+    ok(&scout, &["agent", "send", "builder", "check the build"]);
+    sb.wait_for("the builder's echo", LONG, || sb.screen(&builder).filter(|s| s.contains("got: [message from scout")));
+    ok(&builder, &["agent", "send", "scout", "it is green"]);
+    ok(&builder, &["agent", "wait", "scout"]);
+    // Its Stop hook reported the turn's end; the fake logs it once that
+    // hook's `mira` has exited, a moment after.
+    sb.wait_for("the scout's turn done", LONG, || (sb.events("turn-done", &scout).len() == 1).then_some(()));
+    let got = &sb.events("message", &scout)[0];
+    assert_eq!(got["text"], "[message from builder, via mira agent send]\nit is green");
+
+    ok(&builder, &["agent", "clear", "scout"]);
+    let next = sb.wait_for("the scout's new conversation", LONG, || sb.events("agy-session", &scout).into_iter().nth(1))
+        ["conversation"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(next, first_id);
+    assert_eq!(sb.events("message", &scout)[1]["text"], "/clear");
+    sb.wait_for("the new conversation recorded", LONG, || {
+        let file = ["Library/Application Support/Mirador", ".local/share/mirador"]
+            .iter()
+            .find_map(|d| std::fs::read_to_string(sb.home.join(d).join("session.json")).ok())?;
+        file.contains(&format!("\"antigravity:{next}\"")).then_some(())
+    });
+    // Its next message goes into the new conversation's box.
+    ok(&builder, &["agent", "send", "scout", "again"]);
+    ok(&builder, &["agent", "wait", "scout"]);
+    // Read at once: the wait did not end before the turn began.
+    assert_eq!(sb.events("message", &scout)[2]["text"], "[message from builder, via mira agent send]\nagain");
+    sb.wait_for("the scout's second turn done", LONG, || (sb.events("turn-done", &scout).len() == 2).then_some(()));
+}
+
 /// A message for an agent whose input box holds the person's draft waits
 /// for it (#244): pasted into it, the two went out as one prompt, the
 /// person's half-typed answer read as their whole one. Once the person

@@ -524,6 +524,66 @@ fn pi_and_opencode_panes_come_back_on_their_conversation() {
     assert_eq!(cmux_e2e::flag(&args, "--session-id").as_deref(), Some(id.as_str()), "{args:?}");
 }
 
+/// The `antigravity:` record the session file holds, as of now.
+fn saved_agy_conversation(sb: &Sandbox) -> Option<String> {
+    let file = ["Library/Application Support/Mirador", ".local/share/mirador"]
+        .iter()
+        .find_map(|d| std::fs::read_to_string(sb.home.join(d).join("session.json")).ok())?;
+    let at = file.find("\"antigravity:")? + "\"antigravity:".len();
+    Some(file[at..].split('"').next()?.to_string())
+}
+
+/// agy starts plain with its task as `-i`, and its hooks — as `mira hooks
+/// setup` wrote them, run as agy runs them — turn it working, then idle,
+/// and record its conversation. Its quota shows as an account. After a
+/// relaunch it comes back on that conversation (`--conversation`); with
+/// the conversation gone from agy's store, it starts afresh, saying so.
+#[test]
+fn a_plain_agy_reports_through_its_hooks_and_comes_back_on_its_conversation() {
+    e2e!();
+    let mut sb = Sandbox::new("agy");
+    sb.set_env("E2E_TURN_MS", "1500");
+    let (code, out, err) = sb.mira(None, &["hooks", "setup"]);
+    assert!(code == 0 && out.contains("set up Antigravity hooks"), "{out}{err}");
+    // As an installed agy has it: where its quota is asked for at all.
+    std::fs::create_dir_all(sb.home.join(".gemini/antigravity-cli")).unwrap();
+    sb.launch();
+    let first = sb.first_pane();
+    let (code, out, err) = sb.mira(Some(&first), &["agent", "new", "--harness", "agy", "do x"]);
+    assert_eq!(code, 0, "{err}");
+    let pane = out.trim().to_string();
+    assert_eq!(sb.nth_start(&pane, 1), ["-i", "do x"]);
+    let status = || {
+        let agents = sb.call(Request::AgentList)["agents"].as_array().cloned().unwrap_or_default();
+        agents.into_iter().find(|a| a["paneId"] == pane.as_str())
+    };
+    let agent = sb.wait_for("it at work", LONG, || status().filter(|a| a["status"] == "working"));
+    assert_eq!(agent["harness"], "antigravity", "{agent}");
+    sb.wait_for("it idle", LONG, || status().filter(|a| a["status"] == "idle"));
+    let session = sb.wait_for("its conversation", LONG, || sb.events("agy-session", &pane).into_iter().next());
+    let id = session["conversation"].as_str().unwrap().to_string();
+    sb.wait_for("its conversation in the session file", LONG, || saved_agy_conversation(&sb).filter(|c| *c == id));
+
+    // Its quota, asked of the fake `agy usage --json`.
+    let account = sb.wait_for("an Antigravity account", LONG, || {
+        let accounts = sb.call(Request::Usage)["accounts"].as_array().cloned().unwrap_or_default();
+        accounts.into_iter().find(|a| a["harness"] == "antigravity")
+    });
+    assert_eq!((account["limits"][0]["name"].as_str(), account["limits"][0]["usedPercent"].as_f64()), (Some("weekly"), Some(25.0)), "{account}");
+
+    sb.quit();
+    sb.launch();
+    assert_eq!(sb.nth_start(&pane, 2), ["--conversation", id.as_str()]);
+    sb.wait_for("it on its conversation", LONG, || sb.events("agy-session", &pane).into_iter().nth(1));
+
+    // Gone from agy's store: a new one, and the pane says why.
+    sb.quit();
+    std::fs::remove_file(sb.home.join(format!(".gemini/antigravity-cli/conversations/{id}.db"))).unwrap();
+    sb.launch();
+    assert_eq!(sb.nth_start(&pane, 3), Vec::<String>::new());
+    sb.wait_for_screen(&pane, "the notice", LONG, |s| s.contains("The previous Antigravity conversation was not found"));
+}
+
 /// The editor for role, way and team files opens beside the pane it is
 /// asked from, knowing that pane's directory, and is still an editor after
 /// a relaunch. What it does inside is the webview's, out of reach here;
