@@ -72,6 +72,10 @@
 //! of its own: it logs how it was started (with `OPENCODE_CONFIG_CONTENT`,
 //! where an OpenCode role's model and prompt are), and echoes each
 //! message.
+//!
+//! As `agy` it runs the hooks in `~/.gemini/config/hooks.json`, as agy
+//! does ([`agy`]): what `mira hooks setup` wrote there is what the test
+//! exercises. `usage --json` prints a quota in agy's shape.
 
 use std::io::Write;
 use std::time::Duration;
@@ -473,6 +477,146 @@ fn glob(pattern: &str, text: &str) -> bool {
     }
 }
 
+/// What `agy usage --json` printed (agy 1.5.24), a quarter used.
+const AGY_USAGE: &str = r#"{"conversation_id":"","status":"SUCCESS","response":"","command":{"name":"usage","data":{"description":"Within each group, models share a weekly limit.","groups":[{"name":"Gemini Models","description":"Models within this group: Gemini 4 Hydrogen","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.75,"reset_time":"2026-12-11T18:22:30Z"}]}]}}}"#;
+
+/// Where agy keeps its conversations, one `<id>.db` each.
+fn agy_conversations() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".gemini/antigravity-cli/conversations")
+}
+
+/// Runs every handler `~/.gemini/config/hooks.json` names for `event`, as
+/// agy does: through `sh -c`, in that file's directory, `payload` on its
+/// stdin, a named hook with `"enabled": false` skipped. Each handler's
+/// stdout, in order.
+fn agy_hooks(event: &str, payload: &serde_json::Value) -> Vec<String> {
+    let file = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".gemini/config/hooks.json");
+    let Some(hooks) = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+    else {
+        return Vec::new();
+    };
+    let mut commands = Vec::new();
+    for spec in hooks.as_object().into_iter().flat_map(|o| o.values()) {
+        if spec["enabled"] == false {
+            continue;
+        }
+        for entry in spec[event].as_array().into_iter().flatten() {
+            // Tool events group their handlers under a matcher.
+            let handlers = entry["hooks"].as_array().cloned().unwrap_or_else(|| vec![entry.clone()]);
+            commands.extend(handlers.iter().filter_map(|h| h["command"].as_str().map(String::from)));
+        }
+    }
+    commands
+        .iter()
+        .filter_map(|command| {
+            let mut child = std::process::Command::new("sh")
+                .args(["-c", command])
+                .current_dir(file.parent()?)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .ok()?;
+            let _ = child.stdin.take()?.write_all(payload.to_string().as_bytes());
+            let out = child.wait_with_output().ok()?;
+            Some(String::from_utf8_lossy(&out.stdout).into_owned())
+        })
+        .collect()
+}
+
+/// As `agy`: on the conversation `--conversation` names — refused, as a
+/// lost one is, when it has no `<id>.db` — else a new one, its `-i` the
+/// first message. A conversation's start runs the SessionStart hooks, and
+/// a system message one answers with (a role's prompt) is logged
+/// (`agy-system`); each message runs PreInvocation, takes `E2E_TURN_MS`,
+/// writes the conversation's `.db`, and runs Stop. `/clear` starts a new
+/// conversation. Its input box is drawn as agy draws it.
+fn agy(args: &[String], pane: Option<&str>) {
+    let pid = std::process::id();
+    let model = cmux_e2e::flag(args, "--model").unwrap_or_else(|| "auto".into());
+    let mut seq = 0;
+    let mut conversation = match cmux_e2e::flag(args, "--conversation") {
+        Some(id) if agy_conversations().join(format!("{id}.db")).is_file() => id,
+        Some(id) => {
+            log(serde_json::json!({ "event": "agy-lost", "pid": pid, "pane": pane, "conversation": id }));
+            eprintln!("Error: conversation {id} not found");
+            std::process::exit(1);
+        }
+        None => {
+            seq += 1;
+            thread(seq)
+        }
+    };
+    let payload = |event: &str, conversation: &str| {
+        serde_json::json!({
+            "conversationId": conversation,
+            "modelName": model,
+            "hookEventName": event,
+            "cwd": std::env::current_dir().ok(),
+            "workspacePaths": [std::env::current_dir().ok()],
+        })
+    };
+    let start = |conversation: &str| {
+        for out in agy_hooks("SessionStart", &payload("SessionStart", conversation)) {
+            let answer: serde_json::Value = serde_json::from_str(out.trim()).unwrap_or_default();
+            if let Some(text) = answer["injectSteps"][0]["systemMessage"]["systemMessage"].as_str() {
+                log(serde_json::json!({ "event": "agy-system", "pid": pid, "pane": pane, "text": text }));
+            }
+        }
+        log(serde_json::json!({ "event": "agy-session", "pid": pid, "pane": pane, "conversation": conversation }));
+    };
+    let turn_ms = Duration::from_millis(std::env::var("E2E_TURN_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(800));
+    let turn = |conversation: &str, message: &str| {
+        log(serde_json::json!({ "event": "message", "pid": pid, "pane": pane, "text": message }));
+        agy_hooks("PreInvocation", &payload("PreInvocation", conversation));
+        let _ = std::fs::create_dir_all(agy_conversations());
+        let _ = std::fs::write(agy_conversations().join(format!("{conversation}.db")), "");
+        std::thread::sleep(turn_ms);
+        println!("got: {message}");
+        let mut stop = payload("Stop", conversation);
+        stop["terminationReason"] = "NO_TOOL_CALL".into();
+        stop["fullyIdle"] = true.into();
+        agy_hooks("Stop", &stop);
+        log(serde_json::json!({ "event": "turn-done", "pid": pid, "pane": pane }));
+    };
+    // Its box between two rules, its footer below — mode and model — and
+    // the cursor back up in the box, as agy leaves it.
+    let input_box = || {
+        let rule = "─".repeat(40);
+        print!("{rule}\n> \n{rule}\n? for shortcuts   auto · {model} · high\n\x1b[3A\r> ");
+        let _ = std::io::stdout().flush();
+    };
+
+    start(&conversation);
+    println!("fake agy ready");
+    if let Some(task) = cmux_e2e::flag(args, "-i") {
+        turn(&conversation, &task);
+    }
+    input_box();
+    let mut editor = LineEditor::new();
+    while let Some(message) = editor.next_line() {
+        let message = message.trim();
+        if message.is_empty() {
+            continue;
+        }
+        // The old box's lower rule and footer go: what comes next is
+        // drawn there, then a box again.
+        print!("\x1b[J");
+        if message == "/exit" {
+            break;
+        }
+        if message == "/clear" {
+            log(serde_json::json!({ "event": "message", "pid": pid, "pane": pane, "text": message }));
+            seq += 1;
+            conversation = thread(seq);
+            start(&conversation);
+        } else {
+            turn(&conversation, message);
+        }
+        input_box();
+    }
+    log(serde_json::json!({ "event": "exit", "pid": pid, "pane": pane }));
+}
+
 fn main() {
     let mut args = std::env::args();
     let argv0 = args.next().unwrap_or_default();
@@ -518,6 +662,11 @@ fn main() {
         return;
     }
 
+    if kind == "agy" && args.first().is_some_and(|a| a == "usage") {
+        println!("{AGY_USAGE}");
+        return;
+    }
+
     log(serde_json::json!({
         "event": "start",
         "kind": kind,
@@ -528,7 +677,13 @@ fn main() {
         "socket": std::env::var("MIRA_SOCKET").ok(),
         // What an OpenCode role is given its model and prompt in.
         "opencodeConfig": std::env::var("OPENCODE_CONFIG_CONTENT").ok(),
+        // And an agy role's prompt file, which our SessionStart hook reads.
+        "agyPrompt": std::env::var("MIRA_AGY_PROMPT").ok(),
     }));
+    if kind == "agy" {
+        agy(&args, pane.as_deref());
+        return;
+    }
 
     let claude = kind == "claude";
     let session = args

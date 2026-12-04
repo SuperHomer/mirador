@@ -115,7 +115,7 @@ and `/exit` leaves you at a prompt. A session you exited before quitting is
 forgotten, so it does not come back. On Windows, which cannot yet see Claude
 exit, the pane waits for a keypress instead.
 
-**Codex, Pi and OpenCode.** Setup also wires each of these that is
+**Codex, Pi, OpenCode and Antigravity.** Setup also wires each of these that is
 installed — its directory exists; none is created — so a turn's end
 lights its tab and its session is recorded, all through `mira agent-hook`
 (nothing outside a Mirador pane). `mira hooks remove` takes each out.
@@ -139,9 +139,17 @@ too; its repair, when the app has moved, re-points Claude Code's alone.
   (the step's tokens, the window from the model's limit). Every
   OpenCode on a server hears every session, so each reports only the one
   its screen shows (and, once it reported work for one, that one's end).
+- **Antigravity** (`agy`): a hook named `mira` in agy's global
+  `~/.gemini/config/hooks.json`, beside your own named hooks, which are
+  kept; a file that does not parse is left alone. Its handlers run
+  `mira agy-hook` on `SessionStart` (the conversation is recorded),
+  `PreInvocation` (working) and `Stop` (idle, or a failed turn when agy
+  stopped on an error). agy has no hook for a permission prompt, so it
+  never shows as needing you, and none reports its context. The same
+  `SessionStart` hook gives an Antigravity role its prompt (section 6).
 
 A Pi's or an OpenCode's model and context are what its status bar and
-`agent activity` show; neither reports its tokens, tool calls, cost,
+`agent activity` show (an Antigravity agent has neither to show); neither reports its tokens, tool calls, cost,
 tasks, subagents or plan limits.
 
 Like the skills, these files carry a marker, and a file of your own is
@@ -413,7 +421,7 @@ mira agent edit [--tab]                       # a pane to edit them, and teams; 
 mira agent new --role reviewer "review the auth change"   # a pane beside this one
 mira agent new --tab "fix the flaky test"     # plain claude, in a tab of its own
 mira agent new --harness codex "fix the flaky test"   # plain codex, beside this one
-mira agent new --harness pi "fix the flaky test"      # plain pi; or --harness opencode
+mira agent new --harness pi "fix the flaky test"      # plain pi; or --harness opencode, agy
 mira agent list                               # pane, status, harness, name, model
 mira agent wall                               # this tab as its agents' wall, or its splits again
 mira agent wall --focus | --grid              # the wall, in that layout (never turns it off)
@@ -447,7 +455,7 @@ any role can share:
 ```markdown
 <!-- .mirador/roles/reviewer.md -->
 ---
-harness: claude        # or codex, pi, opencode; Claude Code when absent
+harness: claude        # or codex, pi, opencode, antigravity; Claude Code when absent
 model: haiku
 effort: high           # how hard the model thinks; its default when absent
 way: our-way           # .mirador/ways/our-way.md, appended after this prompt
@@ -470,6 +478,7 @@ whole catalog, including `problem` on a role that cannot start.
 `medium`, `high`, `xhigh`, `max`, `ultra` — Codex itself refuses one the
 model does not support, and only some models take `ultra`); to Pi as
 `--thinking` (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`);
+to Antigravity as `--effort` (`low`, `medium`, `high`, `xhigh`, `max`);
 OpenCode takes none. Lower case
 only: any other value is the role's `problem`, which names the accepted
 ones, and the role is listed greyed out until it is fixed.
@@ -489,7 +498,7 @@ permission syntax. They become one settings file passed with `--settings`
 kept with the pane so a resume passes it again. `skills` and `plugins`
 first ask `claude` itself what exists, in the agent's directory; an
 unknown name stops the launch with the list. A repository's role may not
-`allow` tools, and a Codex, Pi or OpenCode role may not use any of these
+`allow` tools, and a Codex, Pi, OpenCode or Antigravity role may not use any of these
 yet — both are reported as the role's `problem`.
 
 Every Claude Code agent Mirador starts — a role's or plain, a team
@@ -527,13 +536,21 @@ OpenCode's TUI has no flag for a model or a prompt: an OpenCode role runs
 `opencode --standalone`, on a server of its own, with
 `OPENCODE_CONFIG_CONTENT` holding its model (`provider/model`) and an agent
 named after it, the default, whose prompt is `{file:<the prompt file>}`.
-It takes no effort, and is not done on Windows yet. Neither keeps a session
-Mirador resumes yet.
-Without a role, `--harness codex`, `pi` or `opencode` starts that agent
+It takes no effort, and is not done on Windows yet.
+Antigravity (`agy`) gets `--model` (a name `agy models` lists) and
+`--effort`. It has no flag for a prompt: an Antigravity role starts as
+`MIRA_AGY_PROMPT=<the prompt file> agy`, and the `SessionStart` hook
+`mira hooks setup` puts in agy (section 2) gives agy that file as a system
+message, which it keeps in the conversation — after a `/clear` too, the
+process keeping the variable. So an Antigravity role is refused until
+that hook is set up, and is not done on Windows yet, where the shell does
+not read `NAME=value agy`.
+Without a role, `--harness codex`, `pi`, `opencode` or `agy` starts that agent
 plain instead of plain Claude Code (no other harness can be started that
 way, and `--harness` with `--role` is refused: a role names its own).
-Pi gets the task as an argument after `--`, OpenCode as `--prompt`. None
-of the three runs on a remote yet: there, only Claude Code starts.
+Pi gets the task as an argument after `--`, OpenCode as `--prompt`, agy as
+`-i` (it runs it and stays interactive). None
+of the four runs on a remote yet: there, only Claude Code starts.
 In a team's tab, `agent new --role` (without `--tab`) is `team add`: the
 agent joins the running team as a member, told its teammates (see
 *Teams*). A plain agent there, with no role, is no member.
@@ -554,13 +571,15 @@ arguments are quoted for the pane's shell and put on one line: they are
 typed, so a newline would submit half a command.
 
 `agent list` and the wall cover every agent, not only Claude Code: on macOS
-and Linux a pane whose terminal runs `codex`, `opencode`, `pi`, `gemini`,
+and Linux a pane whose terminal runs `codex`, `opencode`, `pi`, `agy`, `gemini`,
 `amp`, `cursor-agent`, `copilot`, `aider`, `goose`, `qwen`, `crush` or
 `droid` (directly, or under `node`/`bun`/`python`) is an agent for as long
 as that process runs, with the `--model`/`-m` it was started with. Their
 subcommands that serve rather than converse (`codex mcp-server`, `opencode
-serve`, …) are not. Only Claude Code has hooks, so only its agents have a
-status and resume after a restart.
+serve`, …) are not, nor `agy`'s that manage it (`agy usage`, `agy models`,
+`agy mcp`, …). Only the harnesses `mira hooks setup` wires (section 2)
+have a status and resume after a restart: Gemini CLI and the rest are
+listed, never followed.
 
 A Claude Code agent goes by its session's name, as `claude agents` lists
 it: read from Claude Code's own session file (`~/.claude/sessions/<pid>.json`,
@@ -589,7 +608,8 @@ read for them: no tokens processed, tool calls, cost, run time, tasks,
 subagents or plan limits. Those come as 0 and null with `contextOnly:
 true`, which says to leave them out rather than show them as 0, and the
 text output prints only the model and the context. Until one has
-reported its context it has no activity.
+reported its context it has no activity. An Antigravity agent never
+has any: its hooks report no context.
 
 Each summary in it — the session and every subagent — carries `costUsd`
 and `unpriced`. `costUsd` is what its replies cost at API list prices
@@ -794,7 +814,8 @@ survive quitting Mirador, not a restart. It is `saves/<name>.json` in the
 data directory (beside `session.json`): the team, its layout and cwd, and
 each member's role, harness, cwd and conversation — Claude Code's session
 id, the thread id of the rollout a Codex holds open, the id Mirador
-started a Pi or an OpenCode on (`--session-id`, `--session ses_…`). Saving
+started a Pi or an OpenCode on (`--session-id`, `--session ses_…`), the
+conversation an Antigravity's hook last recorded. Saving
 again under a name replaces it. Nothing is saved unless every member can
 be: not one exited or closed, run by Claude Code's background daemon
 (`claude --bg`, whose jobs do not outlive a restart), Codex on Windows,
@@ -805,7 +826,8 @@ whose id Mirador does not learn. Only Mirador's own clear is known: a
 OpenCode's session list) leaves the record on the old conversation, and
 the save keeps that one. `team resume` opens a team's save as `team
 start` lays a team out, a team like any other from then on; each member
-runs `claude --resume <id>` or `codex resume <id>` with its role's flags,
+runs `claude --resume <id>`, `codex resume <id>` or `agy --conversation
+<id>` with its role's flags,
 or its Pi's or OpenCode's launch line with the saved id, its prompt
 passed again, since a conversation keeps its own only until it
 is compacted. A resume is refused while any pane runs one of the saved
@@ -891,9 +913,13 @@ naming the selected row, and Pi's and OpenCode's menus by how each draws
 them: Pi's project-trust question and pickers (`→ Trust`, `/resume`'s
 `› dev`), OpenCode's permission prompt (`Allow once   Always allow
 Reject`) and its dialogs (the command palette, `/models`, `/sessions`,
-whose title row ends in `esc`); Pi asks no approval for its tools. For Claude Code, Codex, Pi and OpenCode, it waits up to 10 s for
+whose title row ends in `esc`), and agy's (a `↑/↓ Navigate` line, its
+selected row marked `> `); Pi asks no approval for its tools. For Claude Code, Codex, Pi, OpenCode and Antigravity, it waits up to 10 s for
 the input box — `❯ `, `› `, Pi's box between its last two rules over its
-footer, OpenCode's ending in its `╹▀` edge — then refuses: without one,
+footer, OpenCode's ending in its `╹▀` edge, agy's `> ` between two rules
+with nothing under them but its footer (its permission prompt, never seen
+by Mirador yet, would come below; so does anything else, and then there
+is no input box) — then refuses: without one,
 the message could dismiss a welcome screen and its Enter pick from the
 menu that follows.
 
@@ -908,7 +934,11 @@ A message for a **Codex agent at work on a turn** — its screen showing
 `• Working (… esc to interrupt)` over its input box — is queued too, to go
 in once the turn ends: Codex takes a message entered mid-turn as a steer,
 and may drop what it was doing. Any other agent at work takes a message at
-once, as before: Claude Code reads it at its next tool call.
+once, as before: Claude Code reads it at its next tool call, agy queues
+it for after the turn.
+Every message is typed, agy's too: its programmatic inputs (`agy -p`,
+`agy acp`) run an agent of their own, headless, that cannot reach the one
+in the pane.
 `send` answers at once: `queued for lead: the person has a draft in its
 pane; it goes in once that is sent or cleared` (with `--json`, a `queued`
 object: its `id`, how many are `ahead`, and `why`). The app then looks
@@ -927,12 +957,13 @@ is still queued (exit 124).
 `wait` polls `agent list` once a second and ends on a status that changed
 after it started, or after it saw the agent working — so a wait begun
 right after a `send` does not end on the idle from before the message. It
-reads status from Claude Code's hooks; an agent without them only ends a
-wait by exiting.
+reads status from the hooks `mira hooks setup` wires (Claude Code's,
+Codex's notify, Pi's extension, OpenCode's plugin, agy's hooks); an agent
+without them only ends a wait by exiting.
 
 `clear` finds the agent as `send` does and types its harness's
 new-conversation command as plain keystrokes — `/clear` for Claude Code,
-`/new` for Codex, Pi and OpenCode — then Enter as a separate write; any
+`/new` for Codex, Pi and OpenCode, `/clear` for Antigravity — then Enter as a separate write; any
 other harness is refused. The process keeps running, so the role's prompt (a launch flag)
 holds. Refused as `send` is, except that it may name the caller's own
 pane, and, unless `--force`, while the person has a draft in its input box
@@ -971,9 +1002,10 @@ starts at the rollout's end when it first sees it, so a session's
 history is never logged again, and reads a newer one after it (`/new`)
 from its start. Codex (0.163) writes no approval request to its rollout,
 so a Codex waiting on a person is never needs-you. Its status, idle once
-a turn ends, comes from its notify (section 2). Pi and OpenCode, once
-`mira hooks setup` installs their extension and plugin, report as Claude
-Code does and their turns are logged the same way. **Every other harness
+a turn ends, comes from its notify (section 2). Pi, OpenCode and
+Antigravity, once `mira hooks setup` installs their extension, plugin and
+hooks, report as Claude Code does and their turns are logged the same way
+— Antigravity's never needs-you, which no hook of agy's says. **Every other harness
 has neither, so its turns are not logged.** An agent's exit is logged when its pane or
 tab is closed, and on macOS and Linux when its process is gone from the
 pane.
@@ -1169,8 +1201,8 @@ Codex — subscription (plus)
   last 7d: 82.6M tokens
 ```
 
-It never touches the network: everything is read from the harnesses' own
-files, and never a credential — only the shape of the login.
+Everything but Antigravity's is read from the harnesses' own files, with
+no network, and never a credential — only the shape of the login.
 
 - **Claude Code**: the sign-in in `.claude.json` (in `$CLAUDE_CONFIG_DIR`,
   else the home directory). An `apiKeyHelper` in `settings.json` makes
@@ -1204,6 +1236,15 @@ files, and never a credential — only the shape of the login.
   so they are as of Codex's last turn there; a rollout from before a
   switch of provider counts its tokens but not its limits. It has no
   cost: Mirador knows no OpenAI prices.
+- **Antigravity**: agy keeps its quota on Google's servers, so Mirador
+  runs `agy usage --json` — a network call, agy's own — at most every 5
+  minutes, in the background, and only where agy is installed (on the
+  login shell's PATH or in `~/.local/bin`) and `~/.gemini/antigravity-cli`
+  exists. Nothing on its stdin, killed after 5 s: an agy not signed in
+  waits for a code. Until it has answered, or when it fails, there is no
+  Antigravity row. Each bucket is a window (`weekly`), used by the share
+  not left, "as of" when agy answered. agy counts no tokens Mirador can
+  read, so its last 5 hours and 7 days show 0.
 
 An account that does not talk to its maker's own API says where it does,
 as `via <name> · <host>`: Codex's custom provider, or the host of
@@ -1607,7 +1648,7 @@ terminal here and reads as exited too, although its agent may still run
 there. A restart then starts it afresh, not on the conversation it had,
 and ends the old agent there with its old pane.
 
-Not done yet: Codex, Pi or OpenCode there; a role that keeps only some
+Not done yet: Codex, Pi, OpenCode or Antigravity there; a role that keeps only some
 skills or plugins (listing them runs Claude Code here, which says nothing
 of the remote's); resuming a save of a member there (`team save` and `agent
 save` write one, but `team resume` and `agent resume` start it on this
@@ -1671,7 +1712,7 @@ computer_update computer_remove computer_test computer_open start_places
 telegram_connect telegram_disconnect telegram_status`. Requests are
 snake_case-tagged (`"cmd"`); responses are `{id, ok, data|error}`.
 
-## Other agents (Codex, OpenCode, Gemini CLI…)
+## Other agents (Codex, OpenCode, Antigravity, Gemini CLI…)
 
 They count as agents with no setup — see section 6. For notifications,
 anything that can run a shell command integrates: call `mira notify` from
@@ -1689,3 +1730,14 @@ how Windows learns the thread at all; on macOS and Linux the rollout the
 Codex holds open says it too. Your own `notify` from Codex's
 `config.toml` (or the role's profile) runs after it, given the same
 JSON, after the `--`; it never makes Codex fail, app running or not.
+
+An Antigravity agent's conversation is the one its `SessionStart` hook
+last recorded on the pane (`antigravity:<id>`): agy cannot be started on
+an id of Mirador's. A restart types `agy --conversation <id>` with the
+role's model and effort, but not its prompt's variable: the conversation
+keeps the system message it was given at its start, and giving it again
+would add it again. When agy no longer has the conversation — its
+`~/.gemini/antigravity-cli/conversations` holds no `<id>.db` — the pane
+starts a new agy on the same flags and says so; with no such directory it
+resumes as usual. `agent clear` (`/clear`) drops the record until the new
+conversation's hook records that one.

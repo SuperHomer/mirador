@@ -245,8 +245,8 @@ fn hooks_in_each(dirs: &[PathBuf], action: Action, mira: &Path) -> Result<Vec<St
 }
 
 /// Every harness's hooks: Claude Code's, then Codex's notify, Pi's
-/// extension and OpenCode's plugin, each only where that harness is
-/// installed. What `mira hooks setup` and the app's Set up both do — the
+/// extension, OpenCode's plugin and Antigravity's hooks, each only where
+/// that harness is installed. What `mira hooks setup` and the app's Set up both do — the
 /// app once did Claude Code's alone, so a Pi set up from the app never
 /// reported its context (#277).
 ///
@@ -259,6 +259,7 @@ pub fn all_hooks(action: Action, mira: &Path, seen: &[PathBuf]) -> Result<Vec<St
         ("Codex", crate::codex_integration::notify(action, mira)),
         ("Pi", crate::pi_integration::extension_setup(action, mira)),
         ("OpenCode", crate::opencode_integration::plugin_setup(action, mira)),
+        ("Antigravity", crate::antigravity_integration::hooks_setup(action, mira)),
     ] {
         match result {
             Ok(lines) => done.extend(lines),

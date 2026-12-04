@@ -325,7 +325,8 @@ export type Harness =
   | "goose"
   | "qwen"
   | "crush"
-  | "droid";
+  | "droid"
+  | "antigravity";
 
 /** The name people know each harness by (`Harness::label`). */
 export const HARNESS_LABEL: Record<Harness, string> = {
@@ -342,6 +343,7 @@ export const HARNESS_LABEL: Record<Harness, string> = {
   qwen: "Qwen Code",
   crush: "Crush",
   droid: "Droid",
+  antigravity: "Antigravity",
 };
 
 /** What to call an agent: its name in its team, its session's name, its
@@ -377,8 +379,9 @@ export interface AgentInfo {
   /** A Claude Code agent with a known transcript, or a Codex one with a
    *  known rollout: `getAgentActivity` has something to read. */
   hasActivity: boolean;
-  /** A Pi or OpenCode agent here with no activity because the extension
-   *  or plugin that reports it is not installed: the setup fixes it. */
+  /** A Pi, OpenCode or Antigravity agent here with no activity because
+   *  the extension, plugin or hooks that report it are not installed: the
+   *  setup fixes it. */
   integrationMissing: boolean;
   /** The Claude Code session's name, as `claude agents` lists it. */
   name: string | null;

@@ -181,7 +181,7 @@ restored pane — its PTY does not exist yet; that path needs a human.
 above in code — a sandbox per test (its own `HOME`, config and runtime
 directories, an empty `.zshrc`), the real debug app, requests over the
 sandbox's own socket — and fakes the agents: `fake-agent`, linked into the
-sandbox's PATH as `claude` and `codex`, logs how it was started, records
+sandbox's PATH as `claude`, `codex`, `pi`, `opencode` and `agy`, logs how it was started, records
 its session through the real `mira claude-hook`, and echoes input. As
 `claude` it also answers the skills probe (`E2E_SKILLS`), turns each
 message — a bracketed paste is one — into a turn with `prompt-submit` and
@@ -190,7 +190,10 @@ leaves a shell in the background on `!bg <description>`, ended by
 `!bgdone`, and sends the after-compacting `session-start` on `!compact`.
 As either, it draws an input box when ready for a message (`❯ `, `› `),
 which a send waits for; `!menu` draws a numbered menu no hook reports;
-and `E2E_WELCOME=1` starts it on a welcome screen with no input box. So a
+and `E2E_WELCOME=1` starts it on a welcome screen with no input box. As
+`agy` it runs the handlers in the sandbox's `~/.gemini/config/hooks.json`
+through `sh`, as agy does, so a test exercises what `mira hooks setup`
+wrote there (run it before `launch`). So a
 test needs no login and costs nothing, and the process table sees a real
 `claude` (a shell script would show as `/bin/sh`).
 
@@ -278,6 +281,9 @@ right that is easy to get wrong:
 - **Gemini CLI** is not covered. `GOOGLE_GEMINI_BASE_URL` does reach
   localhost, but Gemini speaks only the Gemini API, which `llama-server`
   does not serve, and Mirador cannot start Gemini as a role anyway.
+- **Antigravity** (`agy`) is not covered either: it speaks only Google's
+  API (a custom model is a `gemini-api://` URL with `GEMINI_API_KEY`),
+  which `llama-server` does not serve.
 
 `tests/live.rs` stays on the real models. Its handoff needs a lead that
 runs `mira agent send` itself, and its draft tests check exact sums, and

@@ -50,6 +50,14 @@
 //! reading every minute costs a directory listing and the new lines; the
 //! windows are summed from those at each read.
 //!
+//! agy (Antigravity CLI) keeps its quota on Google's servers, not on
+//! disk: `agy usage --json` asks for it, and prints the weekly buckets
+//! each group of models shares, by the fraction left. It is run only where
+//! agy is installed and has been used (`~/.gemini/antigravity-cli`), at
+//! most every few minutes, on a thread of its own, and killed after a few
+//! seconds: one not signed in waits a minute for a code on stdin. Until it
+//! has answered, and when it cannot, there is no Antigravity account.
+//!
 //! Only the shape of a login is read, never a credential: the key and the
 //! tokens are skipped while parsing, and the environment is only asked
 //! whether a key is set. Nothing here is a documented format: every field
@@ -344,7 +352,22 @@ pub fn codex_usage(codex_home: &Path, is_set: &dyn Fn(&str) -> bool, base_url: O
 pub struct UsageCache {
     claude: Cache<Replies>,
     codex: Cache<Calls>,
+    antigravity: std::sync::Arc<std::sync::Mutex<AgyQuota>>,
 }
+
+/// agy's quota as last asked for, shared with the thread that asks.
+#[derive(Default)]
+struct AgyQuota {
+    usage: Option<AccountUsage>,
+    asked: Option<std::time::Instant>,
+    asking: bool,
+}
+
+/// How often agy is asked for its quota, however often usage is read.
+const AGY_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// How long `agy usage` has to answer before it is killed.
+const AGY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl UsageCache {
     /// Every harness's account, from where each keeps it on this machine:
@@ -367,7 +390,28 @@ impl UsageCache {
         let mut accounts =
             self.claudes(&homes, api_key_in_env, value("ANTHROPIC_BASE_URL").as_deref(), now_ms, &limits);
         accounts.push(self.codex(&codex_home, &is_set, value("OPENAI_BASE_URL").as_deref(), now_ms));
+        accounts.extend(self.antigravity(&home));
         accounts
+    }
+
+    /// agy's account as last read, never waited for: once the last answer
+    /// is [`AGY_EVERY`] old, a thread asks again, and the read after it
+    /// shows what it got.
+    fn antigravity(&self, home: &Path) -> Option<AccountUsage> {
+        let mut quota = self.antigravity.lock().unwrap();
+        if !quota.asking && quota.asked.is_none_or(|t| t.elapsed() >= AGY_EVERY) {
+            quota.asking = true;
+            let shared = self.antigravity.clone();
+            let home = home.to_path_buf();
+            std::thread::spawn(move || {
+                let usage = agy_program(&home)
+                    .filter(|_| home.join(".gemini").join("antigravity-cli").is_dir())
+                    .and_then(|program| read_antigravity(&program, AGY_DEADLINE));
+                let mut quota = shared.lock().unwrap();
+                *quota = AgyQuota { usage, asked: Some(std::time::Instant::now()), asking: false };
+            });
+        }
+        quota.usage.clone()
     }
 
     /// Each of `homes`' accounts, as [`UsageCache::claude`] reads one,
@@ -574,6 +618,120 @@ impl UsageCache {
             seven_days: totals.seven_days,
         }
     }
+}
+
+/// Where agy is: on the PATH an interactive shell gives (a Finder-launched
+/// app's own has neither Homebrew nor `~/.local/bin`), else in
+/// `~/.local/bin`, where its installer puts it.
+fn agy_program(home: &Path) -> Option<PathBuf> {
+    #[cfg(unix)]
+    let path = crate::pty::shell::interactive_path().map(std::ffi::OsString::from);
+    #[cfg(not(unix))]
+    let path: Option<std::ffi::OsString> = None;
+    let path = path.or_else(|| std::env::var_os("PATH")).unwrap_or_default();
+    let exts: &[&str] = if cfg!(windows) { &[".exe", ""] } else { &[""] };
+    crate::external_editor::find_on_path("agy", &path, exts).or_else(|| {
+        exts.iter().map(|ext| home.join(".local").join("bin").join(format!("agy{ext}"))).find(|p| p.is_file())
+    })
+}
+
+/// Asks `program` (agy) for its quota, with nothing on its stdin and
+/// `deadline` to answer. None when it fails, says nothing we read, or
+/// waits — for a sign-in, say.
+fn read_antigravity(program: &Path, deadline: std::time::Duration) -> Option<AccountUsage> {
+    let out = crate::gpu::run(&program.to_string_lossy(), &["usage", "--json"], deadline).ok()?;
+    let now_ms = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    antigravity_usage(&out, now_ms)
+}
+
+#[derive(Deserialize)]
+struct AgyUsage {
+    status: Option<String>,
+    command: Option<AgyCommand>,
+}
+
+#[derive(Deserialize)]
+struct AgyCommand {
+    data: Option<AgyData>,
+}
+
+#[derive(Deserialize)]
+struct AgyData {
+    #[serde(default)]
+    groups: Vec<AgyGroup>,
+}
+
+#[derive(Deserialize)]
+struct AgyGroup {
+    name: Option<String>,
+    #[serde(default)]
+    buckets: Vec<AgyBucket>,
+}
+
+#[derive(Deserialize)]
+struct AgyBucket {
+    window: Option<String>,
+    remaining_fraction: Option<f64>,
+    reset_time: Option<String>,
+}
+
+/// agy's account from what `agy usage --json` printed, read at `now_ms`:
+/// a plan's, with a window for each bucket of each group of models, used
+/// by the fraction not left. Its tokens are not counted anywhere Mirador
+/// reads. None for an answer that is not a success, or has no bucket.
+pub fn antigravity_usage(json: &str, now_ms: u64) -> Option<AccountUsage> {
+    let usage: AgyUsage = serde_json::from_str(json).ok()?;
+    if usage.status.as_deref() != Some("SUCCESS") {
+        return None;
+    }
+    let groups = usage.command?.data?.groups;
+    let named = groups.len() > 1;
+    let mut limits: Vec<LimitWindow> = groups
+        .iter()
+        .flat_map(|g| g.buckets.iter().map(move |b| (g, b)))
+        .filter_map(|(g, b)| {
+            let left = b.remaining_fraction?.clamp(0.0, 1.0);
+            let window = b.window.as_deref().unwrap_or_default();
+            let minutes = match window {
+                "daily" => 1440,
+                "weekly" => 10080,
+                "monthly" => 43200,
+                _ => 0,
+            };
+            let name = if minutes > 0 { window_name(minutes) } else { window.to_string() };
+            Some(LimitWindow {
+                used_percent: (1.0 - left) * 100.0,
+                window_minutes: minutes,
+                name: match g.name.as_deref().filter(|_| named) {
+                    Some(group) => format!("{group} · {name}"),
+                    None => name,
+                },
+                resets_at: b.reset_time.as_deref().and_then(parse_timestamp).map(|ms| ms / 1000),
+                limit_reached: left <= 0.0,
+            })
+        })
+        .collect();
+    if limits.is_empty() {
+        return None;
+    }
+    limits.sort_by(|a, b| b.used_percent.total_cmp(&a.used_percent));
+    Some(AccountUsage {
+        harness: Harness::Antigravity,
+        login: Login::Subscription,
+        plan: None,
+        email: None,
+        label: None,
+        config_dir: None,
+        note: None,
+        provider: None,
+        limits,
+        as_of: Some(now_ms),
+        limits_note: None,
+        limits_setup: false,
+        in_use: true,
+        five_hours: TokenTotals::default(),
+        seven_days: TokenTotals::default(),
+    })
 }
 
 /// Claude's plan windows: the status line's snapshot, and for each window
@@ -1020,6 +1178,66 @@ pub fn read_claude_limits(path: &Path) -> Option<ClaudeLimits> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What agy 1.5.24 printed, its long descriptions shortened.
+    const AGY_USAGE: &str = r#"{"conversation_id":"","status":"SUCCESS","response":"Gemini Models\tWeekly Limit Remaining\t98%\t2026-12-11T18:22:30Z\n","duration_seconds":0,"num_turns":0,"usage":{"input_tokens":0,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":0},"command":{"name":"usage","data":{"description":"Within each group, models share a weekly limit.","groups":[{"name":"Gemini Models","description":"Models within this group: Gemini 4 Hydrogen","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","description":"You have used some of your weekly limit.","window":"weekly","remaining_fraction":0.75,"reset_time":"2026-12-11T18:22:30Z"}]}]}}}"#;
+
+    #[test]
+    fn reads_agy_s_quota_as_a_weekly_window() {
+        let usage = antigravity_usage(AGY_USAGE, 42).unwrap();
+        assert_eq!((usage.harness, usage.login, usage.in_use, usage.as_of), (Harness::Antigravity, Login::Subscription, true, Some(42)));
+        assert_eq!(
+            usage.limits,
+            [LimitWindow {
+                used_percent: 25.0,
+                window_minutes: 10080,
+                name: "weekly".into(),
+                resets_at: parse_timestamp("2026-12-11T18:22:30Z").map(|ms| ms / 1000),
+                limit_reached: false,
+            }]
+        );
+        assert_eq!(usage.limits[0].resets_at, Some(1_797_013_350));
+        // Spent: reached. Two groups: each window says whose it is.
+        let spent = AGY_USAGE.replace("0.75", "0").replace("]}]}}}", "]},{\"name\":\"Claude Models\",\"buckets\":[{\"window\":\"weekly\",\"remaining_fraction\":0.5}]}]}}}");
+        let usage = antigravity_usage(&spent, 0).unwrap();
+        let names: Vec<(&str, bool)> = usage.limits.iter().map(|w| (w.name.as_str(), w.limit_reached)).collect();
+        assert_eq!(names, [("Gemini Models · weekly", true), ("Claude Models · weekly", false)]);
+    }
+
+    #[test]
+    fn an_answer_that_is_no_quota_is_no_account() {
+        assert_eq!(antigravity_usage(&AGY_USAGE.replace("SUCCESS", "ERROR"), 0), None);
+        assert_eq!(antigravity_usage(r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[]}}}"#, 0), None);
+        assert_eq!(antigravity_usage("Waiting for authentication (timeout 60s)...", 0), None);
+        assert_eq!(antigravity_usage("", 0), None);
+    }
+
+    /// The program is asked with nothing on its stdin, and one that waits
+    /// is killed at the deadline.
+    #[cfg(unix)]
+    #[test]
+    fn asks_agy_and_gives_up_on_one_that_waits() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("mira-agy-usage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = |name: &str, body: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let json = dir.join("usage.json");
+        std::fs::write(&json, AGY_USAGE).unwrap();
+        let answers = script("agy", &format!("[ \"$*\" = \"usage --json\" ] && cat '{}'", json.display()));
+        let deadline = std::time::Duration::from_secs(5);
+        assert_eq!(read_antigravity(&answers, deadline).map(|u| u.limits.len()), Some(1));
+        let waits = script("waits", "echo 'Waiting for authentication (timeout 60s)...'; read code; sleep 30");
+        let started = std::time::Instant::now();
+        assert_eq!(read_antigravity(&waits, std::time::Duration::from_millis(300)), None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use std::io::Write;
 
     /// A snapshot path with nothing there: the tests never read the real one.

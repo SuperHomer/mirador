@@ -128,6 +128,41 @@ fn pi_and_opencode_roles_start_with_their_model_and_prompt() {
     assert!(prompt.starts_with("You build.") && prompt.ends_with("Ship small."), "{prompt}");
 }
 
+/// An Antigravity role is refused until our hooks are in agy: they are
+/// what gives it its prompt. Set up, it starts with its model and effort,
+/// and its prompt — its own, then its way's — reaches agy as a system
+/// message, through the SessionStart hook `mira hooks setup` wrote.
+#[test]
+fn an_agy_role_gets_its_prompt_through_its_hook() {
+    e2e!();
+    let mut sb = Sandbox::new("agyrole");
+    sb.write(".mirador/ways/our-way.md", WAY);
+    sb.write(
+        ".mirador/roles/scout.md",
+        "---\nharness: antigravity\nmodel: gemini-4-hydrogen-high\neffort: xhigh\nway: our-way\n---\nYou scout.\n",
+    );
+    sb.launch();
+    let first = sb.first_pane();
+    let panes = sb.panes().len();
+    let refused = agent_new(&sb, "scout", &first).unwrap_err();
+    assert!(refused.contains("mira hooks setup"), "{refused}");
+    assert_eq!(sb.panes().len(), panes, "nothing opened");
+
+    let (code, out, err) = sb.mira(None, &["hooks", "setup"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let scout = agent_new(&sb, "scout", &first).unwrap();
+    let args = sb.nth_start(&scout, 1);
+    assert_eq!(args, ["--model", "gemini-4-hydrogen-high", "--effort", "xhigh"]);
+    let start = &sb.events("start", &scout)[0];
+    let file = start["agyPrompt"].as_str().expect("its prompt file named");
+    let prompt = "You scout.\n\nWrite the failing test first.\nNever push.";
+    assert_eq!(std::fs::read_to_string(file).unwrap(), prompt);
+    let given = sb.wait_for("its prompt through the hook", std::time::Duration::from_secs(45), || {
+        sb.events("agy-system", &scout).into_iter().next()
+    });
+    assert_eq!(given["text"], prompt);
+}
+
 /// A role that keeps only some skills and no plugins: Mirador asks the
 /// agent's Claude Code what it has (the probe), and switches the rest off
 /// — skills hidden from the agent, plugins disabled, Claude Code's own

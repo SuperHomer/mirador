@@ -248,7 +248,7 @@ enum Command {
         #[arg(long)]
         split: bool,
     },
-    /// Agents: start Claude Code, Codex, Pi or OpenCode, with a role or
+    /// Agents: start Claude Code, Codex, Pi, OpenCode or Antigravity, with a role or
     /// plain; list and watch every agent, Gemini CLI and the rest included.
     Agent {
         #[command(subcommand)]
@@ -310,12 +310,12 @@ enum Command {
     /// the hook payload from stdin.
     #[command(hide = true)]
     ClaudeHook { event: String },
-    /// A hook handler for Codex, Pi and OpenCode (wired up by `mira hooks
-    /// setup`): reports an event, in `claude-hook`'s words
+    /// A hook handler for Codex, Pi, OpenCode and Antigravity (wired up by
+    /// `mira hooks setup`): reports an event, in `claude-hook`'s words
     /// (`session-start`, `prompt-submit`, `stop`, `notification`).
     #[command(hide = true)]
     AgentHook {
-        /// `codex`, `pi` or `opencode`.
+        /// `codex`, `pi`, `opencode` or `agy`.
         agent: String,
         event: String,
         /// Its session (a Codex's thread), when the harness says.
@@ -331,6 +331,11 @@ enum Command {
         #[arg(long)]
         context_window: Option<u64>,
     },
+    /// Antigravity hook handler (wired up by `mira hooks setup`): reads
+    /// agy's hook payload from stdin, reports it as `agent-hook` does, and
+    /// always answers `{}`, the empty result agy requires.
+    #[command(hide = true)]
+    AgyHook,
     /// Codex notify handler (given to every Codex Mirador starts): reports
     /// the turn's end for the pane, its thread with it, after starting the
     /// user's own notify, given after `--`, with the same JSON.
@@ -352,11 +357,12 @@ enum Command {
     /// up Mirador tabs, the `/mira-diff` slash command, a `mira` skill that
     /// teaches Claude this CLI, and a wrapper in front of your status line
     /// that keeps your plan's limits, your own status line still shown.
-    /// And for each of Codex, Pi and OpenCode that is installed, what
-    /// lights its tab when a turn ends: Codex, a notify in
+    /// And for each of Codex, Pi, OpenCode and Antigravity that is
+    /// installed, what lights its tab when a turn ends: Codex, a notify in
     /// ~/.codex/config.toml (your own still runs); Pi, an extension at
     /// ~/.pi/agent/extensions/mira.ts; OpenCode, a plugin in
-    /// ~/.config/opencode/plugins/mira/. `remove` puts each back.
+    /// ~/.config/opencode/plugins/mira/; Antigravity, a hook named `mira`
+    /// in ~/.gemini/config/hooks.json. `remove` puts each back.
     Hooks {
         /// "setup" or "remove"
         action: String,
@@ -585,9 +591,9 @@ enum AgentAction {
         /// A role this directory sees (`mira agent roles` lists them).
         #[arg(short, long)]
         role: Option<String>,
-        /// Without a role: start Codex, Pi or OpenCode instead of Claude
-        /// Code. Only Claude Code runs on a remote.
-        #[arg(long, value_parser = ["claude", "codex", "pi", "opencode"], conflicts_with = "role")]
+        /// Without a role: start Codex, Pi, OpenCode or Antigravity (`agy`)
+        /// instead of Claude Code. Only Claude Code runs on a remote.
+        #[arg(long, value_parser = ["claude", "codex", "pi", "opencode", "agy", "antigravity"], conflicts_with = "role")]
         harness: Option<String>,
         /// Open a new tab instead of splitting this pane.
         #[arg(long)]
@@ -597,7 +603,7 @@ enum AgentAction {
         title: Option<String>,
         /// Run it on a computer you reach by ssh (an alias from
         /// ~/.ssh/config, or a destination): Claude Code, plain or as a role
-        /// of this computer's; not Codex, Pi or OpenCode yet.
+        /// of this computer's; not Codex, Pi, OpenCode or Antigravity yet.
         #[arg(long, requires = "dir")]
         host: Option<String>,
         /// With --host: the directory there it works in. With --on: a
@@ -653,8 +659,8 @@ enum AgentAction {
         timeout: u64,
     },
     /// Start an agent on a new conversation, as typing /clear into it does
-    /// (/new for Codex, Pi and OpenCode): NAME as `agent send` takes it,
-    /// else this pane's agent. Its role's prompt is kept. A working agent
+    /// (/new for Codex, Pi and OpenCode, /clear for Antigravity): NAME as
+    /// `agent send` takes it, else this pane's agent. Its role's prompt is kept. A working agent
     /// starts over once its turn ends; one waiting on a person is refused
     /// unless --force.
     Clear {
@@ -1267,6 +1273,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     "codex" => cmux_protocol::Harness::Codex,
                     "pi" => cmux_protocol::Harness::Pi,
                     "opencode" => cmux_protocol::Harness::OpenCode,
+                    "agy" | "antigravity" => cmux_protocol::Harness::Antigravity,
                     _ => cmux_protocol::Harness::Claude,
                 }),
                 task: (!task.is_empty()).then(|| task.join(" ")),
@@ -1717,6 +1724,10 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         Command::CodexNotify { args } => {
             codex_notify(&args);
+            return Ok(());
+        }
+        Command::AgyHook => {
+            agy_hook();
             return Ok(());
         }
         Command::ClaudeStatusline { run } => claude_statusline(run.as_deref()),
@@ -3515,6 +3526,7 @@ fn agent_hook(harness: cmux_protocol::Harness, event: &str, session_id: Option<S
     });
     let body = match event {
         "stop" => "finished responding",
+        "stop-failure" => "stopped on an error",
         "notification" => "needs your attention",
         _ => return,
     };
@@ -3526,6 +3538,29 @@ fn agent_hook(harness: cmux_protocol::Harness, event: &str, session_id: Option<S
         job: None,
         kind: cmux_core::agents::hook_notify_kind(event, None, None),
     });
+}
+
+/// agy runs this on each of the events our hook names, with a JSON
+/// payload on stdin, and reads a JSON object back from stdout. It answers
+/// first, whatever follows: `{}`, or at a role's session start its prompt
+/// ([`cmux_core::antigravity_integration::hook_answer`]); a hook that
+/// fails or prints anything else would get in agy's way. Then it reports,
+/// as [`agent_hook`] does — nothing outside a Mirador pane.
+fn agy_hook() {
+    use std::io::Read;
+    let mut input = String::new();
+    let _ = std::io::stdin().read_to_string(&mut input);
+    let payload = serde_json::from_str(&input).unwrap_or(serde_json::Value::Null);
+    let answer = cmux_core::antigravity_integration::hook_answer(&payload, || {
+        std::fs::read_to_string(std::env::var_os(cmux_core::agents::AGY_PROMPT)?).ok()
+    });
+    // Not `println!`, which panics on a closed stdout.
+    let _ = writeln!(std::io::stdout(), "{answer}");
+    let _ = std::io::stdout().flush();
+    if let Some(report) = cmux_core::antigravity_integration::hook_report(&payload) {
+        let model = Report { model: report.model, ..Report::default() };
+        agent_hook(cmux_protocol::Harness::Antigravity, report.event, report.session, model);
+    }
 }
 
 /// Codex runs this after each turn, with its JSON last. It must never
@@ -3611,8 +3646,8 @@ fn own_path() -> Result<std::path::PathBuf, String> {
 /// Idempotently installs (or removes) the Mirador hooks in each Claude
 /// Code account's settings.json (`~/.claude`, `$CLAUDE_CONFIG_DIR` and the
 /// `claudeAccounts`) and the `/mira-diff` and `mira` skills beside them,
-/// then Mirador's notify in Codex's config.toml, its Pi extension and its
-/// OpenCode plugin.
+/// then Mirador's notify in Codex's config.toml, its Pi extension, its
+/// OpenCode plugin and its Antigravity hooks.
 fn hooks(action: &str) -> Result<(), String> {
     use cmux_core::claude_integration::{self, Action};
     let action = match action {

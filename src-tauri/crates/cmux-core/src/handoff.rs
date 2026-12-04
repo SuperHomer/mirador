@@ -384,9 +384,23 @@ pub fn clear_line(harness: Option<cmux_protocol::Harness>) -> Result<&'static st
         // role's agent (its prompt and model). Both seen on the requests
         // they sent next.
         Some(Harness::Pi | Harness::OpenCode) => Ok("/new"),
+        // agy 1.5's `/clear` ("Clear conversation and start a new one",
+        // `/new` its alias): its own process, so a role's prompt variable
+        // is still there for the new conversation's SessionStart hook.
+        Some(Harness::Antigravity) => Ok("/clear"),
         Some(other) => Err(format!("{} has no new-conversation command Mirador knows", other.label())),
         None => Err("its harness is not known".into()),
     }
+}
+
+/// Whether a pane's `agent_session` goes when [`clear_line`] is typed
+/// there: the harnesses whose new conversation is not the one recorded,
+/// nor learned at once — Pi's and OpenCode's `/new`, agy's `/clear` (its
+/// next SessionStart hook records the new one). Claude Code's hooks and
+/// Codex's notify record theirs as they come.
+pub fn clear_drops_record(harness: Option<cmux_protocol::Harness>) -> bool {
+    use cmux_protocol::Harness;
+    matches!(harness, Some(Harness::Pi | Harness::OpenCode | Harness::Antigravity))
 }
 
 /// What an agent's screen offers to type into.
@@ -403,13 +417,15 @@ pub enum Showing<'a> {
     Neither,
 }
 
-/// What `screen` shows, judged the way `harness` draws: Pi and OpenCode
-/// by their own input boxes and menus ([`pi_showing`],
-/// [`opencode_showing`]), any other by its selection glyph ([`showing`]).
+/// What `screen` shows, judged the way `harness` draws: Pi, OpenCode and
+/// agy by their own input boxes and menus ([`pi_showing`],
+/// [`opencode_showing`], [`agy_showing`]), any other by its selection
+/// glyph ([`showing`]).
 pub fn showing_in(screen: &str, harness: Option<cmux_protocol::Harness>) -> Showing<'_> {
     match harness {
         Some(cmux_protocol::Harness::Pi) => pi_showing(screen),
         Some(cmux_protocol::Harness::OpenCode) => opencode_showing(screen),
+        Some(cmux_protocol::Harness::Antigravity) => agy_showing(screen),
         _ => showing(screen),
     }
 }
@@ -421,7 +437,9 @@ pub fn showing_in(screen: &str, harness: Option<cmux_protocol::Harness>) -> Show
 /// Working (2s • esc to interrupt)`, its first words changing with what it
 /// does — the parenthesis, which a bullet of its answer saying the same
 /// words lacks. Any other harness: no. Claude Code takes a message typed
-/// mid-turn at its next tool call.
+/// mid-turn at its next tool call. agy keeps a message typed mid-turn and
+/// runs it after the turn (its `queuedMessages` setting, `queue` by
+/// default), so it needs no holding either.
 pub fn at_work_on_screen(screen: &str, harness: Option<cmux_protocol::Harness>) -> bool {
     if harness != Some(cmux_protocol::Harness::Codex) {
         return false;
@@ -481,6 +499,41 @@ fn opencode_showing(screen: &str) -> Showing<'_> {
         Showing::Composer
     } else {
         Showing::Neither
+    }
+}
+
+/// agy (1.5.24) draws inline, not on the alternate screen: its input box
+/// is a `> ` line between two rules of `─` across the terminal, with its
+/// footer below — one line, `? for shortcuts` (`esc to cancel` while it
+/// works) then its mode and model, `auto · Gemini 4 Hydrogen · high`. It
+/// keeps the box while it works, a spinner line above it. A menu ends with
+/// a `↑/↓ Navigate` line, its selected row marked `> ` (its trust
+/// question: `> Yes, I trust this folder`, then `↑/↓ Navigate · enter
+/// Confirm`).
+///
+/// Its permission prompt for a tool has not been seen. Drawn inline, it
+/// would come below the box it asks from, so the box counts only when it
+/// is the last thing drawn: nothing under its lower rule but that one
+/// footer line. Anything more is not the box — the commands listed while
+/// `/` is typed included, which only a person's draft shows.
+fn agy_showing(screen: &str) -> Showing<'_> {
+    let lines: Vec<&str> = screen.lines().collect();
+    if let Some(nav) = lines.iter().rposition(|l| l.contains("↑/↓ Navigate") && !l.contains("tab Complete")) {
+        if let Some(row) = lines[..nav].iter().rev().map(|l| l.trim()).find(|l| l.starts_with("> ")) {
+            return Showing::Choice(row);
+        }
+    }
+    let is_rule = |l: &str| {
+        let l = l.trim_end();
+        l.chars().count() >= 20 && l.chars().all(|c| c == '─')
+    };
+    let rules: Vec<usize> = (0..lines.len()).filter(|&i| is_rule(lines[i])).collect();
+    let [.., top, bottom] = rules[..] else { return Showing::Neither };
+    let boxed = lines[top + 1..bottom].iter().any(|l| l.trim_start() == ">" || l.starts_with("> "));
+    let below: Vec<&str> = lines[bottom + 1..].iter().copied().filter(|l| !l.trim().is_empty()).collect();
+    match below[..] {
+        [footer] if boxed && footer.contains(" · ") => Showing::Composer,
+        _ => Showing::Neither,
     }
 }
 
@@ -877,9 +930,22 @@ mod tests {
         assert_eq!(clear_line(Some(Harness::Codex)), Ok("/new"));
         assert_eq!(clear_line(Some(Harness::Pi)), Ok("/new"));
         assert_eq!(clear_line(Some(Harness::OpenCode)), Ok("/new"));
+        assert_eq!(clear_line(Some(Harness::Antigravity)), Ok("/clear"));
         let aider = clear_line(Some(Harness::Aider)).unwrap_err();
         assert!(aider.contains("Aider"), "{aider}");
         assert!(clear_line(None).is_err());
+    }
+
+    /// The record goes where the new conversation is not learned at once.
+    #[test]
+    fn a_clear_drops_the_record_of_pi_opencode_and_agy() {
+        use cmux_protocol::Harness;
+        for h in [Harness::Pi, Harness::OpenCode, Harness::Antigravity] {
+            assert!(clear_drops_record(Some(h)), "{h:?}");
+        }
+        for h in [Some(Harness::Claude), Some(Harness::Codex), None] {
+            assert!(!clear_drops_record(h), "{h:?}");
+        }
     }
 
     /// Claude Code after a turn, asking (captured in a pane on this
@@ -1117,6 +1183,89 @@ mod tests {
 ──────────────────────────────────────────────────────────────────────────────────────────── planner ─
 ❯
 ";
+
+    // agy 1.5.24, run in a PTY 120 columns wide (a trusted folder, its
+    // account's address replaced); blank rows dropped.
+    const AGY_IDLE: &str = "\
+      ▄▀▀▄        Antigravity CLI 1.5.24
+     ▀▀▀▀▀▀       me@example.com (Antigravity Starter Quota)
+    ▀▀▀▀▀▀▀▀      Gemini 4 Hydrogen (High)
+   ▄▀▀    ▀▀▄     ~/Workspace
+  ▄▀▀      ▀▀▄
+ ┃ Auto is now the default agent mode
+ ┃ Press Shift+Tab to switch agent modes, or change Agent Mode in /config.
+ ┃ esc to dismiss
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                                                          auto · Gemini 4 Hydrogen · high
+";
+
+    /// Its first turn at work: the box stays up, a spinner above it. The
+    /// short rule is the top of its first message's box.
+    const AGY_WORKING: &str = "\
+  ▄▀▀      ▀▀▄
+────────────────────────────────────────────────────────────
+> clear
+○ Thought for 2.4s (Initial interpretation leans toward a CLI command invocation, yet ambiguity surrounds whether t...)
+● Explored 1 file (SKILL.md) (ctrl+o to expand)
+⡿  Reading file...
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+esc to cancel                                                                            auto · Gemini 4 Hydrogen · high
+";
+
+    /// `/` typed: the commands, under the box.
+    const AGY_TYPING_A_COMMAND: &str = "\
+ ┃ esc to dismiss
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+> /
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+> /add-dir             Add a directory to the workspace
+  /agents              List available custom agents
+  /artifact            View and review artifacts
+  /btw                 Ask a side question without interrupting the current task
+  /changelog           Show release notes and changes
+   ↓ 45 more
+  ↑/↓ Navigate · enter Select · tab Complete
+esc to cancel                                                                            auto · Gemini 4 Hydrogen · high
+";
+
+    /// Started in a folder it does not trust yet, on the alternate screen.
+    const AGY_TRUST: &str = "\
+Accessing workspace:
+/Users/me/Workspace/probe
+Do you trust the contents of this project?
+Antigravity CLI requires permission to read, edit, and execute files here.
+> Yes, I trust this folder
+  No, exit
+  ↑/↓ Navigate · enter Confirm
+                                                                                         auto · Gemini 4 Hydrogen · high
+";
+
+    #[test]
+    fn sees_agy_as_it_draws() {
+        use cmux_protocol::Harness::Antigravity;
+        use Showing::{Choice, Composer, Neither};
+        assert_eq!(showing_in(AGY_IDLE, Some(Antigravity)), Composer);
+        assert_eq!(showing_in(AGY_WORKING, Some(Antigravity)), Composer);
+        // Something under the box: not the box, a draft's commands included.
+        assert_eq!(showing_in(AGY_TYPING_A_COMMAND, Some(Antigravity)), Neither);
+        let (above, footer) = AGY_IDLE.trim_end().rsplit_once('\n').unwrap();
+        let asking = format!("{above}\n Allow command: npm test?\n   Allow\n   Deny\n{footer}\n");
+        assert_eq!(showing_in(&asking, Some(Antigravity)), Neither);
+        assert_eq!(showing_in(above, Some(Antigravity)), Neither, "no footer yet");
+        assert_eq!(showing_in(AGY_TRUST, Some(Antigravity)), Choice("> Yes, I trust this folder"));
+        // After `/clear`: the header, an empty box.
+        let rule = "─".repeat(120);
+        let cleared = format!("  ▄▀▀      ▀▀▄\n{rule}\n>\n{rule}\n? for shortcuts   auto · Gemini 4 Hydrogen · high\n");
+        assert_eq!(showing_in(&cleared, Some(Antigravity)), Composer);
+        // Its logo before the box is drawn; a rule alone.
+        let header: String = AGY_IDLE.lines().take(5).map(|l| format!("{l}\n")).collect();
+        assert_eq!(showing_in(&header, Some(Antigravity)), Neither);
+        assert_eq!(showing_in(&format!("{rule}\n"), Some(Antigravity)), Neither);
+    }
 
     // Pi 1.3.0 and OpenCode 2.0.31, each driven in a PTY 110 columns wide
     // with a local model; blank runs and the directory shortened.

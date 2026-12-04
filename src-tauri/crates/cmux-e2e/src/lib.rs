@@ -381,7 +381,9 @@ impl Sandbox {
         let config = root.join("config");
         let project = home.join("proj");
         let fakebin = root.join("bin");
-        for dir in [&home, &config.join("mirador"), &runtime, &project, &fakebin, &home.join(".claude")] {
+        // `.gemini`, as agy leaves it: `mira hooks setup` writes agy's
+        // hooks only where it is.
+        for dir in [&home, &config.join("mirador"), &runtime, &project, &fakebin, &home.join(".claude"), &home.join(".gemini")] {
             std::fs::create_dir_all(dir).unwrap();
         }
         // An empty .zshrc: no dotfiles of the person running the tests, and
@@ -393,9 +395,9 @@ impl Sandbox {
         )
         .unwrap();
         // Live runs bring the real claude and codex only: nothing live runs
-        // Pi or OpenCode yet.
+        // Pi, OpenCode or agy yet.
         #[cfg(unix)]
-        let names: &[&str] = if live { &["claude", "codex"] } else { &["claude", "codex", "pi", "opencode"] };
+        let names: &[&str] = if live { &["claude", "codex"] } else { &["claude", "codex", "pi", "opencode", "agy"] };
         #[cfg(unix)]
         for &name in names {
             let agent = if live {
@@ -849,7 +851,7 @@ impl Drop for Sandbox {
     }
 }
 
-/// Which of `pids` are agents — `claude`, `codex`, Pi or OpenCode — by
+/// Which of `pids` are agents — `claude`, `codex`, Pi, OpenCode or agy — by
 /// `ps`'s name for them, not `lsof`'s, which names Claude Code by its
 /// versioned binary (`2.1.302`).
 fn agents_among(pids: &[String]) -> Vec<String> {
@@ -867,7 +869,7 @@ fn agents_among(pids: &[String]) -> Vec<String> {
             let name = Path::new(words.next()?).file_name()?.to_str()?;
             // Pi runs as `node`; an OpenCode role's private server is an
             // `opencode` too, some 300 MB a test must not leave behind.
-            matches!(name, "claude" | "codex" | "pi" | "opencode" | "node").then(|| pid.to_string())
+            matches!(name, "claude" | "codex" | "pi" | "opencode" | "agy" | "node").then(|| pid.to_string())
         })
         .collect()
 }

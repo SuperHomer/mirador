@@ -190,7 +190,7 @@ pub fn used_by(catalog: &RoleCatalog, kind: CatalogKind, name: &str, running_tea
 /// The harnesses a role knows how to start: the ones whose command line
 /// takes a model and a prompt Mirador knows how to give.
 pub fn can_start(harness: Harness) -> bool {
-    matches!(harness, Harness::Claude | Harness::Codex | Harness::Pi | Harness::OpenCode)
+    matches!(harness, Harness::Claude | Harness::Codex | Harness::Pi | Harness::OpenCode | Harness::Antigravity)
 }
 
 /// A role ready to start: the role, and its whole prompt — its own, then
@@ -534,10 +534,11 @@ pub fn role_choices() -> Vec<HarnessChoices> {
         // What the built-in reviewer and the live tests run.
         Harness::Codex => &["gpt-6-luna"],
         // Pi's and OpenCode's are the providers the person signed in to
-        // (`pi --list-models`, `opencode models`): no list fits everyone.
+        // (`pi --list-models`, `opencode models`), agy's its plan's (`agy
+        // models`): no list fits everyone.
         _ => &[],
     };
-    [Harness::Claude, Harness::Codex, Harness::Pi, Harness::OpenCode]
+    [Harness::Claude, Harness::Codex, Harness::Pi, Harness::OpenCode, Harness::Antigravity]
         .into_iter()
         .filter(|h| can_start(*h))
         .map(|harness| HarnessChoices {
@@ -563,7 +564,7 @@ fn names(list: Vec<String>) -> Vec<String> {
 fn problem_of(role: &AgentRole, ways: &[AgentWay]) -> Option<String> {
     if !can_start(role.harness) {
         return Some(format!(
-            "a role cannot start {} yet, only Claude Code, Codex, Pi and OpenCode",
+            "a role cannot start {} yet, only Claude Code, Codex, Pi, OpenCode and Antigravity",
             role.harness.label()
         ));
     }
@@ -589,6 +590,10 @@ fn problem_of(role: &AgentRole, ways: &[AgentWay]) -> Option<String> {
     // PowerShell nor cmd reads.
     if role.harness == Harness::OpenCode && cfg!(windows) {
         return Some("an OpenCode role is not done on Windows yet".into());
+    }
+    // Its prompt too (`MIRA_AGY_PROMPT=<file> agy`).
+    if role.harness == Harness::Antigravity && cfg!(windows) {
+        return Some("an Antigravity role is not done on Windows yet".into());
     }
     if role.profile.is_some() && role.harness != Harness::Codex {
         return Some(format!("`profile` is Codex's: a {} role has none", role.harness.label()));
@@ -626,7 +631,8 @@ fn problem_of(role: &AgentRole, ways: &[AgentWay]) -> Option<String> {
 
 /// The efforts a harness takes, as its CLI spells them: Claude Code's
 /// `--effort` (its `--help`), the ones Codex's models list as supported
-/// (0.163's model catalog), and Pi's `--thinking` levels (1.3's `--help`).
+/// (0.163's model catalog), Pi's `--thinking` levels (1.3's `--help`),
+/// and agy's `--effort` (1.5's `--help`, the same as Claude Code's).
 /// OpenCode's TUI takes none. Lower case only: Codex reads any other case
 /// as a name no model supports.
 fn efforts(harness: Harness) -> &'static [&'static str] {
@@ -915,7 +921,7 @@ mod tests {
         let choices = role_choices();
         assert_eq!(
             choices.iter().map(|c| c.harness).collect::<Vec<_>>(),
-            [Harness::Claude, Harness::Codex, Harness::Pi, Harness::OpenCode]
+            [Harness::Claude, Harness::Codex, Harness::Pi, Harness::OpenCode, Harness::Antigravity]
         );
         for c in &choices {
             assert_eq!(c.efforts, efforts(c.harness));
@@ -1173,7 +1179,34 @@ mod tests {
         );
         let limited = AgentRole { mcp: Some(vec![]), ..pi.clone() };
         assert!(problem(limited).is_some_and(|p| p.starts_with("a Pi role cannot limit")));
-        assert!(problem(role(Harness::Gemini)).is_some_and(|p| p.contains("only Claude Code, Codex, Pi and OpenCode")));
+        assert!(problem(role(Harness::Gemini)).is_some_and(|p| p.contains("only Claude Code, Codex, Pi, OpenCode and Antigravity")));
+    }
+
+    /// An Antigravity role takes a model as typed and agy's efforts; the
+    /// rest is refused as for Pi.
+    #[test]
+    fn antigravity_roles_are_refused_only_what_they_cannot_take() {
+        let problem = |r: AgentRole| problem_of(&r, &[]);
+        let agy = AgentRole { name: "scout".into(), harness: Harness::Antigravity, ..Default::default() };
+        let ok = AgentRole { model: Some("gemini-4-hydrogen-high".into()), effort: Some("xhigh".into()), ..agy.clone() };
+        // Checked before the platform, as OpenCode's model and effort are.
+        assert_eq!(
+            problem(AgentRole { effort: Some("ultra".into()), ..agy.clone() }).as_deref(),
+            Some("effort `ultra` is not one Antigravity takes: low, medium, high, xhigh, max")
+        );
+        if cfg!(windows) {
+            assert_eq!(problem(ok).as_deref(), Some("an Antigravity role is not done on Windows yet"));
+            // Refused there before the rest is looked at.
+            return;
+        }
+        assert_eq!(problem(ok), None);
+        assert_eq!(
+            problem(AgentRole { profile: Some("fast".into()), ..agy.clone() }).as_deref(),
+            Some("`profile` is Codex's: a Antigravity role has none")
+        );
+        let limited = AgentRole { tools: Some(ToolRules::default()), ..agy.clone() };
+        assert!(problem(limited).is_some_and(|p| p.starts_with("a Antigravity role cannot limit")));
+        assert!(problem(AgentRole { mira: Some(false), ..agy }).is_some());
     }
 
     /// Only Claude Code is given Mirador's `mira` rules, so only its role

@@ -47,7 +47,7 @@ downloads, the feature tour and the keybinding reference.
   restarts. The sidebar's **Splits · Wall · Tasks · Board** switch turns
   it over to the tab's task board.
   **Agent roles** (`.mirador/roles/*.md` in the repository, or your own)
-  start Claude Code, Codex, Pi or OpenCode with their own model, prompt
+  start Claude Code, Codex, Pi, OpenCode or Antigravity with their own model, prompt
   and shared way of working (`mira agent new --role reviewer "…"`). **Teams**
   (`.mirador/teams/*.md`) start several in a tab of their own, each told
   its teammates, and stay tracked across restarts (`mira team start`)
@@ -112,7 +112,7 @@ downloads, the feature tour and the keybinding reference.
   `externalEditor`; a changed file's *diff* button opens the diff of that
   file alone
 - **Account usage**, always in the sidebar: a row per Claude Code or
-  Codex account you use, its most used limit filling up; open one for its
+  Codex account you use, and Antigravity's weekly quota, its most used limit filling up; open one for its
   plan, reset times and tokens over 5 hours and 7 days, with a cost for
   Claude Code on an API key where the model's price is known. Claude's
   plan limits come from Claude Code's status line once `mira hooks setup`
@@ -122,7 +122,8 @@ downloads, the feature tour and the keybinding reference.
   each in its own config directory — are two rows, each with its own
   limits (*Several Claude accounts*, below). The Usage pane
   (`mira usage --tab`, *App: Usage*) and `mira usage` show it in full.
-  Read from local files, never the network
+  Read from local files, never the network — except Antigravity's, which
+  only agy can ask Google for (`agy usage --json`, every 5 minutes)
 - **GPU pane** (`mira gpu --tab`, or *App: GPU* in the palette): each
   GPU's load, memory and temperature and the processes holding it, read
   again every 2 seconds. From `nvidia-smi` wherever it is installed; on
@@ -157,13 +158,15 @@ downloads, the feature tour and the keybinding reference.
   line with). Mirador offers to set it up on first launch when it finds
   Claude Code (or: palette → *Set Up Claude Code Integration*, or
   `mira install && mira hooks setup`)
-- **Codex, Pi and OpenCode**: the same setup also lights their tabs
+- **Codex, Pi, OpenCode and Antigravity**: the same setup also lights their tabs
   when a turn ends, for each one installed — a `notify` in
   `~/.codex/config.toml` (yours still runs), an extension at
   `~/.pi/agent/extensions/mira.ts`, a plugin in
-  `~/.config/opencode/plugins/mira/` — and `mira hooks remove` puts each
-  back. Codex says only when a turn ends, never that it waits on you; Pi
-  asks no permissions. The app's own repair, when it has moved, re-points
+  `~/.config/opencode/plugins/mira/`, a hook named `mira` in agy's
+  `~/.gemini/config/hooks.json` (yours kept) — and `mira hooks remove`
+  puts each back. Codex says only when a turn ends, never that it waits
+  on you; Pi asks no permissions, and agy has no hook for its own. An
+  Antigravity role gets its prompt through that hook, so it needs it. The app's own repair, when it has moved, re-points
   Claude Code's hooks alone
 - **Updates**: checks on launch and offers an in-app install; payloads are
   signed, so a tampered release cannot install even though the app carries
@@ -188,7 +191,7 @@ by hand instead (the CLI ships inside the app):
 
 ```bash
 /Applications/Mirador.app/Contents/MacOS/mira install   # → ~/.local/bin/mira
-mira hooks setup                                        # Claude Code, Codex, Pi, OpenCode
+mira hooks setup                                        # Claude Code, Codex, Pi, OpenCode, Antigravity
 ```
 
 Release builds are signed with a Developer ID and notarized by Apple, so
@@ -218,7 +221,7 @@ terminal afterwards) and installs the hooks:
 
 ```powershell
 & "$env:LOCALAPPDATA\Mirador\mira.exe" install
-mira hooks setup        # Claude Code, Codex, Pi, OpenCode
+mira hooks setup        # Claude Code, Codex, Pi, OpenCode, Antigravity
 ```
 
 **PowerShell or Git Bash?** Either — panes are ConPTY sessions, so any
@@ -636,7 +639,8 @@ You implement what the plan says, one step at a time.
 (`low`, `medium`, `high`, `xhigh`, `max`), Codex as
 `model_reasoning_effort` (the same, plus `ultra`, which only some models
 take), Pi as `--thinking` (`off`, `minimal`, `low`, `medium`, `high`,
-`xhigh`, `max`); OpenCode takes none. Absent, the harness's default. Any
+`xhigh`, `max`), Antigravity as `--effort` (as Claude Code); OpenCode
+takes none. Absent, the harness's default. Any
 other value, upper case included, greys the role out with the values it
 takes.
 
@@ -700,7 +704,7 @@ hidden from the agent, not from you: `/name` still works when you type it.
 `tools.allow` is refused in `.mirador/roles` — rules given at launch are
 Claude Code's highest-priority settings, and would skip the trust prompt
 it shows before a project's own settings apply. Put `allow` in a role of
-your own. Codex, Pi and OpenCode roles cannot be limited yet: one with
+your own. Codex, Pi, OpenCode and Antigravity roles cannot be limited yet: one with
 any of these fields does not start.
 
 **Every Claude Code agent may run the `mira` a team needs, unasked** — a
@@ -775,15 +779,18 @@ that pane's directory: `claude --model … --effort …
 model_reasoning_effort=… --profile … -c developer_instructions=…`, `pi
 --model … --thinking … --append-system-prompt … --name <role>`, or
 `opencode --standalone` with its model and prompt in
-`OPENCODE_CONFIG_CONTENT`. (`mira
+`OPENCODE_CONFIG_CONTENT`, or `MIRA_AGY_PROMPT=<prompt file> agy --model …
+--effort …`, whose prompt agy's `SessionStart` hook hands it (not on
+Windows yet). (`mira
 agent new --tab` gives it a tab of its own instead.) Codex also gets a
 permissions profile — the one it would run on anyway, plus Mirador's socket
 and nothing else — so `mira agent send` and `wait` work from inside its
 sandbox; not when your Codex config uses `sandbox_mode`, gives full access,
 or cannot be read. Exiting the agent
 leaves the shell; restarting Mirador resumes the conversation — Claude
-Code's, Codex's with `codex resume`, or a Pi's or an OpenCode's, started
-on an id Mirador picked and given it again — on the role's model and
+Code's, Codex's with `codex resume`, a Pi's or an OpenCode's, started
+on an id Mirador picked and given it again, or an Antigravity's with
+`agy --conversation`, the id its hook recorded — on the role's model and
 effort, with its prompt. A Pi or an OpenCode cleared with `mira agent
 clear` comes back without a conversation: its `/new` started one whose id
 Mirador does not learn, and the cleared one is not brought back. Only
@@ -970,7 +977,7 @@ agents' real terminals, moved there while the wall is on screen, so you
 can type into one to answer a permission prompt without leaving the wall;
 the keyboard goes to the focused agent's tile when the wall comes up. A
 new agent from **+ New**, in the bar over the wall — a role of the
-repository, or plain Claude Code, Codex, Pi or OpenCode, with an
+repository, or plain Claude Code, Codex, Pi, OpenCode or Antigravity, with an
 optional first message that also
 becomes its card — splits the tab under the wall and gets a tile. A tab
 with neither agents nor tools yet shows its roles and teams there
@@ -1058,7 +1065,7 @@ hides and shows the sidebar, as `mod+B` does. Then come the tab's name
 and the branch of its focused pane. At its right is **+ New**: a
 terminal, in a new tab (`mod+T`) or a split, right or down; an agent,
 with an optional first message, then a role of the repository, plain
-Claude Code, Codex, Pi or OpenCode, or a team; a diff; the commit
+Claude Code, Codex, Pi, OpenCode or Antigravity, or a team; a diff; the commit
 graph; or a
 browser. Each row runs the same
 command as its key or the palette, and shows its shortcut when one is
@@ -1174,7 +1181,7 @@ gets *Path*, so it can start in another folder. There is no *Where*,
 and an agent starts here at once, when there is no choice:
 
 - from a local pane, with no computer saved;
-- for Codex, Pi or OpenCode, a role a remote cannot take (one that
+- for Codex, Pi, OpenCode or Antigravity, a role a remote cannot take (one that
   keeps only some skills or plugins), or a team with such a member;
 - for a role started in a team's tab: it joins that team, and runs
   where the team runs;
@@ -1258,7 +1265,7 @@ reaches this Mirador whatever the remote's Claude Code settings hold. The
 status line is not installed there — that is yours. Nothing of this
 machine's logins is copied.
 
-Not done yet: Codex, Pi or OpenCode on a remote; a role that keeps only
+Not done yet: Codex, Pi, OpenCode or Antigravity on a remote; a role that keeps only
 some skills or plugins; resuming a save of a member there (`team save`
 and `agent save` write one, but a resume starts it on this computer,
 where its conversation is not); and Windows remotes, or Mirador on

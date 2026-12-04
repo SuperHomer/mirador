@@ -1334,6 +1334,7 @@ pub enum Harness {
     Qwen,
     Crush,
     Droid,
+    Antigravity,
 }
 
 impl Harness {
@@ -1353,6 +1354,7 @@ impl Harness {
             Harness::Qwen => "Qwen Code",
             Harness::Crush => "Crush",
             Harness::Droid => "Droid",
+            Harness::Antigravity => "Antigravity",
         }
     }
 }
@@ -1408,9 +1410,9 @@ pub struct AgentInfo {
     /// The one place that rule lives (`PaneMeta::has_activity`).
     #[serde(default)]
     pub has_activity: bool,
-    /// A Pi or OpenCode agent on this computer with no activity because
-    /// the extension or plugin that reports it is not installed: what the
-    /// setup fixes, so the app offers it.
+    /// A Pi, OpenCode or Antigravity agent on this computer with no
+    /// activity because the extension, plugin or hooks that report it are
+    /// not installed: what the setup fixes, so the app offers it.
     #[serde(default)]
     pub integration_missing: bool,
     /// The session's name, as `claude agents` lists it: one given with
