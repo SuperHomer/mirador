@@ -245,8 +245,8 @@ function ViewSwitch({
  * The mark each harness draws for itself, in the row's neutral color — so
  * no harness's colour competes with a status's: OpenCode's
  * and Pi's logos (from their favicons), Codex's `>_` prompt — it has no
- * logo of its own apart from OpenAI's. Claude Code keeps its spark; the
- * rest share one.
+ * logo of its own apart from OpenAI's. Antigravity's is our own drawing,
+ * not its logo. Claude Code keeps its spark; the rest share one.
  */
 function HarnessMark({ harness }: { harness: Harness }) {
   switch (harness) {
@@ -281,6 +281,14 @@ function HarnessMark({ harness }: { harness: Harness }) {
           <path d="M420 280H280V140H0V0H420V280Z" />
           <path d="M560 560H420V280H560V560Z" />
           <path d="M140 560H0V140H140V280H280V420H140V560Z" />
+        </svg>
+      );
+    case "antigravity":
+      // A ball held above the ground: a mark of our own, not its logo.
+      return (
+        <svg viewBox="0 0 16 16" fill="currentColor">
+          <circle cx="8" cy="6" r="3.2" />
+          <rect x="2.5" y="12.2" width="11" height="1.8" rx="0.9" />
         </svg>
       );
     default:

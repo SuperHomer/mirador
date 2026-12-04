@@ -80,7 +80,8 @@ fn screen_refusal(app: &tauri::AppHandle, pane: &str, harness: Option<cmux_proto
     use cmux_core::handoff::Showing;
     use cmux_protocol::Harness;
     use std::time::{Duration, Instant};
-    let knows_input_box = matches!(harness, Some(Harness::Claude | Harness::Codex | Harness::Pi | Harness::OpenCode));
+    let knows_input_box =
+        matches!(harness, Some(Harness::Claude | Harness::Codex | Harness::Pi | Harness::OpenCode | Harness::Antigravity));
     let no_input_box =
         || Some("shows no input box yet: it may still be starting, or waiting on a screen of its own — look at its pane".into());
     let deadline = Instant::now() + INPUT_BOX_WAIT;
@@ -431,7 +432,9 @@ pub fn queued(state: &AppState, id: u64) -> (Option<usize>, Option<u64>) {
 
 /// Types a message into `pane`: `paste`, then `enter` on a write of its
 /// own once the paste has landed, the person's keys held in between
-/// (`Typing`).
+/// (`Typing`). Every harness is typed into, agy too: its programmatic
+/// inputs (`agy -p` with stream-json, `agy acp`) run an agent of their
+/// own, headless, and cannot reach the TUI in the pane (#303).
 fn type_message(
     app: &tauri::AppHandle,
     state: &AppState,
@@ -569,10 +572,11 @@ pub fn clear_pane(app: &tauri::AppHandle, pane: &str, own: bool, force: bool) ->
     // project shares, and OpenCode keeps its ids in its server's store. The
     // one Mirador started it on is the cleared one, and a restart must not
     // bring that back: the record goes, and the pane comes back with
-    // nothing to resume. Only this clear is known: a `/new` or a session
+    // nothing to resume. An agy's `/clear` the same, until the hook of its
+    // new conversation's start records that one. Only this clear is known: a `/new` or a session
     // switch typed in the pane itself leaves the record on the old
     // conversation, which a restart or a save then brings back.
-    if matches!(harness, Some(cmux_protocol::Harness::Pi | cmux_protocol::Harness::OpenCode)) {
+    if cmux_core::handoff::clear_drops_record(harness) {
         if let Some(m) = state.meta.lock().unwrap().get_mut(pane) {
             m.agent_session = None;
         }

@@ -5,6 +5,7 @@
 pub const REPO: &str = "SuperHomer/mirador";
 
 pub mod agents;
+pub mod antigravity_integration;
 pub mod board;
 pub mod browser_url;
 pub mod builtin;

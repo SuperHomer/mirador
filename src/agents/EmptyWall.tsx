@@ -5,8 +5,8 @@ import { opensInTab } from "../state/configStore";
 
 /**
  * The wall of a tab with no agents yet (21d): the ways to start one — a
- * role of this repository, a whole team, or plain Claude Code, Codex, Pi or
- * OpenCode — or back to the splits.
+ * role of this repository, a whole team, or plain Claude Code, Codex, Pi,
+ * OpenCode or Antigravity — or back to the splits.
  */
 export function EmptyWall({ tab }: { tab: TabSnapshot }) {
   const pane = tab.focusedPane;
@@ -80,7 +80,7 @@ export function EmptyWall({ tab }: { tab: TabSnapshot }) {
           <button className="empty-wall-link" onClick={() => void start(null, "claude")}>
             Plain Claude Code
           </button>
-          {(["codex", "pi", "openCode"] as Harness[]).map((h) => (
+          {(["codex", "pi", "openCode", "antigravity"] as Harness[]).map((h) => (
             <button key={h} className="empty-wall-link" onClick={() => void start(null, h)}>
               Plain {HARNESS_LABEL[h]}
             </button>

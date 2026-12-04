@@ -224,6 +224,7 @@ pub fn agent_infos(state: &AppState) -> Vec<cmux_protocol::AgentInfo> {
     // Read from disk at most once a list, and only when a pane asks.
     let pi_installed = std::cell::OnceCell::new();
     let opencode_installed = std::cell::OnceCell::new();
+    let antigravity_installed = std::cell::OnceCell::new();
     let meta = state.meta.lock().unwrap();
     panes
         .into_iter()
@@ -237,6 +238,9 @@ pub fn agent_infos(state: &AppState) -> Vec<cmux_protocol::AgentInfo> {
                     cmux_protocol::Harness::Pi => !*pi_installed.get_or_init(cmux_core::pi_integration::installed),
                     cmux_protocol::Harness::OpenCode => {
                         !*opencode_installed.get_or_init(cmux_core::opencode_integration::installed)
+                    }
+                    cmux_protocol::Harness::Antigravity => {
+                        !*antigravity_installed.get_or_init(cmux_core::antigravity_integration::installed)
                     }
                     _ => false,
                 };
@@ -279,7 +283,8 @@ pub fn agent_infos(state: &AppState) -> Vec<cmux_protocol::AgentInfo> {
 /// has, there is nothing to read. A Codex agent's, from the rollout it
 /// holds open: its model and counts, and no tasks or subagents. A Pi's or
 /// an OpenCode's, what its extension or plugin last reported: its model
-/// and context alone.
+/// and context alone. An Antigravity's hooks report no context, so it has
+/// none to show.
 pub fn agent_activity(
     state: &AppState,
     pane_id: &str,
@@ -289,18 +294,24 @@ pub fn agent_activity(
         let m = meta.get(pane_id).filter(|m| m.is_agent()).ok_or("not an agent pane")?;
         (m.harness(), m.reported_summary(), m.remote_host.is_some())
     };
-    if let Some(h @ (cmux_protocol::Harness::Pi | cmux_protocol::Harness::OpenCode)) = harness {
+    if let Some(
+        h @ (cmux_protocol::Harness::Pi | cmux_protocol::Harness::OpenCode | cmux_protocol::Harness::Antigravity),
+    ) = harness
+    {
         let session = reported.ok_or_else(|| {
-            let (through, installed) = if h == cmux_protocol::Harness::Pi {
-                ("extension", cmux_core::pi_integration::installed as fn() -> bool)
-            } else {
-                ("plugin", cmux_core::opencode_integration::installed as fn() -> bool)
+            let (through, installed) = match h {
+                cmux_protocol::Harness::Pi => ("extension", cmux_core::pi_integration::installed as fn() -> bool),
+                cmux_protocol::Harness::OpenCode => ("plugin", cmux_core::opencode_integration::installed as fn() -> bool),
+                _ => ("hooks", cmux_core::antigravity_integration::installed as fn() -> bool),
             };
+            let is = if through == "hooks" { "are" } else { "is" };
             if !remote && !installed() {
                 format!(
-                    "the {} {through} is not installed: palette → App: Set Up Claude Code Integration, or `mira hooks setup`",
+                    "the {} {through} {is} not installed: palette → App: Set Up Claude Code Integration, or `mira hooks setup`",
                     h.label()
                 )
+            } else if h == cmux_protocol::Harness::Antigravity {
+                "Antigravity reports no context to its hooks".to_string()
             } else {
                 format!(
                     "no context reported yet: {} reports it through the {through} `mira hooks setup` installs; \
@@ -2984,6 +2995,10 @@ pub(crate) fn prepare_launch(
     // on the PATH its shell would give it. Nothing starts if that fails:
     // an agent meant to be limited must not start with everything.
     let harness = role.as_ref().map_or(plain, |r| r.harness);
+    // agy gets a role's prompt from our hook, and nowhere else.
+    if role.is_some() && harness == cmux_protocol::Harness::Antigravity {
+        cmux_core::antigravity_integration::ready_for_roles()?;
+    }
     let settings_file = match harness {
         cmux_protocol::Harness::Claude => {
             let plain_role = cmux_protocol::AgentRole { name: "claude".into(), ..Default::default() };
@@ -3010,14 +3025,14 @@ pub(crate) fn prepare_launch(
         }
         _ => None,
     };
-    // Claude Code, Pi and OpenCode read a role's prompt from a file; Codex
+    // Claude Code, Pi, OpenCode and agy read a role's prompt from a file; Codex
     // too, through the shell, where the shell can
     // (`agents::codex_instructions`) — else inline: ConPTY has no line
     // discipline to cut a long line. Written once the role is known to
     // start, so a refused one leaves none.
-    use cmux_protocol::Harness::{Claude, OpenCode, Pi};
+    use cmux_protocol::Harness::{Antigravity, Claude, OpenCode, Pi};
     let prompt_file = match (&role, &prompt) {
-        (Some(r), Some(p)) if matches!(r.harness, Claude | Pi | OpenCode) => {
+        (Some(r), Some(p)) if matches!(r.harness, Claude | Pi | OpenCode | Antigravity) => {
             Some(cmux_core::roles::write_prompt(name.unwrap_or(&r.name), p))
         }
         (Some(r), Some(p)) if r.harness == cmux_protocol::Harness::Codex && cmux_core::pty::shell::takes_command_substitution() => {

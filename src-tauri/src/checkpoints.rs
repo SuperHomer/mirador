@@ -21,6 +21,7 @@ fn member_of(state: &AppState, pane: &str, name: &str, role: Option<String>, lea
         Some(Harness::Claude) => cmux_core::checkpoints::claude_session(record.as_deref())?,
         Some(Harness::Codex) => cmux_core::checkpoints::codex_session(pid.ok_or("its Codex is not running")?)?,
         Some(h @ (Harness::Pi | Harness::OpenCode)) => cmux_core::checkpoints::chosen_session(h, record.as_deref())?,
+        Some(Harness::Antigravity) => cmux_core::checkpoints::antigravity_session(record.as_deref())?,
         Some(other) => return Err(format!("{} cannot be resumed by Mirador", other.label())),
         None => return Err("its harness is not known".into()),
     };
@@ -118,6 +119,9 @@ fn not_running(state: &AppState, checkpoint: &Checkpoint) -> Result<(), String> 
                 Some(Harness::Codex) if wants_codex => (p.clone(), None, m.agent_pid),
                 Some(h @ (Harness::Pi | Harness::OpenCode)) => {
                     (p.clone(), cmux_core::checkpoints::chosen_session(h, m.agent_session.as_deref()).ok(), None)
+                }
+                Some(Harness::Antigravity) => {
+                    (p.clone(), cmux_core::checkpoints::antigravity_session(m.agent_session.as_deref()).ok(), None)
                 }
                 _ => (p.clone(), None, None),
             })

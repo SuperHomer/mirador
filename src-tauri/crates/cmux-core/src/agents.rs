@@ -104,12 +104,15 @@ pub fn harness_of(args: &str) -> Option<(Harness, Vec<&str>)> {
             *sub,
             "daemon" | "mcp" | "mcp-server" | "app-server" | "serve" | "server" | "web" | "acp"
         ) || sub.starts_with("bg-")
+            // Kept to `agy`: other harnesses take a bare prompt, and
+            // `codex update the readme` is one.
+            || (*harness == Harness::Antigravity && ANTIGRAVITY_TOOLS.contains(sub))
     });
     (!serving).then_some((*harness, rest))
 }
 
 /// Each harness by the name of the program that runs it.
-const HARNESSES: [(&str, Harness); 13] = [
+const HARNESSES: [(&str, Harness); 14] = [
     ("claude", Harness::Claude),
     ("codex", Harness::Codex),
     ("opencode", Harness::OpenCode),
@@ -123,6 +126,24 @@ const HARNESSES: [(&str, Harness); 13] = [
     ("qwen", Harness::Qwen),
     ("crush", Harness::Crush),
     ("droid", Harness::Droid),
+    ("agy", Harness::Antigravity),
+];
+
+/// `agy`'s subcommands that manage it rather than start a session.
+const ANTIGRAVITY_TOOLS: [&str; 13] = [
+    "agent",
+    "agents",
+    "changelog",
+    "conversations",
+    "help",
+    "install",
+    "mic-serve",
+    "models",
+    "plugin",
+    "plugins",
+    "remote-control",
+    "update",
+    "usage",
 ];
 
 /// A program's name without its directory or extension: `codex` for
@@ -503,11 +524,11 @@ pub fn hook_notify_kind(event: &str, notification_type: Option<&str>, message: O
 
 /// The harness an agent started without a role runs: Claude Code unless
 /// asked for another, which must be one Mirador knows how to start plain —
-/// Codex, Pi or OpenCode. A role names its own.
+/// Codex, Pi, OpenCode or Antigravity. A role names its own.
 pub fn plain_harness(harness: Option<Harness>) -> Result<Harness, String> {
     match harness.unwrap_or(Harness::Claude) {
-        h @ (Harness::Claude | Harness::Codex | Harness::Pi | Harness::OpenCode) => Ok(h),
-        h => Err(format!("an agent without a role is Claude Code, Codex, Pi or OpenCode, not {}", h.label())),
+        h @ (Harness::Claude | Harness::Codex | Harness::Pi | Harness::OpenCode | Harness::Antigravity) => Ok(h),
+        h => Err(format!("an agent without a role is Claude Code, Codex, Pi, OpenCode or Antigravity, not {}", h.label())),
     }
 }
 
@@ -550,8 +571,11 @@ pub fn refuse_plain_on_remote(plain: Harness) -> Result<(), String> {
 /// The task is the first message: an argument of its own for Claude Code
 /// and Codex; for Pi too, after `--`, the end of its options, so a task
 /// starting with `-` is not read as one; and `--prompt` for OpenCode,
-/// whose TUI takes no message otherwise. Pi and OpenCode start
-/// only plain: a role cannot name them yet (`roles::problem_of`).
+/// whose TUI takes no message otherwise; and `-i` for agy, which runs it
+/// and stays interactive.
+///
+/// An Antigravity role's prompt is in [`AGY_PROMPT`], put before `agy`:
+/// agy takes no prompt on its command line.
 ///
 /// `session` is the conversation a Pi or an OpenCode works in, an id
 /// Mirador picks ([`new_session`]) so that it can resume it later
@@ -582,11 +606,17 @@ pub fn launch_command(
         let prompt = prompt.map(str::trim).filter(|p| !p.is_empty());
         line.push_str(&format!("OPENCODE_CONFIG_CONTENT={} ", quote(&opencode_config(role, prompt, prompt_file))));
     }
+    // agy has no flag for a prompt: its SessionStart hook reads the file
+    // this names (`mira agy-hook`) and gives it to agy as a system message.
+    if let (Harness::Antigravity, Some(_), Some(file)) = (harness, role, prompt_file) {
+        line.push_str(&format!("{AGY_PROMPT}={} ", quote(&file.to_string_lossy())));
+    }
     line.push_str(match harness {
         Harness::Codex => "codex",
         Harness::Pi => "pi",
         Harness::OpenCode if role.is_some() => "opencode --standalone",
         Harness::OpenCode => "opencode",
+        Harness::Antigravity => "agy",
         _ => "claude",
     });
     let arg = |line: &mut String, flag: &str, value: &str| {
@@ -622,6 +652,8 @@ pub fn launch_command(
                 }
                 arg(&mut line, "--name", &role.name);
             }
+            // Its model and effort only: its prompt is in the environment.
+            Harness::Antigravity => {}
             Harness::Codex => {
                 arg(&mut line, "--profile", role.profile.as_deref().unwrap_or(""));
                 // The file alone is enough: a resume passes the one the
@@ -680,6 +712,8 @@ pub fn launch_command(
     }
     let message = match harness {
         Harness::OpenCode => "--prompt",
+        // `-i` runs it, then stays interactive.
+        Harness::Antigravity => "-i",
         Harness::Pi => "--",
         _ => "",
     };
@@ -919,21 +953,24 @@ pub fn session_of(harness: Harness, id: &str) -> Option<String> {
 }
 
 /// The harness a hook event comes from, by its program's name: one whose
-/// events Mirador takes — Claude Code (`mira claude-hook`), and Codex, Pi
-/// or OpenCode (`mira agent-hook`).
+/// events Mirador takes — Claude Code (`mira claude-hook`), and Codex, Pi,
+/// OpenCode or Antigravity (`mira agent-hook`, `mira agy-hook`).
 pub fn hook_harness(agent: &str) -> Option<Harness> {
-    harness_named(agent).filter(|h| matches!(h, Harness::Claude | Harness::Codex | Harness::Pi | Harness::OpenCode))
+    harness_named(agent).filter(|h| {
+        matches!(h, Harness::Claude | Harness::Codex | Harness::Pi | Harness::OpenCode | Harness::Antigravity)
+    })
 }
 
 /// The `agent_session` value a hook of `harness` records for its session
 /// `id`: Claude Code's [`session_record`], `codex:<thread>`, `pi:<id>`,
-/// `opencode:<id>`. None for an id that is not one: it is typed into a
-/// shell on restore.
+/// `opencode:<id>`, `antigravity:<id>`. None for an id that is not one:
+/// it is typed into a shell on restore.
 pub fn hook_record(harness: Harness, id: &str, job: Option<&str>) -> Option<String> {
     match harness {
         Harness::Claude => session_record(id, job),
         Harness::Codex => crate::codex_trail::thread_id(id).map(|thread| format!("codex:{thread}")),
         Harness::Pi | Harness::OpenCode if is_safe_id(id) => session_of(harness, id),
+        Harness::Antigravity if is_safe_id(id) => Some(format!("antigravity:{id}")),
         _ => None,
     }
 }
@@ -946,14 +983,15 @@ pub fn hook_fits(harness: Harness, running: Option<Harness>) -> bool {
     harness == Harness::Claude || running == Some(harness)
 }
 
-/// The harness an `agent_session` record resumes: Codex, Pi or OpenCode by
-/// its prefix, Claude Code for any other (`claude-fg:`, `claude-bg:`, an
+/// The harness an `agent_session` record resumes: Codex, Pi, OpenCode or
+/// Antigravity by its prefix, Claude Code for any other (`claude-fg:`, `claude-bg:`, an
 /// older `claude:`).
 pub fn session_harness(agent_session: &str) -> Harness {
     match agent_session.split_once(':').map(|(agent, _)| agent) {
         Some("codex") => Harness::Codex,
         Some("pi") => Harness::Pi,
         Some("opencode") => Harness::OpenCode,
+        Some("antigravity") => Harness::Antigravity,
         _ => Harness::Claude,
     }
 }
@@ -996,6 +1034,9 @@ pub fn restore_command(agent_session: &str, flags: ResumeFlags) -> Option<String
         "claude-fg" => Some(format!("claude --resume {id}{}", claude_flags(flags))),
         "claude-bg" => Some(format!("claude attach {id}")),
         "codex" => crate::checkpoints::resume_line("codex", "resume", id, flags.launch.unwrap_or("codex")),
+        // Learned from its hook, as a Codex's thread is: agy cannot be
+        // started on an id of ours.
+        "antigravity" => agy_resume_line(id, flags.launch.unwrap_or("agy")),
         // Started on an id Mirador chose, which each continues when given
         // it again: the launch line, the same id at its end.
         "pi" => Some(format!("{} --session-id {id}", flags.launch.unwrap_or("pi"))),
@@ -1080,7 +1121,7 @@ pub fn claude_job_gone(transcript: Option<&std::path::Path>, job: &str) -> bool 
 /// Decides how a saved pane is restored, given its saved `command`, whether
 /// it is remote, its `agent_session`, its role's `flags` (see
 /// [`restore_command`]), what to say first when the harness has lost the
-/// conversation of a `codex:`, `claude-fg:` or `claude-bg:` record (None
+/// conversation of a `codex:`, `antigravity:`, `claude-fg:` or `claude-bg:` record (None
 /// while it keeps it, or cannot tell; [`conversation_gone`] as the pane's
 /// shell says it), and [`AUTO_RESUME`] (parameters so neither the real
 /// config directories nor the platform decide what tests see).
@@ -1100,6 +1141,7 @@ pub fn restore_pane(
         !c.starts_with("claude --resume ")
             && !c.starts_with("claude attach ")
             && !c.starts_with("codex resume ")
+            && !c.starts_with("agy --conversation ")
             && !says_conversation_gone(c)
             && !resumes_by_id(c)
     });
@@ -1116,6 +1158,7 @@ pub fn restore_pane(
     // or an OpenCode's start on their id needs no such thing.
     let input = restore_command(session, flags).map(|resume| match (gone_notice, session.split_once(':')) {
         (Some(notice), Some(("codex", _))) => format!("{notice}{}", flags.launch.unwrap_or("codex")),
+        (Some(notice), Some(("antigravity", _))) => format!("{notice}{}", flags.launch.unwrap_or("agy")),
         (Some(notice), Some(("claude-fg" | "claude-bg", _))) => format!("{notice}claude{}", claude_flags(flags)),
         _ => resume,
     });
@@ -1140,7 +1183,7 @@ pub fn restore_pane(
 fn says_conversation_gone(command: &str) -> bool {
     command.strip_prefix("echo ").is_some_and(|rest| {
         let rest = rest.trim_start_matches('\'');
-        [Harness::Claude, Harness::Codex].into_iter().any(|h| rest.starts_with(&conversation_gone(h)))
+        [Harness::Claude, Harness::Codex, Harness::Antigravity].into_iter().any(|h| rest.starts_with(&conversation_gone(h)))
     })
 }
 
@@ -1153,6 +1196,26 @@ fn resumes_by_id(command: &str) -> bool {
     (command.starts_with("pi ") && command.contains(" --session-id "))
         || ((command.starts_with("opencode ") || command.starts_with("OPENCODE_CONFIG_CONTENT="))
             && command.contains(" --session "))
+}
+
+/// The variable naming an Antigravity role's prompt file, which `mira
+/// agy-hook` reads at the session's start.
+pub const AGY_PROMPT: &str = "MIRA_AGY_PROMPT";
+
+/// `launch`, a line starting agy fresh, made to resume the conversation
+/// `id`: `--conversation <id>` after `agy`, its flags kept. The
+/// [`AGY_PROMPT`] put before it is dropped: the prompt was given at the
+/// conversation's start and stays in it, and given again it would be
+/// added again. None when `launch` does not start agy. `id` is checked by
+/// the caller.
+pub(crate) fn agy_resume_line(id: &str, launch: &str) -> Option<String> {
+    let at = match launch.strip_prefix(AGY_PROMPT).filter(|rest| rest.starts_with('=')) {
+        // Mirador's own prompt file, under its data directory: no
+        // ` agy` in its path.
+        Some(_) => launch.find(" agy")? + 1,
+        None => 0,
+    };
+    crate::checkpoints::resume_line("agy", "--conversation", id, &launch[at..])
 }
 
 /// The job id from a `CLAUDE_JOB_DIR` (`…/jobs/<job>`).
@@ -1306,11 +1369,20 @@ mod tests {
         assert_eq!(harness("python3.12 -m aider --model sonnet"), Some(Harness::Aider));
         assert_eq!(harness("cursor-agent"), Some(Harness::CursorAgent));
         assert_eq!(harness("C:\\Users\\u\\bin\\codex.exe"), Some(Harness::Codex));
+        assert_eq!(harness("agy"), Some(Harness::Antigravity));
+        assert_eq!(harness("/Users/u/.local/bin/agy -p fix the build --model gemini-3-pro"), Some(Harness::Antigravity));
+        assert_eq!(harness("C:\\Users\\u\\.local\\bin\\agy.exe"), Some(Harness::Antigravity));
+        assert_eq!(harness("codex update the readme"), Some(Harness::Codex));
         // Serving something else, not working on anything.
         assert_eq!(harness("codex mcp-server"), None);
         assert_eq!(harness("codex app-server"), None);
         assert_eq!(harness("opencode serve"), None);
         assert_eq!(harness("claude mcp serve"), None);
+        assert_eq!(harness("agy acp"), None);
+        assert_eq!(harness("agy usage"), None);
+        assert_eq!(harness("agy remote-control start"), None);
+        assert_eq!(harness("agy mcp list"), None);
+        assert_eq!(harness("/Users/u/.local/bin/agy models"), None);
         // Not an agent, or an agent's name as an argument.
         assert_eq!(harness("node /x/vite.js"), None);
         assert_eq!(harness("vim codex"), None);
@@ -1450,6 +1522,7 @@ mod tests {
     fn a_hook_records_its_harness_s_session_and_only_in_its_harness_s_pane() {
         use Harness::*;
         assert_eq!(["claude", "codex", "pi", "opencode"].map(hook_harness), [Some(Claude), Some(Codex), Some(Pi), Some(OpenCode)]);
+        assert_eq!(["agy", "antigravity"].map(hook_harness), [Some(Antigravity), Some(Antigravity)]);
         assert_eq!((hook_harness("gemini"), hook_harness("aider"), hook_harness("")), (None, None, None), "no hooks of theirs");
 
         assert_eq!(hook_record(Claude, "s1", None).as_deref(), Some("claude-fg:s1"));
@@ -1458,14 +1531,15 @@ mod tests {
         assert_eq!(hook_record(Codex, "s1", None), None, "a thread is a UUID");
         assert_eq!(hook_record(Pi, "a1-b2", None).as_deref(), Some("pi:a1-b2"));
         assert_eq!(hook_record(OpenCode, "ses_a1", None).as_deref(), Some("opencode:ses_a1"));
+        assert_eq!(hook_record(Antigravity, "ec33ebf9-0cba", None).as_deref(), Some("antigravity:ec33ebf9-0cba"));
         // Every record is typed into a shell on restore.
         for id in ["a1; rm -rf ~", "$(x)", "", "a b"] {
-            assert_eq!([Pi, OpenCode, Codex].map(|h| hook_record(h, id, None)), [None, None, None], "{id:?}");
+            assert_eq!([Pi, OpenCode, Codex, Antigravity].map(|h| hook_record(h, id, None)), [None, None, None, None], "{id:?}");
         }
         assert_eq!(hook_record(Gemini, "a1", None), None);
 
         assert!(hook_fits(Claude, None) && hook_fits(Claude, Some(Codex)), "Claude Code's hooks mark the pane");
-        for h in [Codex, Pi, OpenCode] {
+        for h in [Codex, Pi, OpenCode, Antigravity] {
             assert!(hook_fits(h, Some(h)), "{h:?}");
             assert!(!hook_fits(h, None) && !hook_fits(h, Some(Claude)), "{h:?}");
         }
@@ -1617,6 +1691,91 @@ mod tests {
         for saved in [fresh.clone(), format!("{cmd_notice}{launch}")] {
             assert_eq!(restore_pane(Some(&saved), false, None, flags, None, false), Restored::default(), "{saved}");
         }
+    }
+
+    #[test]
+    fn restores_an_antigravity_pane_in_its_conversation() {
+        let id = "ec33ebf9-0cba-4100-8142-c61503f6c587";
+        let record = format!("antigravity:{id}");
+        assert_eq!(session_harness(&record), Harness::Antigravity);
+        assert_eq!(restore_command(&record, ResumeFlags::default()), Some(format!("agy --conversation {id}")));
+        let launch = "agy --model 'x'";
+        let flags = ResumeFlags { launch: Some(launch), ..Default::default() };
+        let resume = format!("agy --conversation {id} --model 'x'");
+        assert_eq!(restore_command(&record, flags), Some(resume.clone()));
+        assert_eq!(restore_command("antigravity:$(id)", flags), None);
+        assert_eq!(launch_command(None, Harness::Antigravity, None, None, None, None, None, None, None, |s| s.to_string()), "agy");
+
+        // Typed in on unix, offered on a keypress on Windows.
+        assert_eq!(restore_pane(None, false, Some(&record), flags, None, true), Restored { command: None, startup_input: Some(resume.clone()) });
+        assert_eq!(restore_pane(None, false, Some(&record), flags, None, false), Restored { command: Some(resume.clone()), startup_input: None });
+        // Saved back as a command pane: derived again, never kept.
+        assert_eq!(restore_pane(Some(&resume), false, None, flags, None, false), Restored::default());
+
+        // Lost: a fresh agy on the same flags, saying so.
+        let notice = "echo 'The previous Antigravity conversation was not found, starting a new one.'; ";
+        let fresh = format!("{notice}{launch}");
+        assert_eq!(restore_pane(None, false, Some(&record), flags, Some(notice), true).startup_input, Some(fresh.clone()));
+        assert_eq!(
+            restore_pane(None, false, Some(&record), ResumeFlags::default(), Some(notice), true).startup_input,
+            Some(format!("{notice}agy"))
+        );
+        assert_eq!(restore_pane(Some(&fresh), false, None, flags, None, false), Restored::default());
+    }
+
+    /// Plain, agy gets its task as `-i`, which runs it and stays
+    /// interactive. A role adds its model and effort, and its prompt file
+    /// in the environment, for our SessionStart hook to read.
+    #[test]
+    fn starts_agy_plain_and_from_a_role() {
+        let q = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
+        assert_eq!(plain_harness(Some(Harness::Antigravity)), Ok(Harness::Antigravity));
+        assert_eq!(launch_command(None, Harness::Antigravity, None, None, None, Some("-v fix it's"), None, None, None, q), r"agy -i '-v fix it'\''s'");
+        assert_eq!(launch_command(None, Harness::Antigravity, None, None, None, None, None, None, None, q), "agy");
+
+        let role = AgentRole {
+            name: "scout".into(),
+            harness: Harness::Antigravity,
+            model: Some("gemini-4-hydrogen-high".into()),
+            effort: Some("high".into()),
+            ..Default::default()
+        };
+        let file = std::env::temp_dir().join("prompts/scout.md");
+        let settings = std::env::temp_dir().join("s.json");
+        let line = launch_command(Some(&role), Harness::Claude, Some("You scout."), Some(&file), Some(&settings), Some("go"), None, None, None, q);
+        assert_eq!(
+            line,
+            format!("{AGY_PROMPT}={} agy --model 'gemini-4-hydrogen-high' --effort 'high' -i 'go'", q(&file.to_string_lossy()))
+        );
+        // No prompt file, no variable: the prompt is never put inline.
+        let bare = launch_command(Some(&role), Harness::Claude, Some("You scout."), None, None, None, None, None, None, q);
+        assert_eq!(bare, "agy --model 'gemini-4-hydrogen-high' --effort 'high'");
+    }
+
+    /// A role's agy resumes on its flags, without its prompt's variable:
+    /// the prompt is already in the conversation.
+    #[test]
+    fn restores_an_antigravity_role_on_its_flags_without_its_prompt() {
+        let q = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
+        let id = "ec33ebf9-0cba-4100-8142-c61503f6c587";
+        let record = format!("antigravity:{id}");
+        let role = AgentRole { name: "scout".into(), harness: Harness::Antigravity, model: Some("m".into()), ..Default::default() };
+        let file = std::env::temp_dir().join("Mirador data/prompts/scout.md");
+        let launch = launch_command(Some(&role), Harness::Claude, None, Some(&file), None, None, None, None, None, q);
+        let env = format!("{AGY_PROMPT}={} ", q(&file.to_string_lossy()));
+        assert_eq!(launch, format!("{env}agy --model 'm'"));
+        let flags = ResumeFlags { launch: Some(&launch), ..Default::default() };
+        let resume = format!("agy --conversation {id} --model 'm'");
+        assert_eq!(restore_command(&record, flags), Some(resume.clone()));
+        assert_eq!(restore_pane(None, false, Some(&record), flags, None, true).startup_input, Some(resume.clone()));
+        // Saved back as a command pane by Windows: derived again, not kept.
+        assert_eq!(restore_pane(Some(&resume), false, None, flags, None, false), Restored::default());
+        // A lost conversation starts fresh, which needs the prompt again.
+        let notice = "echo 'The previous Antigravity conversation was not found, starting a new one.'; ";
+        assert_eq!(restore_pane(None, false, Some(&record), flags, Some(notice), true).startup_input, Some(format!("{notice}{launch}")));
+        // Not agy's line: nothing to resume with.
+        assert_eq!(agy_resume_line(id, &format!("{AGY_PROMPT}='x' claude")), None);
+        assert_eq!(agy_resume_line(id, "agyx"), None);
     }
 
     #[test]
@@ -1904,7 +2063,7 @@ mod tests {
         let q = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
         assert_eq!(plain_harness(None), Ok(Harness::Claude));
         assert_eq!(plain_harness(Some(Harness::Codex)), Ok(Harness::Codex));
-        assert!(plain_harness(Some(Harness::Gemini)).unwrap_err().contains("Claude Code, Codex, Pi or OpenCode"));
+        assert!(plain_harness(Some(Harness::Gemini)).unwrap_err().contains("Claude Code, Codex, Pi, OpenCode or Antigravity"));
         assert_eq!(launch_command(None, Harness::Codex, None, None, None, Some("go"), None, None, None, q), "codex 'go'");
         // It may reach the app as a Codex role may.
         let socket = Some((":read-only", std::path::Path::new("/tmp/mira.sock")));

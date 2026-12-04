@@ -201,7 +201,7 @@ pub fn run() {
         let resumes = m.agent_session.as_deref().map_or(cmux_protocol::Harness::Claude, cmux_core::agents::session_harness);
         let codex = resumes == cmux_protocol::Harness::Codex;
         // Its own launch line for a harness that keeps nothing of it in a
-        // conversation: Codex, Pi, OpenCode.
+        // conversation: Codex, Pi, OpenCode, Antigravity.
         let relaunched = resumes != cmux_protocol::Harness::Claude;
         if let Some(r) = role.as_ref().filter(|r| !relaunched && r.harness != resumes) {
             other_harness.insert(id.clone(), r.harness);
@@ -266,6 +266,10 @@ pub fn run() {
             Some(("codex", thread)) => cmux_core::codex_integration::codex_dir()
                 .is_some_and(|home| cmux_core::codex_trail::thread_gone(&home, thread))
                 .then_some(cmux_protocol::Harness::Codex),
+            // agy keeps a conversation as `<id>.db` under ~/.gemini.
+            Some(("antigravity", id)) => cmux_core::config::home_dir()
+                .is_some_and(|home| cmux_core::antigravity_integration::conversation_gone(std::path::Path::new(&home), id))
+                .then_some(cmux_protocol::Harness::Antigravity),
             Some(("claude-fg", session)) => {
                 cmux_core::agents::claude_session_gone(m.agent_transcript.as_deref(), session).then_some(cmux_protocol::Harness::Claude)
             }

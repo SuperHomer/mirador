@@ -241,14 +241,15 @@ impl PaneMeta {
     }
 
     /// What it runs. A `codex:` session is a Codex's, a `pi:` or an
-    /// `opencode:` one a Pi's or an OpenCode's; otherwise the
+    /// `opencode:` one a Pi's or an OpenCode's, an `antigravity:` one an
+    /// agy's; otherwise the
     /// session, role and launch mark are Claude Code's, so an agent known
     /// only by them is a Claude Code one.
     pub fn harness(&self) -> Option<cmux_protocol::Harness> {
         use cmux_protocol::Harness;
         self.agent_harness.or_else(|| match self.agent_session.as_deref().map(crate::agents::session_harness) {
             // Its record says: a Codex's thread, a Pi's or an OpenCode's id.
-            Some(h @ (Harness::Codex | Harness::Pi | Harness::OpenCode)) => Some(h),
+            Some(h @ (Harness::Codex | Harness::Pi | Harness::OpenCode | Harness::Antigravity)) => Some(h),
             _ => self.claude_marked().then_some(Harness::Claude),
         })
     }
@@ -416,7 +417,9 @@ impl PaneMeta {
         match self.harness() {
             Some(cmux_protocol::Harness::Claude) => self.agent_transcript.is_some(),
             Some(cmux_protocol::Harness::Codex) => rollout_known,
-            Some(cmux_protocol::Harness::Pi | cmux_protocol::Harness::OpenCode) => self.reported_summary().is_some(),
+            Some(
+                cmux_protocol::Harness::Pi | cmux_protocol::Harness::OpenCode | cmux_protocol::Harness::Antigravity,
+            ) => self.reported_summary().is_some(),
             _ => false,
         }
     }
