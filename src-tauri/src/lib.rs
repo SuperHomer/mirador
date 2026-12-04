@@ -259,7 +259,8 @@ pub fn run() {
         // `thread_gone` tells only of a home Codex has written sessions in.
         // A Claude Code session whose transcript, as its hooks reported it,
         // is no longer there is lost the same way; with none reported, it
-        // resumes as it always did.
+        // resumes as it always did. A daemon job whose directory is gone
+        // from that config's jobs/ is lost the same way.
         let record = m.agent_session.as_deref().and_then(|s| s.split_once(':'));
         let gone = match record {
             Some(("codex", thread)) => cmux_core::codex_integration::codex_dir()
@@ -268,10 +269,16 @@ pub fn run() {
             Some(("claude-fg", session)) => {
                 cmux_core::agents::claude_session_gone(m.agent_transcript.as_deref(), session).then_some(cmux_protocol::Harness::Claude)
             }
+            Some(("claude-bg", job)) => {
+                cmux_core::agents::claude_job_gone(m.agent_transcript.as_deref(), job).then_some(cmux_protocol::Harness::Claude)
+            }
             _ => None,
         };
-        if gone == Some(cmux_protocol::Harness::Claude) {
-            // The new session's hook reports its own.
+        if gone.is_some() && matches!(record, Some(("claude-fg", _))) {
+            // The new session's hook reports its own. A lost daemon job's
+            // is kept: its file still exists, the new hook replaces it, and
+            // without it a quit before that hook would leave the next
+            // launch unable to tell the job is gone, back to attaching.
             m.agent_transcript = None;
         }
         let gone_notice = gone.map(|h| cmux_core::pty::shell::say_first(&cmux_core::agents::conversation_gone(h)));
