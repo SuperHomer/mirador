@@ -4,6 +4,7 @@ import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { FitAddon } from "@xterm/addon-fit";
 import type { WebglAddon } from "@xterm/addon-webgl";
 import { SerializeAddon } from "@xterm/addon-serialize";
+import { SearchAddon } from "@xterm/addon-search";
 import { createTerminal, attachRenderer, applyConfig } from "./xtermFactory";
 import { listenForImagePaste } from "./pasteImage";
 import {
@@ -170,8 +171,10 @@ export const TerminalPane = memo(function TerminalPane({
     term.loadAddon(serialize);
     const fit = new FitAddon();
     term.loadAddon(fit);
+    const search = new SearchAddon();
+    term.loadAddon(search);
     term.open(container);
-    registerTerminal(paneId, term, serialize, fit, container, visibleRef.current);
+    registerTerminal(paneId, term, serialize, fit, search, container, visibleRef.current);
     const stopImagePaste = listenForImagePaste(term, paneId);
     // The renderer is the visibility effect's job.
     fit.fit();

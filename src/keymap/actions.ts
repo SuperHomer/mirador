@@ -266,11 +266,30 @@ export const actions: ActionDef[] = [
     title: "Pane: Paste",
     group: "pane",
     run: () => {
+      // Not into the PTY while the find bar has the keyboard; plain
+      // Ctrl+V (Cmd+V) pastes into its field natively.
+      if (document.activeElement?.closest(".find-bar")) return;
       const pane = focusedPane();
       const term =
         terminalWithFocus() ?? (pane ? getTerminal(pane) : undefined);
       if (!term) return;
       void pasteFromClipboard(term, paneWithFocus() ?? pane);
+    },
+  },
+  {
+    id: "find",
+    title: "Pane: Find…",
+    group: "pane",
+    run: () => {
+      // Asked again from the bar's own field, the pane it searches; else
+      // the pane actions act on: on the wall the tile's terminal with
+      // focus, elsewhere the focused pane, since a Settings or diff pane
+      // leaves the last terminal holding DOM focus.
+      const ui = useUiStore.getState();
+      const fromBar = !!document.activeElement?.closest(".find-bar");
+      const pane = (fromBar ? ui.findPane : null) ?? actionPane();
+      // Only terminals for now: on any other pane, nothing.
+      if (pane && getTerminal(pane)) ui.openFind(pane);
     },
   },
   {
