@@ -38,6 +38,10 @@ pub struct Config {
     pub wezterm_scheme: Option<String>,
     pub font_family: Option<String>,
     pub font_size: Option<f32>,
+    /// The size of the whole window, as a browser's page zoom: 1 is the
+    /// standard size, kept to [`zoom::UI_SCALE_MIN`]..=[`zoom::UI_SCALE_MAX`].
+    /// The terminals' own zoom (`font_size`) applies on top of it.
+    pub ui_scale: Option<f64>,
     pub scrollback: Option<u32>,
     /// macOS only: send Option+key as Meta (ESC-prefixed) instead of letting
     /// it type the character it produces. Off by default — on Swiss, German,
@@ -638,6 +642,11 @@ pub fn resolve(cfg: &Config) -> ResolvedConfig {
             .or(imported.font_size)
             .unwrap_or(13.0)
             .clamp(zoom::FONT_SIZE_MIN, zoom::FONT_SIZE_MAX),
+        // A scale of 0, below or NaN is no size at all: the standard one.
+        ui_scale: cfg
+            .ui_scale
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .map_or(1.0, |s| s.clamp(zoom::UI_SCALE_MIN, zoom::UI_SCALE_MAX)),
         scrollback: cfg.scrollback.unwrap_or(10_000),
         mac_option_is_meta: cfg.mac_option_is_meta.unwrap_or(false),
         colors,
@@ -1288,6 +1297,17 @@ mod tests {
         assert_eq!(size(r#"{ "fontSize": 73 }"#), 72.0);
         assert_eq!(size(r#"{ "fontSize": 2 }"#), 6.0);
         assert_eq!(size(r#"{ "fontSize": 12.5 }"#), 12.5);
+    }
+
+    #[test]
+    fn ui_scale_is_1_unless_set_and_kept_to_its_range() {
+        let scale = |json: &str| resolve(&serde_json::from_str(json).unwrap()).ui_scale;
+        assert_eq!(scale("{}"), 1.0);
+        assert_eq!(scale(r#"{ "uiScale": 1.25 }"#), 1.25);
+        assert_eq!(scale(r#"{ "uiScale": 3 }"#), 1.5);
+        assert_eq!(scale(r#"{ "uiScale": 0.5 }"#), 0.75);
+        assert_eq!(scale(r#"{ "uiScale": 0 }"#), 1.0);
+        assert_eq!(scale(r#"{ "uiScale": -2 }"#), 1.0);
     }
 
     #[test]

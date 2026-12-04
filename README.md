@@ -457,6 +457,15 @@ board) removes it again. A program in the terminal that reads the mouse,
 such as tmux or vim with the mouse on, gets Ctrl + wheel itself; the keys
 still zoom there. On the board, Ctrl + wheel zooms the board, as before.
 
+`uiScale` sets the size of the whole window — sidebar, panes and
+terminals alike — as a browser's page zoom does. `1` is the standard
+size; it takes 0.75–1.5, and terminal zoom still works on top of it. A
+browser pane's page keeps its own size.
+
+```json
+{ "uiScale": 1.25 }
+```
+
 On macOS, Option types the character your layout puts there — `[ ] { } |`
 on Swiss, German, French and other non-US layouts — rather than acting as
 Meta. If you'd rather have readline's Alt+B / Alt+F word motions and don't

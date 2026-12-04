@@ -447,6 +447,12 @@ pub fn run() {
             cmux_core::pty::shell::warm_interactive_path();
             intel::spawn(app.handle().clone());
             config_watch::spawn(app.handle().clone());
+            // The window from tauri.conf.json exists by now; at 1 it is
+            // already the size it is drawn at.
+            let ui_scale = app.state::<AppState>().config.lock().unwrap().ui_scale;
+            if ui_scale != 1.0 {
+                config_watch::apply_ui_scale(app.handle(), ui_scale);
+            }
             spawn_session_saver(app.handle().clone());
             commands::spawn_emit_coalescer(app.handle().clone());
             server::spawn(app.handle().clone());

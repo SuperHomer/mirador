@@ -852,6 +852,9 @@ export interface UiColors {
 export interface ResolvedConfig {
   fontFamily: string;
   fontSize: number;
+  /** The size of the whole window, 1 being the standard size: the host
+   *  webview's zoom. A logical pixel is `uiScale` of its CSS pixels. */
+  uiScale: number;
   scrollback: number;
   macOptionIsMeta: boolean;
   colors: ResolvedColors;
@@ -1257,6 +1260,8 @@ export type SettingKind =
   | { kind: "choice"; options: ChoiceOption[] }
   | { kind: "bool" }
   | { kind: "number"; min: number; max: number }
+  /** A number set by dragging, between the words `low` and `high`. */
+  | { kind: "slider"; min: number; max: number; step: number; low: string; high: string }
   | { kind: "text" }
   | { kind: "readOnly" };
 

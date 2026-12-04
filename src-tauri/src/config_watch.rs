@@ -64,7 +64,7 @@ pub fn spawn(handle: tauri::AppHandle) {
 /// announce the older config after the zoom, until the next pass.
 pub fn reload(handle: &tauri::AppHandle) -> Result<ResolvedConfig, String> {
     let state = handle.state::<AppState>();
-    let (resolved, pages_changed, keys_changed) = {
+    let (resolved, pages_changed, keys_changed, scale_changed) = {
         let mut current = state.config.lock().unwrap();
         let (cfg, err) = cmux_core::config::load();
         if let Some(err) = err {
@@ -73,14 +73,19 @@ pub fn reload(handle: &tauri::AppHandle) -> Result<ResolvedConfig, String> {
         let resolved = cmux_core::config::resolve(&cfg);
         let mut pages_changed = false;
         let mut keys_changed = false;
+        let mut scale_changed = false;
         if *current != resolved {
             pages_changed = current.agents_per_tab != resolved.agents_per_tab;
             keys_changed = current.keybindings != resolved.keybindings;
+            scale_changed = current.ui_scale != resolved.ui_scale;
             *current = resolved.clone();
             let _ = handle.emit("config-changed", resolved.clone());
         }
-        (resolved, pages_changed, keys_changed)
+        (resolved, pages_changed, keys_changed, scale_changed)
     };
+    if scale_changed {
+        apply_ui_scale(handle, resolved.ui_scale);
+    }
     // The wall's pages are in the snapshot, cut to agentsPerTab. After the
     // lock: building the snapshot reads the config.
     if pages_changed {
@@ -94,4 +99,16 @@ pub fn reload(handle: &tauri::AppHandle) -> Result<ResolvedConfig, String> {
         }
     }
     Ok(resolved)
+}
+
+/// Draws the whole host window at `scale` (`uiScale`), as a browser's
+/// page zoom does: WKWebView's pageZoom on macOS, WebView2's ZoomFactor on
+/// Windows. Only the host webview: a browser pane's page keeps its own
+/// size, as it would in a browser beside the app.
+pub fn apply_ui_scale(handle: &tauri::AppHandle, scale: f64) {
+    if let Some(host) = handle.get_webview("main") {
+        if let Err(e) = host.set_zoom(scale) {
+            eprintln!("mirador: could not set the window's size to {scale}: {e}");
+        }
+    }
 }

@@ -248,6 +248,8 @@ function Control({
           onChange={(e) => write(e.target.checked)}
         />
       );
+    case "slider":
+      return <Slider row={row} kind={kind} set={set} writeText={writeText} />;
     case "number":
     case "text":
       return <Field row={row} set={set} writeText={writeText} />;
@@ -260,6 +262,56 @@ function Control({
         <span className="settings-default">default: {row.default}</span>
       );
   }
+}
+
+/** A number dragged between two words, as macOS's Dock size is. Written
+ *  when the pointer lets go or a key comes up, not on each step of the
+ *  drag: the setting may zoom the window under the pointer, which would
+ *  fight the drag, and each write rewrites mirador.json. Unset, it shows
+ *  the default, muted. */
+function Slider({
+  row,
+  kind: { min, max, step, low, high },
+  set,
+  writeText,
+}: {
+  row: SettingRow;
+  kind: Extract<SettingRow["kind"], { kind: "slider" }>;
+  set: boolean;
+  writeText: (text: string) => void;
+}) {
+  const initial = String(set ? row.value : row.default);
+  const [draft, setDraft] = useState(initial);
+  useEffect(() => setDraft(initial), [initial]);
+  // Read at the release, which may come before React has the last move.
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+
+  const commit = () => {
+    if (Number(draftRef.current) !== Number(initial)) writeText(draftRef.current);
+  };
+
+  return (
+    <span className="settings-slider">
+      <span className="settings-slider-end">{low}</span>
+      <input
+        type="range"
+        className={set ? undefined : "unset"}
+        min={min}
+        max={max}
+        step={step}
+        value={draft}
+        onChange={(e) => {
+          draftRef.current = e.target.value;
+          setDraft(e.target.value);
+        }}
+        // On the window: a drag may end with the pointer off the slider.
+        onPointerDown={() => window.addEventListener("pointerup", commit, { once: true })}
+        onKeyUp={commit}
+      />
+      <span className="settings-slider-end">{high}</span>
+    </span>
+  );
 }
 
 /** A number or text input, written on Enter or blur rather than on each

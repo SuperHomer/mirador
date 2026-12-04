@@ -8,7 +8,7 @@ use std::path::Path;
 use cmux_protocol::{ChoiceOption, SettingKind, SettingRow};
 use serde_json::{json, Value};
 
-use super::zoom::{FONT_SIZE_MAX, FONT_SIZE_MIN};
+use super::zoom::{FONT_SIZE_MAX, FONT_SIZE_MIN, UI_SCALE_MAX, UI_SCALE_MIN};
 use super::{config_path, default_font_family, Computer, Config, FOCUS_RAIL_WIDTH, SIDEBAR_WIDTH, SIDEBAR_WIDTH_DEFAULT};
 use crate::pty::conpty;
 
@@ -95,7 +95,7 @@ fn conpty_view_options(mut options: Vec<ChoiceOption>, value: Option<&Value>, pa
 
 /// Every key of [`Config`], in the order the Settings pane shows them.
 pub fn settings() -> Vec<Setting> {
-    use SettingKind::{Bool, Number, ReadOnly, Text};
+    use SettingKind::{Bool, Number, ReadOnly, Slider, Text};
     let shell = if cfg!(windows) { "PowerShell 7, Windows PowerShell or cmd.exe" } else { "$SHELL" };
     vec![
         setting("themeSource", "Appearance", choice(&theme_sources()), "auto",
@@ -105,6 +105,8 @@ pub fn settings() -> Vec<Setting> {
         setting("fontFamily", "Appearance", Text, default_font_family(), "The terminal font, as a CSS font list."),
         setting("fontSize", "Appearance", Number { min: f64::from(FONT_SIZE_MIN), max: f64::from(FONT_SIZE_MAX) }, "13",
             "The terminal font size, in points. Zooming the terminals (View: Zoom Terminals In / Out, or Ctrl + wheel over one) sets it; resetting their zoom clears it."),
+        setting("uiScale", "Appearance", Slider { min: UI_SCALE_MIN, max: UI_SCALE_MAX, step: 0.05, low: "Small".into(), high: "Large".into() }, "1",
+            "The size of the whole window (sidebar, panes, terminals), as a browser's page zoom: 1 is the standard size. Zooming the terminals still works on top of it."),
         setting("colors", "Appearance", ReadOnly, "the theme's",
             "Colors that override the theme's: background, foreground, cursor, selection, palette."),
         setting("sidebarWidth", "Appearance", pixels(&SIDEBAR_WIDTH), &SIDEBAR_WIDTH_DEFAULT.to_string(),
@@ -168,7 +170,9 @@ fn accepts(setting: &Setting, value: &Value) -> bool {
         }
         SettingKind::Choice { options } => options.iter().any(|o| o.value == *value),
         SettingKind::Bool => value.is_boolean(),
-        SettingKind::Number { min, max } => value.as_f64().is_some_and(|n| n >= *min && n <= *max),
+        SettingKind::Number { min, max } | SettingKind::Slider { min, max, .. } => {
+            value.as_f64().is_some_and(|n| n >= *min && n <= *max)
+        }
         SettingKind::Text => value.is_string(),
         SettingKind::ReadOnly => true,
     };
@@ -246,6 +250,10 @@ fn label(key: &str) -> String {
             words.push(' ');
         }
         words.extend(c.to_lowercase());
+    }
+    // An initialism stays one: "UI scale", not "Ui scale".
+    if let Some(rest) = words.strip_prefix("ui ") {
+        return format!("UI {rest}");
     }
     let mut chars = words.chars();
     chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
@@ -365,7 +373,7 @@ pub(super) fn set_config_text_in(path: &Path, key: &str, text: &str) -> Result<(
     }
     let kind = settings().into_iter().find(|s| s.key == key).map(|s| s.kind);
     let value = match kind {
-        Some(SettingKind::Number { .. }) => {
+        Some(SettingKind::Number { .. } | SettingKind::Slider { .. }) => {
             let number = trimmed
                 .parse::<i64>()
                 .map(Value::from)
@@ -832,6 +840,21 @@ mod tests {
     }
 
     #[test]
+    fn ui_scale_is_a_slider_from_small_to_large_and_shows_a_value_out_of_it_invalid() {
+        let path = temp_config("slider");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{ "uiScale": 2 }"#).unwrap();
+        let rows = settings_view_in(&path, &no_ghostty(&path), Some(&wezterm_colors(&path))).unwrap();
+        let row = rows.iter().find(|r| r.key == "uiScale").unwrap();
+        assert_eq!(
+            row.kind,
+            SettingKind::Slider { min: 0.75, max: 1.5, step: 0.05, low: "Small".into(), high: "Large".into() }
+        );
+        assert_eq!((row.value.clone(), row.set, row.valid), (Some(json!(2)), true, false));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
     fn where_a_markdown_file_opens_shows_only_once_a_click_views_it() {
         let path = temp_config("markdown");
         let shown = |path: &Path| {
@@ -882,6 +905,7 @@ mod tests {
         assert_eq!(label("macOptionIsMeta"), "Mac option is meta");
         assert_eq!(label("teamCostWarnUsd"), "Team cost warn usd");
         assert_eq!(label("shell"), "Shell");
+        assert_eq!(label("uiScale"), "UI scale");
     }
 
     /// The keys a search finds, in the pane's order.
@@ -930,6 +954,7 @@ mod tests {
             ("persistSessions", "false", json!(false)),
             ("fontSize", "14", json!(14)),
             ("teamCostWarnUsd", "1.25", json!(1.25)),
+            ("uiScale", "1.25", json!(1.25)), // a slider, typed
             ("externalEditor", "subl -n", json!("subl -n")),
         ] {
             set_config_text_in(&path, key, text).unwrap();
@@ -941,6 +966,8 @@ mod tests {
             ("agentsPerTab", "5", "agentsPerTab does not take \"5\""),
             ("persistSessions", "yes", "persistSessions takes true or false, not yes"),
             ("fontSize", "abc", "fontSize takes a number, not abc"),
+            ("uiScale", "big", "uiScale takes a number, not big"),
+            ("uiScale", "2", "uiScale does not take 2"),
             ("fontSize", "200", "fontSize does not take 200"),
             ("scrollback", "1.5", "scrollback does not take 1.5"),
             ("keybindings", "{}", "keybindings is edited in mirador.json itself"),
@@ -950,7 +977,7 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before, "a refused value changes nothing");
 
-        for key in ["focusRailPosition", "agentsPerTab", "persistSessions", "fontSize", "externalEditor"] {
+        for key in ["focusRailPosition", "agentsPerTab", "persistSessions", "fontSize", "uiScale", "externalEditor"] {
             set_config_text_in(&path, key, "  ").unwrap();
             assert!(read(&path).get(key).is_none(), "blank text removes {key}");
         }
