@@ -2540,6 +2540,10 @@ pub struct ResolvedConfig {
     pub editor_opens_in: OpensIn,
     pub diff_opens_in: OpensIn,
     pub graph_opens_in: OpensIn,
+    /// What a click on a Markdown file's path in a terminal does, and
+    /// where its Markdown pane opens when that is to view it.
+    pub markdown_click: MarkdownClick,
+    pub markdown_opens_in: OpensIn,
     /// The command that opens a pane's directory in the person's editor:
     /// mirador.json's `externalEditor`, else "code".
     pub external_editor: String,
@@ -2587,6 +2591,17 @@ pub enum AgentClick {
     #[default]
     Wall,
     Pane,
+}
+
+/// What a click on a Markdown file's path a terminal prints does: reveal
+/// it in Finder or Explorer, as any other file, or open it in a Markdown
+/// pane, as `mira md` does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MarkdownClick {
+    #[default]
+    Reveal,
+    View,
 }
 
 /// What a mirador.json setting holds, and so how it can be edited.

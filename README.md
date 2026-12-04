@@ -17,9 +17,11 @@ downloads, the feature tour and the keybinding reference.
 - **Clickable paths**: a path a terminal prints — absolute, `~/…`, or
   relative to the pane's directory, `src/main.rs:42:7` included — is a
   link when it exists. A click shows a file selected in Finder, Explorer
-  or the file manager, never opens or runs it, and opens a folder. OSC 8
-  `file://` links (`ls --hyperlink`) do the same. Not in SSH panes: their
-  paths are on the other computer
+  or the file manager, never opens or runs it, and opens a folder. With
+  `markdownClick` set to `"view"`, a Markdown file opens in a Markdown
+  pane instead, in a split or a tab (`markdownOpensIn`); any other file is
+  still only revealed. OSC 8 `file://` links (`ls --hyperlink`) do the
+  same. Not in SSH panes: their paths are on the other computer
 - **Vertical sidebar** with per-tab git branch, PR status (`gh`), listening
   port chips, cwd, and notifications
 - **Agent notifications**: panes get an attention ring and tabs light up on
@@ -562,6 +564,18 @@ ignore these keys and keep their own `--tab` flag — which reuses the same
 way: `mira graph --tab` and `mira agent edit --tab` focus the graph or
 editor already open on that repository and print its pane, and open one
 only when there is none.
+
+A Markdown file whose path a terminal prints is revealed when clicked,
+as any other file. `markdownClick` set to `"view"` opens it in a
+Markdown pane instead, as `mira md` does, and `markdownOpensIn` says
+where: `"split"`, the default, beside the pane clicked, or `"tab"`, which
+shows a pane already on that file again. A file that only looks like
+Markdown — a `notes.md` linked to a script — is still only revealed.
+Settings shows `markdownOpensIn` only once `markdownClick` is `"view"`.
+
+```jsonc
+{ "markdownClick": "view", "markdownOpensIn": "tab" }
+```
 
 ## Opening a pane in your editor
 

@@ -470,7 +470,7 @@ pub fn run() {
             commands::open_in_editor,
             commands::terminal_path_links,
             commands::terminal_message_rows,
-            commands::reveal_terminal_path,
+            commands::open_terminal_path,
             commands::set_menu_actions,
             commands::move_tab,
             commands::split_pane,
