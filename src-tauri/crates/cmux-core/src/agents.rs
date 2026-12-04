@@ -643,8 +643,9 @@ pub fn launch_command(
             }
         }
     }
-    // A plain Claude Code has settings only when it runs on a remote: its
-    // hooks, which Mirador writes for it there.
+    // A plain Claude Code has settings too: the `mira` it may run unasked
+    // (`role_limits::mira_rules`), and on a remote the hooks Mirador
+    // writes for it there.
     if let (None, Harness::Claude, Some(file)) = (role, harness, settings_file) {
         arg(&mut line, "--settings", &file.to_string_lossy());
     }
@@ -1716,7 +1717,13 @@ mod tests {
         let q = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
         assert_eq!(launch_command(None, Harness::Claude, None, None, None, None, None, None, None, q), "claude");
         assert_eq!(launch_command(None, Harness::Claude, None, None, None, Some("fix the flaky test"), None, None, None, q), "claude 'fix the flaky test'");
-        // A plain Claude Code on a remote has settings of its own: its hooks.
+        // A plain Claude Code has settings of its own: the `mira` it may
+        // run unasked, here, and on a remote its hooks too.
+        let local = std::env::temp_dir().join("prompts").join("claude-1.settings.json");
+        assert_eq!(
+            launch_command(None, Harness::Claude, None, None, Some(&local), None, None, None, None, q),
+            format!("claude --settings {}", q(&local.to_string_lossy()))
+        );
         let settings = std::path::Path::new("/h/.mirador/run/p.settings.json");
         assert_eq!(
             launch_command(None, Harness::Claude, None, None, Some(settings), Some("go"), None, None, None, q),

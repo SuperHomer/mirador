@@ -663,9 +663,10 @@ You draw charts from the data you are given.
 
 A field left out changes nothing; an empty list means none. Mirador gives
 them to Claude Code as a settings file (`--settings`), and passes the same
-file again when the conversation resumes after a restart — if that file is
-gone, the pane comes back as a plain shell rather than an agent with every
-tool. For `skills` and `plugins` it first asks Claude Code, in the agent's
+file again when the conversation resumes after a restart. If that file is
+gone, a role that limits something — or one no longer found, whose
+limits are unknown — comes back as a plain shell rather than an agent
+with every tool; any other agent resumes without it. For `skills` and `plugins` it first asks Claude Code, in the agent's
 directory, which ones exist (a `claude -p` that is stopped before it calls
 a model), so every other one can be switched off; a name that matches
 nothing stops the launch and lists what there is. Skills left out are
@@ -677,6 +678,36 @@ Claude Code's highest-priority settings, and would skip the trust prompt
 it shows before a project's own settings apply. Put `allow` in a role of
 your own. Codex, Pi and OpenCode roles cannot be limited yet: one with
 any of these fields does not start.
+
+**Every Claude Code agent may run the `mira` a team needs, unasked** — a
+role's or plain, a team member, one on a remote: `agent send`, `agent
+wait`, `agent list`, `agent activity`, `agent history`, `agent trail`,
+`agent roles`, `team list`, `team clear`, `task`, `notify`, `read-screen`
+and `list-tabs`, whether it calls `mira` bare, by the app's full path, or
+by that path quoted, as a team's prompt does. Only those: a repository's
+role gets them too, so whatever types into a pane or starts or ends
+something — `send-input`, `new-tab`, `run`, `agent new`, `team start`,
+`quit`, `browser` — still asks. So does `--force` on `agent send` and
+`team clear`, which would answer another member's permission prompt —
+even in a role of yours that allows `Bash(mira *)`: in Claude Code, ask
+beats allow.
+
+```markdown
+---
+mira: false                              # every mira asks again
+tools:
+  deny: ["Bash(mira team clear *)"]      # or take back just one, for good
+---
+```
+
+`mira: false` (Claude Code roles only; a repository's may set it) puts
+every `mira` back behind the prompt; `tools.deny` refuses one outright,
+since deny beats allow — write it for each spelling the agent may use,
+bare and the full path. To allow more, list it in `tools.allow` in a role
+of your own. The other harnesses need none of this: Codex reaches the
+app's socket from its sandbox, so its `mira` runs like any command in
+it, under whatever approval policy your Codex has; Pi asks no
+permissions; OpenCode allows every tool unless its config says otherwise.
 
 **Edit them in the app:** *Agents: Edit Roles, Ways & Teams* in the palette (or
 `mira agent edit`) opens a pane — from the app in a tab of its own (see

@@ -199,6 +199,7 @@ pub fn template(kind: Kind) -> &'static str {
              # plugins: []\n\
              # tools:\n\
              #   deny: [\"Bash(git push *)\"]\n\
+             # mira: false             # Claude Code only: ask before every mira\n\
              ---\n\
              You are … Describe the role: what it does, what it never does.\n"
         }

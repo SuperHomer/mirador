@@ -492,6 +492,26 @@ unknown name stops the launch with the list. A repository's role may not
 `allow` tools, and a Codex, Pi or OpenCode role may not use any of these
 yet — both are reported as the role's `problem`.
 
+Every Claude Code agent Mirador starts — a role's or plain, a team
+member, one on a remote — gets a settings file, and in it `mira` rules
+after the role's own `allow`: `Bash(<mira> <sub> *)` for `agent send`,
+`agent wait`, `agent list`, `agent activity`, `agent history`, `agent
+trail`, `agent roles`, `team list`, `team clear`, `task`, `notify`,
+`read-screen` and `list-tabs`, where `<mira>` is `mira`, the app's
+`mira` by its full path, and that path quoted (the team section names it
+quoted; on a remote, the remote's own `mira` too). Nothing that types
+into a pane or starts or ends something is among them, since a
+repository's role gets them as well. `permissions.ask` holds
+`Bash(<mira> agent send *--force*)` and `Bash(<mira> team clear
+*--force*)`, which would answer another pane's permission prompt; ask
+beats allow, so they ask even under a role's `Bash(mira *)` — and so does
+a message that merely contains `--force`. `mira: false` (Claude Code
+roles only, a repository's included) leaves both lists out; a
+`tools.deny` rule takes back one subcommand. When the settings file is
+gone on a restore, only a role that limits something (`mcp`, `plugins`,
+`skills` or `tools`) loses its resume; any other agent resumes without
+the file.
+
 `agent new` splits the pane it runs in (the focused pane, from outside
 Mirador), opens a shell there and types the agent into it, with the task as
 the first message — so `/exit` leaves a prompt. Claude Code gets the role's

@@ -212,11 +212,16 @@ pub fn run() {
         m.agent_effort = role.as_ref().and_then(|r| r.effort.clone());
         let quoted_model = role_model.as_deref().map(cmux_core::pty::shell::quote_arg);
         let quoted_effort = m.agent_effort.as_deref().map(cmux_core::pty::shell::quote_arg);
-        // Its limits too, from the file it started with. A file gone since
-        // drops the pane's resume rather than its limits: an agent meant
-        // to be held to some tools must not come back with all of them.
-        let settings = m.agent_settings.clone();
-        let settings_gone = settings.as_deref().is_some_and(|f| !std::path::Path::new(f).is_file());
+        // Its settings too, from the file it started with. For a role that
+        // limits, a file gone since drops the pane's resume rather than its
+        // limits: an agent meant to be held to some tools must not come
+        // back with all of them. So does a role no longer found, whose
+        // limits are unknown. Any other pane's file holds only the `mira`
+        // rules, which hold nothing back: it resumes without them, as
+        // without a prompt file gone since.
+        let settings = m.agent_settings.clone().filter(|f| std::path::Path::new(f).is_file());
+        let limited = m.agent_role.is_some() && role.as_ref().is_none_or(cmux_core::role_limits::limits);
+        let settings_gone = limited && m.agent_settings.is_some() && settings.is_none();
         let quoted_settings = settings.as_deref().map(cmux_core::pty::shell::quote_arg);
         // A prompt file gone since is left out rather than the resume: the
         // conversation still has its prompt until it is compacted, and a

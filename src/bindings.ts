@@ -689,6 +689,8 @@ export interface AgentRole {
   plugins: string[] | null;
   skills: string[] | null;
   tools: { allow: string[]; deny: string[] } | null;
+  /** Whether Mirador's default `mira` allow rules apply; null is yes. */
+  mira: boolean | null;
   source: RoleSource;
   path: string | null;
   /** Why it cannot start, when it cannot. */
@@ -1431,6 +1433,8 @@ export interface RoleGrant {
   profile: string | null;
   toolsAllow: string[];
   toolsDeny: string[];
+  /** false when it turns off Mirador's default `mira` rules. */
+  mira: boolean | null;
   mcp: string[] | null;
   plugins: string[] | null;
   skills: string[] | null;

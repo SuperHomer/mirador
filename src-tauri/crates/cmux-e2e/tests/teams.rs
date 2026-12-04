@@ -250,7 +250,14 @@ fn the_built_in_omakase_team_starts_out_of_the_box() {
 
     let worker = sb.nth_start(&pane_of(&sb, "worker"), 1);
     assert_eq!(cmux_e2e::flag(&worker, "--model").as_deref(), Some("claude-opus-5-5"));
-    assert_eq!(cmux_e2e::flag(&worker, "--settings"), None, "the worker is not limited");
+    // The worker is not limited: its settings only allow the `mira` a
+    // team talks with (#322).
+    let settings: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(cmux_e2e::flag(&worker, "--settings").expect("the worker's settings")).unwrap(),
+    )
+    .unwrap();
+    assert!(settings["permissions"]["deny"].is_null(), "the worker is not limited: {settings}");
+    assert!(settings["permissions"]["allow"].as_array().is_some_and(|a| a.contains(&"Bash(mira agent send *)".into())), "{settings}");
 
     // The reviewer is Codex: its prompt is its developer_instructions.
     let reviewer_pane = pane_of(&sb, "reviewer");
@@ -733,4 +740,51 @@ fn an_exported_team_is_imported_and_starts_elsewhere() {
     assert_eq!(cmux_e2e::flag(&dev, "--model").as_deref(), Some("haiku"));
     let prompt = std::fs::read_to_string(cmux_e2e::flag(&dev, "--append-system-prompt-file").unwrap()).unwrap();
     assert!(prompt.contains("You write code.") && prompt.contains("Small steps."), "{prompt}");
+}
+
+/// Every Claude Code member may run the `mira` a team talks with, as its
+/// team section spells it, with no permission prompt (#322) — and one
+/// whose role says `mira: false` is asked first, as before.
+#[test]
+fn a_member_runs_mira_unasked_unless_its_role_says_not_to() {
+    e2e!();
+    let mut sb = Sandbox::new("teammira");
+    sb.write(".mirador/roles/talker.md", "---\nmodel: opus\n---\nYou plan.\n");
+    sb.write(".mirador/roles/quiet.md", "---\nmodel: haiku\nmira: false\n---\nYou ask first.\n");
+    sb.write(".mirador/roles/listener.md", "---\nmodel: haiku\n---\nYou listen.\n");
+    sb.write(
+        ".mirador/teams/trio.md",
+        "---\nmembers:\n  - role: talker\n    lead: true\n  - role: quiet\n  - role: listener\n---\nTalk.\n",
+    );
+    sb.launch();
+    let shell = sb.first_pane();
+    sb.call(Request::TeamStart { title: None, team: "trio".into(), task: None, pane_id: Some(shell), host: None, dir: None, on: None, cwd: None });
+    sb.wait_for("the listener", LONG, || sb.member("listener"));
+    let (talker, quiet, listener) = (pane_of(&sb, "talker"), pane_of(&sb, "quiet"), pane_of(&sb, "listener"));
+    for pane in [&talker, &quiet, &listener] {
+        sb.wait_for("each member's session", LONG, || sb.events("hooked", pane).into_iter().next());
+    }
+    // `mira` as the team section names it: the app's, by its path, quoted
+    // for the shell.
+    let prompt = std::fs::read_to_string(cmux_e2e::flag(&sb.nth_start(&talker, 1), "--append-system-prompt-file").unwrap()).unwrap();
+    let send = " agent send <name> ";
+    let mira = prompt
+        .find(send)
+        .and_then(|end| prompt[..end].rfind('`').map(|start| prompt[start + 1..end].to_string()))
+        .unwrap_or_else(|| sb.fail(&format!("no `agent send` in the team section: {prompt}")));
+    assert!(mira.contains('/'), "mira by its path: {mira}");
+    let heard = |sb: &Sandbox, text: &str| sb.events("message", &listener).iter().any(|e| e["text"].as_str().is_some_and(|t| t.contains(text)));
+
+    sb.type_into(&talker, &format!("!sh {mira} agent send listener hello-from-talker\r"));
+    sb.wait_for("the listener to hear the talker", LONG, || heard(&sb, "hello-from-talker").then_some(()));
+    let verdicts: Vec<String> = sb.events("bash", &talker).iter().map(|e| e["verdict"].as_str().unwrap().to_string()).collect();
+    assert_eq!(verdicts, ["allow"]);
+    assert_ne!(sb.member("talker").unwrap()["status"], "needsYou");
+
+    sb.type_into(&quiet, &format!("!sh {mira} agent send listener hello-from-quiet\r"));
+    sb.wait_for("the quiet one to ask", LONG, || sb.member("quiet").filter(|m| m["status"] == "needsYou"));
+    let verdicts: Vec<String> = sb.events("bash", &quiet).iter().map(|e| e["verdict"].as_str().unwrap().to_string()).collect();
+    assert_eq!(verdicts, ["ask"]);
+    assert!(sb.events("bash-ran", &quiet).is_empty(), "it ran without asking");
+    assert!(!heard(&sb, "hello-from-quiet"), "the listener heard what was never allowed");
 }

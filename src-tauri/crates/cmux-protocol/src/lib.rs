@@ -1713,6 +1713,10 @@ pub struct AgentRole {
     pub skills: Option<Vec<String>>,
     /// Permission rules, in Claude Code's own syntax (`Bash(git push *)`).
     pub tools: Option<ToolRules>,
+    /// Whether Mirador's default allow rules for `mira` apply (Claude
+    /// Code only); absent is yes. `false` leaves every `mira` behind
+    /// Claude Code's permission prompt.
+    pub mira: Option<bool>,
     /// Where it was defined. Set by whoever loads it, never read from it.
     #[serde(skip_deserializing)]
     pub source: RoleSource,
@@ -2205,6 +2209,8 @@ pub struct RoleGrant {
     pub profile: Option<String>,
     pub tools_allow: Vec<String>,
     pub tools_deny: Vec<String>,
+    /// `false` when it turns off Mirador's default `mira` rules.
+    pub mira: Option<bool>,
     pub mcp: Option<Vec<String>>,
     pub plugins: Option<Vec<String>>,
     pub skills: Option<Vec<String>>,

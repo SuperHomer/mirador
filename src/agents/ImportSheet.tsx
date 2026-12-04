@@ -23,6 +23,7 @@ function grantParts(g: RoleGrant): { text: string; risky?: boolean }[] {
     g.profile ? { text: `Codex profile ${g.profile}`, risky: true } : null,
     g.toolsAllow.length ? { text: `allows ${g.toolsAllow.join(", ")}`, risky: true } : null,
     g.toolsDeny.length ? { text: `denies ${g.toolsDeny.join(", ")}` } : null,
+    g.mira === false ? { text: "no mira unasked" } : null,
     g.mcp ? { text: `MCP only: ${list(g.mcp)}` } : null,
     g.plugins ? { text: `plugins only: ${list(g.plugins)}` } : null,
     g.skills ? { text: `skills only: ${list(g.skills)}` } : null,
