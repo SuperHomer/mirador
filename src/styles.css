@@ -4798,10 +4798,22 @@ button.inbox-update:hover {
 .queued-label {
   flex-shrink: 0;
   padding: 0 6px;
+  border: none;
   border-radius: 4px;
+  background: transparent;
+  font: inherit;
   color: var(--status-needs-you);
   box-shadow: inset 0 0 0 1px var(--status-needs-you);
   white-space: nowrap;
+  cursor: pointer;
+}
+
+/* A click sends them now. */
+.queued-label:hover,
+.queued-label:focus-visible {
+  outline: none;
+  color: var(--bg);
+  background: var(--status-needs-you);
 }
 
 /* On a narrow card it shares the shrinking with the title: alone, the

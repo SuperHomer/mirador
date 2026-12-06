@@ -536,6 +536,11 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
                 None => json!({ "paneId": pane }),
             })
         }
+        Request::AgentSendQueued { to, pane_id } => {
+            let pane = crate::handoff::find(&state, &to, pane_id)?;
+            let pushed = crate::handoff::push_queued(&state, &pane, &to)?;
+            Ok(json!({ "paneId": pane, "pushed": pushed }))
+        }
         Request::AgentQueued { message_id: id } => {
             let (ahead, delivered) = crate::handoff::queued(&state, id);
             Ok(json!({ "ahead": ahead, "deliveredMs": delivered }))

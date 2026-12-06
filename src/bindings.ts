@@ -1615,6 +1615,11 @@ export function editorName(command: string | undefined): string {
 }
 export const markPaneRead = (paneId: string) =>
   invoke<void>("mark_pane_read", { paneId });
+/** Types the messages queued for the agent in `paneId` now, past the
+ *  person's draft and the agent's turn, never past a question asked of
+ *  the person (`mira agent send-queued`). How many there were. */
+export const sendQueuedNow = (paneId: string) =>
+  invoke<number>("send_queued_now", { paneId });
 /** The wall for the tab of `paneId` (the focused pane when null). */
 export const toggleAgentWall = (paneId: string | null) =>
   invoke<boolean>("toggle_agent_wall", { paneId });

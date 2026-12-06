@@ -752,6 +752,15 @@ pub enum Request {
         #[serde(default)]
         force: bool,
     },
+    /// Types the messages `AgentSend` queued for `to` (found as it finds
+    /// it) now, past the person's draft and the agent's work, but not past
+    /// a question asked of the person; a working Claude Code is pressed
+    /// its send-now after each. Refused when none are queued.
+    AgentSendQueued {
+        to: String,
+        #[serde(default)]
+        pane_id: Option<String>,
+    },
     /// Where a message `AgentSend` queued is, by the `queued.id` it answered with:
     /// `ahead` of it while still queued, `deliveredMs` once typed, neither
     /// once dropped with its pane.

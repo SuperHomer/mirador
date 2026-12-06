@@ -268,7 +268,7 @@ pub fn send(
         if let Some(why) = cmux_core::handoff::queue_reason(draft, typed, at_work, now, ahead) {
             let id = state.next_queued.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let queued = Queued { id, ahead, why };
-            let message = Message { id, message: message.to_string(), from, card, title, paste, enter };
+            let message = Message { id, message: message.to_string(), from, card, title, paste, enter, pushed: false };
             let queue = queues.entry(pane.clone()).or_default();
             queue.push_back(message);
             // One deliverer a pane, for as long as its queue is not empty:
@@ -339,6 +339,31 @@ pub struct Message {
     title: Option<String>,
     paste: Vec<u8>,
     enter: Vec<u8>,
+    /// The person asked for it now ([`push_queued`]).
+    pushed: bool,
+}
+
+/// Has [`deliver`] type the messages queued for `pane` now, past what
+/// holds them — the person's draft or typing, the agent at work — but
+/// never past a person's question: an agent waiting on one, or a screen
+/// showing a choice, still holds them. A working Claude Code is pressed
+/// its send-now after each (as `send --now`). Only the messages queued
+/// now: one sent after waits its turn as before. The mark is on the
+/// messages, under the queue's lock, so the deliverer sees it on its next
+/// look and it goes with them. How many there are; refused when none.
+pub fn push_queued(state: &AppState, pane: &str, to: &str) -> Result<usize, String> {
+    let mut queues = state.queued.lock().unwrap();
+    let queue = queues.get_mut(pane).filter(|q| !q.is_empty()).ok_or_else(|| format!("{to} has no messages queued"))?;
+    for message in queue.iter_mut() {
+        message.pushed = true;
+    }
+    Ok(queue.len())
+}
+
+/// The person's click on an agent's queued messages: [`push_queued`].
+#[tauri::command]
+pub fn send_queued_now(state: tauri::State<'_, AppState>, pane_id: String) -> Result<usize, String> {
+    push_queued(&state, &pane_id, "this agent")
 }
 
 /// Whether the person is in `pane`'s way: a draft in its agent's input
@@ -402,26 +427,35 @@ fn deliver(app: tauri::AppHandle, pane: String) {
             crate::commands::broadcast_workspace(&app);
             return;
         };
-        if matches!(status, Some(AgentStatus::Working | AgentStatus::NeedsYou)) || !state.pty.is_running(&pane) {
+        // Pushed, the head goes past the agent's work and the person's
+        // draft; never past a question asked of the person.
+        let pushed = state.queued.lock().unwrap().get(&pane).and_then(|q| q.front()).is_some_and(|m| m.pushed);
+        let working = status == Some(AgentStatus::Working);
+        if status == Some(AgentStatus::NeedsYou) || (working && !pushed) || !state.pty.is_running(&pane) {
             continue;
         }
         let Ok(read) = crate::server::read_screen_at(&app, &pane, None, std::time::Duration::from_secs(2)) else {
             continue;
         };
         if cmux_core::handoff::showing_in(&read.text, harness) != cmux_core::handoff::Showing::Composer
-            || cmux_core::handoff::at_work_on_screen(&read.text, harness)
+            || (cmux_core::handoff::at_work_on_screen(&read.text, harness) && !pushed)
         {
             continue;
         }
-        if draft(state, &pane, &read, harness) || typed_lately(state, &pane) {
+        if !pushed && (draft(state, &pane, &read, harness) || typed_lately(state, &pane)) {
             continue;
         }
+        // A send-now that cannot be pressed still leaves the message in:
+        // the person asked for it, and it goes in after the step.
+        let send_now = (pushed && working && harness == Some(cmux_protocol::Harness::Claude))
+            .then(|| send_now_keys(state, &pane, &pane, harness).ok().flatten())
+            .flatten();
         let head = {
             let queues = state.queued.lock().unwrap();
             queues.get(&pane).and_then(|q| q.front()).map(|m| (m.id, m.paste.clone(), m.enter.clone()))
         };
         let Some((id, paste, enter)) = head else { return };
-        if type_message(&app, state, &pane, harness, &paste, &enter, None).is_err() {
+        if type_message(&app, state, &pane, harness, &paste, &enter, send_now.as_deref()).is_err() {
             continue;
         }
         state.delivered.lock().unwrap().insert(id, crate::runs::now_ms());

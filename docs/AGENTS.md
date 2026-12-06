@@ -885,6 +885,7 @@ team's page and Import… beside Teams, through the system's file dialogs.
 
 ```bash
 mira agent send <name|pane> <message…> [--force] [--now] [--title <t>] [--wait [--timeout N]]
+mira agent send-queued <name|pane>            # type its queued messages now
 mira agent wait <name|pane> [--timeout N]     # 0 idle, 2 needs you, 3 exited, 124 timeout
 mira agent clear [name | --pane <id>] [--force]  # a new conversation; this pane's agent by default
 ```
@@ -964,7 +965,21 @@ unbound and no other key, it is refused, saying what to bind. For Codex,
 Any other harness refuses `--now`, before anything is typed. Unlike
 `--force` it never answers a permission prompt, and behind the person's
 draft, their typing or messages already queued it is still queued — and
-goes in once the agent is idle, with no key to press. `--wait` on a queued message first waits for it to go in, then
+goes in once the agent is idle, with no key to press.
+
+`send-queued` is the person's `--now` for what is already queued: it
+types every message queued for the agent (found as `send` finds it) now,
+oldest first, past the person's draft or typing — the first goes into
+the draft, as `--force` would — and past the agent's work: into a Codex
+agent's running turn, and for a working Claude Code followed by its
+send-now, as `--now` resolves it (without one it can press, it goes in
+without). It still never answers a question: an agent whose status is
+`needsYou`, or whose screen shows a menu or no input box, holds them
+until it shows its input box again. Only the messages queued when it is
+run are pushed; one sent after waits its turn. It is refused when none
+are queued. In the app, clicking an agent's `2 messages waiting` label —
+in its bar or its card's header — or the palette's *Agents: Send Queued
+Messages Now* on the focused agent does the same. `--wait` on a queued message first waits for it to go in, then
 for the turn it starts; if the timeout runs out first it says the message
 is still queued (exit 124).
 

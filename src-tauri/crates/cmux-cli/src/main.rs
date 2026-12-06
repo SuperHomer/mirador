@@ -665,6 +665,13 @@ enum AgentAction {
         #[arg(long, default_value_t = 1800)]
         timeout: u64,
     },
+    /// Type the messages `agent send` queued for an agent now, rather than
+    /// once its input box is empty and it is free: past the person's draft
+    /// and the agent's turn — a working Claude Code is pressed its send-now
+    /// after each — but never answering a permission prompt. NAME as
+    /// `agent send` takes it. Refused when none are queued.
+    #[command(name = "send-queued")]
+    SendQueued { name: String },
     /// Start an agent on a new conversation, as typing /clear into it does
     /// (/new for Codex, Pi and OpenCode, /clear for Antigravity): NAME as
     /// `agent send` takes it, else this pane's agent. Its role's prompt is kept. A working agent
@@ -1328,6 +1335,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 let left = deadline.saturating_duration_since(std::time::Instant::now()).as_secs();
                 return agent_wait(&to, &pane, delivered, left);
             }
+            AgentAction::SendQueued { name } => Request::AgentSendQueued { to: name, pane_id: own_pane() },
             AgentAction::Clear { name, pane, force } => Request::AgentClear {
                 name: name.or(pane),
                 pane_id: own_pane(),

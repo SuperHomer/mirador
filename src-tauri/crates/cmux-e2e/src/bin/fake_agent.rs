@@ -12,7 +12,9 @@
 //! - otherwise it records its session through the real `mira claude-hook
 //!   session-start` (`E2E_MIRA`) — resuming `--resume`'s, or a new one —
 //!   and reads its terminal. A bracketed paste is one message; a message
-//!   is a turn: `prompt-submit`, a moment's work (`E2E_TURN_MS`), `stop`.
+//!   is a turn: `prompt-submit`, a moment's work (`E2E_TURN_MS`), `stop`;
+//!   its input box is up through the turn, as Claude Code's is, and what
+//!   is typed meanwhile is read once the turn is over.
 //!   A message containing `!draft` leaves `leftover` in its input box
 //!   after its turn, the cursor after it, as a box no one typed into.
 //!   A message containing `!ask` raises a permission prompt instead (a
@@ -845,7 +847,13 @@ fn main() {
                 transcript_turn(path, turns, &message);
             }
         }
+        // At work, its input box stays up, as Claude Code's does, for a
+        // message to be typed in and held until the step ends; what is
+        // typed is read once the turn is over. The box gives way to the
+        // turn's last line.
+        input_box();
         std::thread::sleep(turn);
+        print!("\r\x1b[K");
         println!("done: {}", message.lines().next().unwrap_or_default());
         hook("stop", serde_json::json!({ "session_id": session }));
         log(serde_json::json!({ "event": "turn-done", "pid": pid, "pane": pane }));

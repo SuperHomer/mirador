@@ -602,6 +602,77 @@ fn a_message_waits_for_the_persons_draft() {
     });
 }
 
+/// The person pushes in what Mirador holds: `send-queued` types the
+/// messages queued behind their draft now, oldest first, the first into the
+/// draft as `--force` would, the next into the turn that one starts, with
+/// Claude Code's send-now after it; with nothing queued it is refused.
+#[test]
+fn queued_messages_go_in_when_the_person_says() {
+    e2e!();
+    let mut sb = Sandbox::new("sendqueued");
+    sb.set_env("E2E_TURN_MS", "4000");
+    sb.launch();
+    let first = sb.first_pane();
+    let pane = sb.call(Request::AgentNew {
+        role: None,
+        harness: None,
+        title: None,
+        task: None,
+        target: None,
+        pane_id: Some(first.clone()),
+        host: None,
+        dir: None,
+        on: None,
+    })["paneId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    sb.wait_for("its session", LONG, || sb.events("hooked", &pane).into_iter().next());
+    sb.wait_for_screen(&pane, "its placeholder", LONG, |s| s.contains("❯ Try \"fake\""));
+    let texts = || -> Vec<String> {
+        sb.events("message", &pane).iter().map(|m| m["text"].as_str().unwrap_or_default().to_string()).collect()
+    };
+    let push = || sb.request(Request::AgentSendQueued { to: pane.clone(), pane_id: Some(first.clone()) });
+    let sent_first = |t: &[String]| t.iter().any(|t| t == "pahello queued").then_some(());
+
+    sb.type_into(&pane, "pa");
+    sb.wait_for_screen(&pane, "the draft", LONG, |s| s.contains("❯ pa"));
+    let held = send(&sb, &first, &pane, "hello queued").unwrap();
+    assert!(held["queued"]["why"].as_str().unwrap_or_default().starts_with("the person has a draft"), "{held}");
+    let second = send(&sb, &first, &pane, "hello second").unwrap()["queued"]["id"].as_u64().unwrap();
+    assert!(texts().is_empty(), "nothing was sent: {:?}", texts());
+
+    let pushed = push().unwrap();
+    assert_eq!((pushed["paneId"].as_str(), pushed["pushed"].as_u64()), (Some(pane.as_str()), Some(2)), "{pushed}");
+    // Into the draft the person left, at once; the next into the turn that
+    // starts, typed before that turn ends.
+    sb.wait_for("the first message", LONG, || sent_first(&texts()));
+    sb.wait_for("the second typed in", LONG, || {
+        sb.call(Request::AgentQueued { message_id: second })["deliveredMs"].as_u64()
+    });
+    assert!(sb.events("turn-done", &pane).is_empty(), "the second waited for the first's turn to end");
+    let got = sb.wait_for("both messages", LONG, || Some(texts()).filter(|t| t.len() >= 2));
+    assert_eq!(got, ["pahello queued", "hello second"]);
+    // Send-now after the second alone: the first went to an idle agent.
+    let keys = || -> Vec<u64> { sb.events("key", &pane).iter().filter_map(|k| k["byte"].as_u64()).collect() };
+    sb.wait_for("its send-now chord", LONG, || Some(keys()).filter(|k| k.len() >= 2));
+    let order: Vec<String> = sb
+        .agent_events()
+        .into_iter()
+        .filter(|e| e["pane"] == pane.as_str() && (e["event"] == "message" || e["event"] == "key"))
+        .map(|e| e["text"].as_str().map_or_else(|| format!("key {}", e["byte"]), str::to_string))
+        .collect();
+    assert_eq!(order, ["pahello queued", "hello second", "key 24", "key 19"]);
+    let waiting = || {
+        let snapshot = sb.snapshot();
+        snapshot["agents"].as_array()?.iter().find(|a| a["paneId"] == pane.as_str())?["queued"].as_u64()
+    };
+    sb.wait_for("none waiting", LONG, || (waiting() == Some(0)).then_some(()));
+
+    let none = push().unwrap_err();
+    assert!(none.contains("has no messages queued"), "{none}");
+}
+
 /// A draft whose cursor was moved back to its start parks the cursor where
 /// an empty box does, and with the typing window over only one thing tells
 /// them apart: the placeholder is dim, the person's text is not.

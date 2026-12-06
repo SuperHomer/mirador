@@ -119,6 +119,7 @@ pub const APP_COMMANDS: &[&str] = &[
     "gpu_sidebar",
     "open_gpu",
     "mark_pane_read",
+    "send_queued_now",
     "zoom_pane",
     "load_graph",
     "graph_show_commit",
