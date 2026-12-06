@@ -272,8 +272,16 @@ pub fn member_layers(team: &AgentTeam, seat: &Seat, all: &[Seat], way: Option<&A
              `{mira} agent send <name> \"<message>\"` types the message in as its next \
              prompt, saying it is from you; add `--wait` to block until it has finished \
              (or `{mira} agent wait <name>` later). `{mira} team list` shows each one's \
-             pane and what it is doing, and `{mira} read-screen --pane <pane>` its screen.\n"
+             pane and what it is doing, and `{mira} read-screen --pane <pane>` its screen."
         ));
+        if seat.lead {
+            out.push_str(&format!(
+                " To pause or redirect a teammate in the middle of its work, \
+                 `{mira} agent send <name> --now \"<message>\"` pushes the message into its \
+                 current turn instead of after it."
+            ));
+        }
+        out.push('\n');
     }
     let mut layers = vec![PromptLayer { kind: PromptLayerKind::Team, source: WRITTEN_BY_MIRADOR.into(), text: out }];
     if let Some(charter) = &team.prompt {
@@ -778,8 +786,14 @@ mod tests {
         assert!(p.contains("`/app/mira agent send <name> \"<message>\"`"));
         assert!(p.contains("## The team's charter\n\nShip small.\n"));
         assert!(p.ends_with("## The team's way of working\n\nTests first.\n"));
+        assert!(!p.contains("--now"), "only the lead redirects a teammate mid-turn");
         let lead = member_prompt(&t, &all[1], &all, None, "mira");
         assert!(lead.contains("You lead it"));
+        assert!(lead.contains(
+            "its screen. To pause or redirect a teammate in the middle of its work, \
+             `mira agent send <name> --now \"<message>\"` pushes the message into its \
+             current turn instead of after it.\n"
+        ));
         assert!(!lead.contains("way of working"));
     }
 
