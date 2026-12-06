@@ -884,7 +884,8 @@ team's page and Import… beside Teams, through the system's file dialogs.
 ### Handoffs
 
 ```bash
-mira agent send <name|pane> <message…> [--force] [--title <t>] [--wait [--timeout N]]
+mira agent send <name|pane> <message…> [--force] [--now] [--title <t>] [--wait [--timeout N]]
+mira agent send-queued <name|pane>            # type its queued messages now
 mira agent wait <name|pane> [--timeout N]     # 0 idle, 2 needs you, 3 exited, 124 timeout
 mira agent clear [name | --pane <id>] [--force]  # a new conversation; this pane's agent by default
 ```
@@ -934,8 +935,8 @@ A message for a **Codex agent at work on a turn** — its screen showing
 `• Working (… esc to interrupt)` over its input box — is queued too, to go
 in once the turn ends: Codex takes a message entered mid-turn as a steer,
 and may drop what it was doing. Any other agent at work takes a message at
-once, as before: Claude Code reads it at its next tool call, agy queues
-it for after the turn.
+once, as before: Claude Code holds a message entered mid-turn in its
+input box until its current step ends, agy queues it for after the turn.
 Every message is typed, agy's too: its programmatic inputs (`agy -p`,
 `agy acp`) run an agent of their own, headless, that cannot reach the one
 in the pane.
@@ -950,7 +951,35 @@ closed or stops running an agent; it is held in memory, not across a
 quit; while any wait, the agent's bar (and its card on the board) shows
 `2 messages waiting`, and `agent list` gives the count as `queued`. While a message is being typed, keys the person presses in that
 pane are held and typed after its Enter. `--force` types at once, into a
-draft or a Codex agent's running turn too. `--wait` on a queued message first waits for it to go in, then
+draft or a Codex agent's running turn too.
+
+`--now` sends a message into the turn at work rather than after it, to
+pause or redirect an agent. For Claude Code it presses send-now after the
+Enter, when the agent is working: the key bound to `chat:sendNow` in the
+`Chat` context of the `keybindings.json` of the account the agent runs
+on (its `CLAUDE_CONFIG_DIR`, else `~/.claude`), the first a terminal can
+type, else Claude Code's default `ctrl+x ctrl+s`; an agent on a remote
+gets the default, since its file is on that machine. With that default
+unbound and no other key, it is refused, saying what to bind. For Codex,
+`--now` types it into the running turn as a steer rather than queue it.
+Any other harness refuses `--now`, before anything is typed. Unlike
+`--force` it never answers a permission prompt, and behind the person's
+draft, their typing or messages already queued it is still queued — and
+goes in once the agent is idle, with no key to press.
+
+`send-queued` is the person's `--now` for what is already queued: it
+types every message queued for the agent (found as `send` finds it) now,
+oldest first, past the person's draft or typing — the first goes into
+the draft, as `--force` would — and past the agent's work: into a Codex
+agent's running turn, and for a working Claude Code followed by its
+send-now, as `--now` resolves it (without one it can press, it goes in
+without). It still never answers a question: an agent whose status is
+`needsYou`, or whose screen shows a menu or no input box, holds them
+until it shows its input box again. Only the messages queued when it is
+run are pushed; one sent after waits its turn. It is refused when none
+are queued. In the app, clicking an agent's `2 messages waiting` label —
+in its bar or its card's header — or the palette's *Agents: Send Queued
+Messages Now* on the focused agent does the same. `--wait` on a queued message first waits for it to go in, then
 for the turn it starts; if the timeout runs out first it says the message
 is still queued (exit 124).
 

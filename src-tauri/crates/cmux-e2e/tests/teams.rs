@@ -412,7 +412,7 @@ fn a_team_is_cleared_with_its_lead_last() {
     sb.wait_for("that turn to end", LONG, || sb.events("turn-done", &r1).into_iter().next());
 
     // The whole team, from the lead: reviewer-2 is waiting on a person.
-    sb.call(Request::AgentSend {
+    sb.call(Request::AgentSend { now: false,
         title: None,
         to: "reviewer-2".into(),
         message: "!ask".into(),
@@ -635,7 +635,7 @@ fn a_team_notifies_only_when_it_needs_the_person_or_has_stopped() {
         (unread, panes)
     };
     let send = |from: &str, to: &str, message: &str, force: bool| {
-        sb.request(Request::AgentSend { title: None, to: to.into(), message: message.into(), pane_id: Some(from.into()), force, card: None })
+        sb.request(Request::AgentSend { now: false, title: None, to: to.into(), message: message.into(), pane_id: Some(from.into()), force, card: None })
             .unwrap();
     };
     let turns = |sb: &Sandbox, pane: &str| sb.events("turn-done", pane).len();

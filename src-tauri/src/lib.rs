@@ -583,6 +583,7 @@ pub fn run() {
             commands::gpu_sidebar,
             commands::open_gpu,
             commands::mark_pane_read,
+            handoff::send_queued_now,
             commands::zoom_pane,
             commands::load_graph,
             commands::graph_show_commit,

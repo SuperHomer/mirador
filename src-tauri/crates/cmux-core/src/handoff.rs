@@ -393,6 +393,74 @@ pub fn clear_line(harness: Option<cmux_protocol::Harness>) -> Result<&'static st
     }
 }
 
+/// Claude Code's own send-now chord, `chat:sendNow`'s default binding that
+/// a terminal can type (its other one, `ctrl+enter`, it cannot).
+const SEND_NOW_DEFAULT: &str = "ctrl+x ctrl+s";
+
+/// The keys that make a working Claude Code take the message queued in
+/// its input box now, at its next tool call, rather than once its turn
+/// ends: its `chat:sendNow`, read from `keybindings` — the contents of
+/// `~/.claude/keybindings.json`, `None` when there is none.
+///
+/// A key the person bound to `chat:sendNow` in the `Chat` context wins,
+/// the first in the file that a terminal can type: control letters, alone
+/// or chorded (`ctrl+x ctrl+s` is `0x18 0x13`). `ctrl+enter`, `shift`,
+/// `meta` and the rest have no bytes a plain terminal sends, so they are
+/// passed over rather than given an encoding Claude Code may not read.
+/// With none, the default chord, unless the person unbound it — set it to
+/// `null` or another action — which is an error that says what to bind.
+/// A file that is not JSON, or not shaped as Claude Code's, Claude Code
+/// ignores for its defaults, and so does this.
+pub fn send_now_keys(keybindings: Option<&str>) -> Result<Vec<u8>, String> {
+    // A later block's binding of a key replaces an earlier one's, as a
+    // later key does in one JSON object.
+    let mut chat: Vec<(String, Option<String>)> = Vec::new();
+    let file = keybindings.and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
+    let blocks = file.as_ref().and_then(|f| f.get("bindings")).and_then(|b| b.as_array());
+    for block in blocks.into_iter().flatten() {
+        if block.get("context").and_then(|c| c.as_str()) != Some("Chat") {
+            continue;
+        }
+        for (key, action) in block.get("bindings").and_then(|b| b.as_object()).into_iter().flatten() {
+            let key = normal_keys(key);
+            chat.retain(|(k, _)| *k != key);
+            chat.push((key, action.as_str().map(str::to_string)));
+        }
+    }
+    let send_now = chat.iter().filter(|(_, action)| action.as_deref() == Some("chat:sendNow"));
+    if let Some(bytes) = send_now.filter_map(|(key, _)| terminal_bytes(key)).next() {
+        return Ok(bytes);
+    }
+    if chat.iter().any(|(key, _)| key == SEND_NOW_DEFAULT) {
+        return Err(format!(
+            "Claude Code's send-now has no key a terminal can type: {SEND_NOW_DEFAULT} is unbound. Bind one, such as \"{SEND_NOW_DEFAULT}\", to \"chat:sendNow\" in the Chat context of ~/.claude/keybindings.json"
+        ));
+    }
+    Ok(terminal_bytes(SEND_NOW_DEFAULT).expect("the default is control letters"))
+}
+
+/// `keys` as Claude Code compares them: lower case, `control` as `ctrl`,
+/// one space between a chord's keystrokes.
+fn normal_keys(keys: &str) -> String {
+    let strokes = keys.split_whitespace().map(|stroke| {
+        stroke.to_lowercase().split('+').map(|part| if part == "control" { "ctrl" } else { part }).collect::<Vec<_>>().join("+")
+    });
+    strokes.collect::<Vec<_>>().join(" ")
+}
+
+/// The bytes a terminal sends for `keys`, when each keystroke is a control
+/// letter. Not `ctrl+c`, `ctrl+d`, `ctrl+h`, `ctrl+i` or `ctrl+m`, which
+/// Claude Code refuses to bind: they interrupt, exit, or are Backspace,
+/// Tab and Enter.
+fn terminal_bytes(keys: &str) -> Option<Vec<u8>> {
+    keys.split(' ')
+        .map(|stroke| match stroke.strip_prefix("ctrl+")?.as_bytes() {
+            [letter @ b'a'..=b'z'] if !b"cdhim".contains(letter) => Some(letter & 0x1f),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Whether a pane's `agent_session` goes when [`clear_line`] is typed
 /// there: the harnesses whose new conversation is not the one recorded,
 /// nor learned at once — Pi's and OpenCode's `/new`, agy's `/clear` (its
@@ -616,8 +684,10 @@ pub fn person_busy(draft: bool, typed_recently: bool) -> Option<&'static str> {
 /// agent is `at_work` on a turn, which the message would land in, or
 /// `ahead` messages are queued before it, which keeps their order. The
 /// person's reason is the one given when both hold: theirs is what the
-/// sender can do something about. `None` types it now.
-pub fn queue_reason(draft: bool, typed_recently: bool, at_work: bool, ahead: usize) -> Option<String> {
+/// sender can do something about. A message sent `now` (`--now`) is meant
+/// for the turn at work, so that alone does not hold it; the person and
+/// the messages ahead still do. `None` types it now.
+pub fn queue_reason(draft: bool, typed_recently: bool, at_work: bool, now: bool, ahead: usize) -> Option<String> {
     let behind = match ahead {
         0 => String::new(),
         1 => "; 1 message is ahead of it".to_string(),
@@ -626,7 +696,7 @@ pub fn queue_reason(draft: bool, typed_recently: bool, at_work: bool, ahead: usi
     match person_busy(draft, typed_recently) {
         Some(why) if draft => Some(format!("{why}; it goes in once that is sent or cleared{behind}")),
         Some(why) => Some(format!("{why}; it goes in once they stop and its input box is empty{behind}")),
-        None if at_work => Some(format!("it is at work; it goes in once its turn ends{behind}")),
+        None if at_work && !now => Some(format!("it is at work; it goes in once its turn ends{behind}")),
         None if ahead > 0 => Some(behind.trim_start_matches("; ").to_string()),
         None => None,
     }
@@ -1585,24 +1655,78 @@ ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path (off) · ctrl+r rena
 
     #[test]
     fn queues_behind_a_person_or_another_message() {
-        assert_eq!(queue_reason(false, false, false, 0), None);
+        assert_eq!(queue_reason(false, false, false, false, 0), None);
         assert_eq!(
-            queue_reason(true, true, true, 0).as_deref(),
+            queue_reason(true, true, true, false, 0).as_deref(),
             Some("the person has a draft in its pane; it goes in once that is sent or cleared")
         );
         assert_eq!(
-            queue_reason(false, true, true, 2).as_deref(),
+            queue_reason(false, true, true, false, 2).as_deref(),
             Some("the person is typing in its pane; it goes in once they stop and its input box is empty; 2 messages are ahead of it")
         );
-        assert_eq!(queue_reason(false, false, false, 1).as_deref(), Some("1 message is ahead of it"));
+        assert_eq!(queue_reason(false, false, false, false, 1).as_deref(), Some("1 message is ahead of it"));
         // At work, no one in the way: its turn.
-        assert_eq!(queue_reason(false, false, true, 0).as_deref(), Some("it is at work; it goes in once its turn ends"));
+        assert_eq!(queue_reason(false, false, true, false, 0).as_deref(), Some("it is at work; it goes in once its turn ends"));
         assert_eq!(
-            queue_reason(false, false, true, 1).as_deref(),
+            queue_reason(false, false, true, false, 1).as_deref(),
             Some("it is at work; it goes in once its turn ends; 1 message is ahead of it")
         );
         assert_eq!(person_busy(false, false), None);
         assert_eq!(person_busy(false, true), Some("the person is typing in its pane"));
+    }
+
+    #[test]
+    fn a_message_sent_now_is_held_by_the_person_and_the_queue_not_the_turn() {
+        assert_eq!(queue_reason(false, false, true, true, 0), None);
+        assert_eq!(queue_reason(false, false, true, true, 1).as_deref(), Some("1 message is ahead of it"));
+        assert_eq!(
+            queue_reason(true, false, true, true, 0).as_deref(),
+            Some("the person has a draft in its pane; it goes in once that is sent or cleared")
+        );
+        assert_eq!(
+            queue_reason(false, true, true, true, 0).as_deref(),
+            Some("the person is typing in its pane; it goes in once they stop and its input box is empty")
+        );
+    }
+
+    #[test]
+    fn sends_now_with_claude_codes_own_chord() {
+        let ctrl_x_ctrl_s = Ok(vec![0x18, 0x13]);
+        assert_eq!(send_now_keys(None), ctrl_x_ctrl_s);
+        assert_eq!(send_now_keys(Some(r#"{"bindings":[]}"#)), ctrl_x_ctrl_s);
+        // Claude Code ignores a file it cannot read, for its defaults.
+        assert_eq!(send_now_keys(Some("{ not json")), ctrl_x_ctrl_s);
+        assert_eq!(send_now_keys(Some(r#"{"bindings":{"Chat":{}}}"#)), ctrl_x_ctrl_s);
+        // Only Chat binds the message box's keys.
+        let elsewhere = r#"{"bindings":[{"context":"Global","bindings":{"ctrl+x ctrl+s":null,"ctrl+k":"chat:sendNow"}}]}"#;
+        assert_eq!(send_now_keys(Some(elsewhere)), ctrl_x_ctrl_s);
+        // ctrl+enter alone is no key a terminal types; the default still works.
+        let enter = r#"{"bindings":[{"context":"Chat","bindings":{"ctrl+enter":"chat:sendNow"}}]}"#;
+        assert_eq!(send_now_keys(Some(enter)), ctrl_x_ctrl_s);
+    }
+
+    #[test]
+    fn sends_now_with_the_persons_own_chord() {
+        let rebound = r#"{"bindings":[{"context":"Chat","bindings":{
+            "ctrl+x ctrl+s":null, "ctrl+enter":"chat:sendNow", "meta+s":"chat:sendNow", "Control+K Ctrl+N":"chat:sendNow"}}]}"#;
+        assert_eq!(send_now_keys(Some(rebound)), Ok(vec![0x0b, 0x0e]));
+        // A key Claude Code refuses to bind, Enter's ctrl+m, is passed over.
+        let refused = r#"{"bindings":[{"context":"Chat","bindings":{"ctrl+m":"chat:sendNow","ctrl+y":"chat:sendNow"}}]}"#;
+        assert_eq!(send_now_keys(Some(refused)), Ok(vec![0x19]));
+    }
+
+    #[test]
+    fn says_what_to_bind_when_the_default_send_now_is_gone() {
+        for unbound in [
+            r#"{"bindings":[{"context":"Chat","bindings":{"ctrl+x ctrl+s":null}}]}"#,
+            r#"{"bindings":[{"context":"Chat","bindings":{"ctrl+x  ctrl+s":"chat:stash","ctrl+enter":"chat:sendNow"}}]}"#,
+            // A later block's binding replaces an earlier one's.
+            r#"{"bindings":[{"context":"Chat","bindings":{"ctrl+k":"chat:sendNow","ctrl+x ctrl+s":null}},
+                            {"context":"Chat","bindings":{"ctrl+k":null}}]}"#,
+        ] {
+            let err = send_now_keys(Some(unbound)).unwrap_err();
+            assert!(err.contains("\"chat:sendNow\" in the Chat context of ~/.claude/keybindings.json"), "{err}");
+        }
     }
 
     #[test]

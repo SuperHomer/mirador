@@ -725,6 +725,13 @@ pub enum Request {
         pane_id: Option<String>,
         #[serde(default)]
         force: bool,
+        /// Into the turn at work, rather than after it: a working Codex is
+        /// typed into at once (its steer), and a working Claude Code is
+        /// pressed its send-now key after the message, which it would
+        /// otherwise hold until its current step ends. Refused for any
+        /// other harness. Unlike `force`, it answers no permission prompt.
+        #[serde(default)]
+        now: bool,
         /// A card written by hand the message is for, by id or a prefix of
         /// one: it is logged on that card rather than on one of its own.
         #[serde(default)]
@@ -744,6 +751,15 @@ pub enum Request {
         pane_id: Option<String>,
         #[serde(default)]
         force: bool,
+    },
+    /// Types the messages `AgentSend` queued for `to` (found as it finds
+    /// it) now, past the person's draft and the agent's work, but not past
+    /// a question asked of the person; a working Claude Code is pressed
+    /// its send-now after each. Refused when none are queued.
+    AgentSendQueued {
+        to: String,
+        #[serde(default)]
+        pane_id: Option<String>,
     },
     /// Where a message `AgentSend` queued is, by the `queued.id` it answered with:
     /// `ahead` of it while still queued, `deliveredMs` once typed, neither

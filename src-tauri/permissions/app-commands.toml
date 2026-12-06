@@ -114,6 +114,7 @@ permissions = [
   "allow-gpu-sidebar",
   "allow-open-gpu",
   "allow-mark-pane-read",
+  "allow-send-queued-now",
   "allow-zoom-pane",
   "allow-load-graph",
   "allow-graph-show-commit",

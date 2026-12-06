@@ -12,7 +12,9 @@
 //! - otherwise it records its session through the real `mira claude-hook
 //!   session-start` (`E2E_MIRA`) — resuming `--resume`'s, or a new one —
 //!   and reads its terminal. A bracketed paste is one message; a message
-//!   is a turn: `prompt-submit`, a moment's work (`E2E_TURN_MS`), `stop`.
+//!   is a turn: `prompt-submit`, a moment's work (`E2E_TURN_MS`), `stop`;
+//!   its input box is up through the turn, as Claude Code's is, and what
+//!   is typed meanwhile is read once the turn is over.
 //!   A message containing `!draft` leaves `leftover` in its input box
 //!   after its turn, the cursor after it, as a box no one typed into.
 //!   A message containing `!ask` raises a permission prompt instead (a
@@ -28,7 +30,8 @@
 //!   shell's end wakes Claude Code with, as the next turn's prompt. A
 //!   message containing `!compact` first sends the `session-start` hook
 //!   Claude Code sends after compacting (`source: compact`).
-//!   `/exit` exits.
+//!   `/exit` exits. A control key it does not edit with is logged as a
+//!   `key` event, its byte, rather than typed.
 //!   `!size` (as either) prints its terminal's size, `stty size`'s rows and
 //!   columns: the size whatever draws the pane last gave its PTY. `!menu`
 //!   (as either) draws a numbered menu as its last lines, `❯ 1. Yes`, and
@@ -96,7 +99,9 @@ struct LineEditor {
 
 impl LineEditor {
     fn new() -> Self {
-        let _ = std::process::Command::new("stty").args(["-icanon", "-echo", "min", "1"]).status();
+        // No flow control either, as a raw-mode one has none (libuv's raw
+        // mode clears IXON): Ctrl+S is a key, not a pause.
+        let _ = std::process::Command::new("stty").args(["-icanon", "-echo", "-ixon", "min", "1"]).status();
         LineEditor { input: std::io::Read::bytes(std::io::stdin().lock()), line: Vec::new(), at: 0 }
     }
 
@@ -129,6 +134,11 @@ impl LineEditor {
                 0x01 if !pasting => self.home(),
                 0x05 if !pasting => self.end(),
                 0x7f | 0x08 if !pasting => self.backspace(),
+                // Any other control key, Claude Code's send-now chord
+                // (Ctrl+X Ctrl+S) among them: logged, not typed.
+                0x00..=0x1f if !pasting && b != b'\t' => {
+                    log(serde_json::json!({ "event": "key", "pane": std::env::var("MIRA_PANE").ok(), "byte": b }));
+                }
                 _ => {
                     utf8.push(b);
                     if let Ok(text) = std::str::from_utf8(&utf8) {
@@ -837,7 +847,13 @@ fn main() {
                 transcript_turn(path, turns, &message);
             }
         }
+        // At work, its input box stays up, as Claude Code's does, for a
+        // message to be typed in and held until the step ends; what is
+        // typed is read once the turn is over. The box gives way to the
+        // turn's last line.
+        input_box();
         std::thread::sleep(turn);
+        print!("\r\x1b[K");
         println!("done: {}", message.lines().next().unwrap_or_default());
         hook("stop", serde_json::json!({ "session_id": session }));
         log(serde_json::json!({ "event": "turn-done", "pid": pid, "pane": pane }));

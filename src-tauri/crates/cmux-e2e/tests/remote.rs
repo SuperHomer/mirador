@@ -416,7 +416,7 @@ fn a_plain_agent_runs_on_the_remote() {
     let listed = agents.iter().find(|a| a["paneId"] == pane.as_str()).unwrap_or_else(|| sb.fail("not in agent list"));
     assert_eq!((listed["harness"].as_str(), listed["remoteHost"].as_str()), (Some("claude"), Some("box")), "{listed}");
 
-    sb.call(Request::AgentSend {
+    sb.call(Request::AgentSend { now: false,
         to: pane.clone(),
         message: "hello from here".into(),
         pane_id: Some(first.clone()),
@@ -638,7 +638,7 @@ fn a_remote_agent_outlives_its_connection() {
         None => s.contains("❯"),
     });
     sb.wait_for("the app's socket forwarded again", LONG, || std::os::unix::net::UnixStream::connect(&socket).ok());
-    sb.call(Request::AgentSend {
+    sb.call(Request::AgentSend { now: false,
         to: pane.clone(),
         message: "hello after the drop".into(),
         pane_id: Some(first.clone()),
@@ -838,7 +838,7 @@ fn a_team_runs_on_the_remote() {
         (reporting(&planner) && reporting(&reviewer)).then_some(())
     });
 
-    sb.call(Request::AgentSend {
+    sb.call(Request::AgentSend { now: false,
         to: reviewer.clone(),
         message: "hello from here".into(),
         pane_id: Some(first.clone()),
@@ -872,7 +872,7 @@ fn a_team_runs_on_the_remote() {
     assert!(!sb.snapshot()["tabs"].to_string().contains(&reviewer), "the old pane is closed");
     let start = sb.wait_for("the restarted reviewer's start", LONG, || sb.events("start", &reopened).into_iter().next());
     assert_eq!(start["cwd"], dir.as_str(), "{start}");
-    sb.call(Request::AgentSend {
+    sb.call(Request::AgentSend { now: false,
         to: "reviewer".into(),
         message: "welcome back".into(),
         pane_id: Some(planner.clone()),
@@ -909,7 +909,7 @@ fn a_team_runs_on_the_remote() {
     // waiting for nothing: the agent is started over ssh first, and its
     // pane attaches to it only after. The send waits for the attach
     // rather than being refused.
-    sb.call(Request::AgentSend {
+    sb.call(Request::AgentSend { now: false,
         to: name.clone(),
         message: "hello, new one".into(),
         pane_id: Some(planner.clone()),

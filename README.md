@@ -718,7 +718,7 @@ something — `send-input`, `new-tab`, `run`, `agent new`, `team start`,
 `quit`, `browser` — still asks. So does `--force` on `agent send` and
 `team clear`, which would answer another member's permission prompt —
 even in a role of yours that allows `Bash(mira *)`: in Claude Code, ask
-beats allow.
+beats allow. `--now` on `agent send`, which answers no prompt, does not.
 
 ```markdown
 ---

@@ -529,12 +529,17 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
             let pane = crate::settings::open_computers(app.clone(), app.state(), pane_id, tab)?;
             Ok(json!({ "paneId": pane }))
         }
-        Request::AgentSend { to, message, pane_id, force, card, title } => {
-            let (pane, queued) = crate::handoff::send(app, &to, &message, pane_id, force, card, title)?;
+        Request::AgentSend { to, message, pane_id, force, now, card, title } => {
+            let (pane, queued) = crate::handoff::send(app, &to, &message, pane_id, force, now, card, title)?;
             Ok(match queued {
                 Some(q) => json!({ "paneId": pane, "queued": { "id": q.id, "ahead": q.ahead, "why": q.why } }),
                 None => json!({ "paneId": pane }),
             })
+        }
+        Request::AgentSendQueued { to, pane_id } => {
+            let pane = crate::handoff::find(&state, &to, pane_id)?;
+            let pushed = crate::handoff::push_queued(&state, &pane, &to)?;
+            Ok(json!({ "paneId": pane, "pushed": pushed }))
         }
         Request::AgentQueued { message_id: id } => {
             let (ahead, delivered) = crate::handoff::queued(&state, id);

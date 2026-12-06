@@ -33,6 +33,7 @@ import {
   installUpdate,
   quitEndingSessions,
   zoomTerminals,
+  sendQueuedNow,
 } from "../bindings";
 import { useWorkspaceStore, activeTab } from "../state/workspaceStore";
 import { useUpdateStore } from "../state/updateStore";
@@ -369,6 +370,22 @@ export const actions: ActionDef[] = [
         .getState()
         .snapshot?.agents.find((a) => a.paneId === pane);
       if (pane && agent?.hasActivity) useUiStore.getState().openActivity(pane);
+    },
+  },
+  {
+    id: "send_queued_now",
+    title: "Agents: Send Queued Messages Now",
+    group: "agents",
+    hint: "past the draft and the turn",
+    // The messages `mira agent send` holds for the focused agent, typed
+    // now: what clicking its "messages waiting" label does.
+    run: () => {
+      const pane = actionPane();
+      const agent = useWorkspaceStore
+        .getState()
+        .snapshot?.agents.find((a) => a.paneId === pane);
+      if (pane && agent && agent.queued > 0)
+        void sendQueuedNow(pane).catch((e) => reportFailure("Send queued messages", e));
     },
   },
   {
