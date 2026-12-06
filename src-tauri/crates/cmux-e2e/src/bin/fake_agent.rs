@@ -28,7 +28,8 @@
 //!   shell's end wakes Claude Code with, as the next turn's prompt. A
 //!   message containing `!compact` first sends the `session-start` hook
 //!   Claude Code sends after compacting (`source: compact`).
-//!   `/exit` exits.
+//!   `/exit` exits. A control key it does not edit with is logged as a
+//!   `key` event, its byte, rather than typed.
 //!   `!size` (as either) prints its terminal's size, `stty size`'s rows and
 //!   columns: the size whatever draws the pane last gave its PTY. `!menu`
 //!   (as either) draws a numbered menu as its last lines, `❯ 1. Yes`, and
@@ -96,7 +97,9 @@ struct LineEditor {
 
 impl LineEditor {
     fn new() -> Self {
-        let _ = std::process::Command::new("stty").args(["-icanon", "-echo", "min", "1"]).status();
+        // No flow control either, as a raw-mode one has none (libuv's raw
+        // mode clears IXON): Ctrl+S is a key, not a pause.
+        let _ = std::process::Command::new("stty").args(["-icanon", "-echo", "-ixon", "min", "1"]).status();
         LineEditor { input: std::io::Read::bytes(std::io::stdin().lock()), line: Vec::new(), at: 0 }
     }
 
@@ -129,6 +132,11 @@ impl LineEditor {
                 0x01 if !pasting => self.home(),
                 0x05 if !pasting => self.end(),
                 0x7f | 0x08 if !pasting => self.backspace(),
+                // Any other control key, Claude Code's send-now chord
+                // (Ctrl+X Ctrl+S) among them: logged, not typed.
+                0x00..=0x1f if !pasting && b != b'\t' => {
+                    log(serde_json::json!({ "event": "key", "pane": std::env::var("MIRA_PANE").ok(), "byte": b }));
+                }
                 _ => {
                     utf8.push(b);
                     if let Ok(text) = std::str::from_utf8(&utf8) {

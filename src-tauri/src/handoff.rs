@@ -195,13 +195,17 @@ pub fn find(state: &AppState, name: &str, caller: Option<String>) -> Result<Stri
 /// already wait for it. Pasted into a draft, it would be merged into it
 /// and sent with it (#244); into Codex's running turn, Codex takes it as a
 /// steer and may drop what it was doing (#246). `force` types it now, into
-/// either.
+/// either. `now` types it into a working agent's turn, not the person's
+/// draft, and presses a working Claude Code's send-now key after it: see
+/// [`send_now_keys`].
+#[allow(clippy::too_many_arguments)]
 pub fn send(
     app: &tauri::AppHandle,
     to: &str,
     message: &str,
     caller: Option<String>,
     force: bool,
+    now: bool,
     card: Option<String>,
     title: Option<String>,
 ) -> Result<(String, Option<Queued>), String> {
@@ -220,7 +224,9 @@ pub fn send(
             .ok_or_else(|| format!("{to} runs no agent: a message would run in its shell as a command"))?;
         Ok::<_, String>((m.status(), m.harness()))
     };
-    cmux_core::handoff::can_receive(status(state)?.0, force).map_err(|e| format!("{to}: {e}"))?;
+    let (first, harness) = status(state)?;
+    cmux_core::handoff::can_receive(first, force).map_err(|e| format!("{to}: {e}"))?;
+    let send_now = if now { Some(send_now_keys(state, &pane, to, harness)?) } else { None };
     wait_attached(state, &pane);
     if !state.pty.is_running(&pane) {
         // A remote agent's pane with no terminal is between attaches:
@@ -248,14 +254,18 @@ pub fn send(
     let (paste, enter) = cmux_core::handoff::keystrokes(message, from.as_deref())?;
     if !force {
         // At work is Codex's screen alone (#246): Codex takes a message
-        // typed mid-turn as a steer. A working Claude Code still gets it
-        // now, and takes it at its next tool call; and it runs no Stop hook
-        // when the person interrupts it with Esc, so a status left at
-        // Working would hold every message to that agent.
+        // typed mid-turn as a steer, which is what `now` asks for. A
+        // working Claude Code still gets it now, and holds it in its input
+        // box until its current step ends, or `now` presses its send-now
+        // key; and it runs no Stop hook when the person interrupts it with
+        // Esc, so a status left at Working would hold every message to
+        // that agent.
         let (draft, typed, at_work) = person_in(app, state, &pane, harness);
         let mut queues = state.queued.lock().unwrap();
         let ahead = queues.get(&pane).map_or(0, |q| q.len());
-        if let Some(why) = cmux_core::handoff::queue_reason(draft, typed, at_work, ahead) {
+        // Queued, a message sent now goes in once the agent is idle, when
+        // nothing holds it: it needs no send-now key then.
+        if let Some(why) = cmux_core::handoff::queue_reason(draft, typed, at_work, now, ahead) {
             let id = state.next_queued.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let queued = Queued { id, ahead, why };
             let message = Message { id, message: message.to_string(), from, card, title, paste, enter };
@@ -273,10 +283,43 @@ pub fn send(
             return Ok((pane, Some(queued)));
         }
     }
-    type_message(app, state, &pane, harness, &paste, &enter)?;
+    // Only a Claude Code at work has the message to push in: an idle one
+    // takes it with the Enter. Its status from before the Enter, which
+    // starts a turn of an idle one.
+    let send_now = send_now.flatten().filter(|_| status == Some(cmux_protocol::AgentStatus::Working));
+    type_message(app, state, &pane, harness, &paste, &enter, send_now.as_deref())?;
     let from = from.unwrap_or_else(|| "you".into());
     crate::tasks::given(app, cmux_protocol::TaskSource::AgentSend, from, &pane, message, card, title);
     Ok((pane, None))
+}
+
+/// The keys `send --now` presses after a message to `pane`'s agent, refused
+/// before anything is typed when it has none: Claude Code's send-now
+/// (`Some`); none for Codex, which takes a message typed into its turn as
+/// a steer (`None`). The person's own binding is read from the
+/// `keybindings.json` of the config directory the agent runs with — its
+/// account's (`CLAUDE_CONFIG_DIR`, or where its transcript lies), else
+/// `~/.claude`. An agent on a remote runs with the file on that machine,
+/// which the app does not read: there it is Claude Code's default.
+fn send_now_keys(state: &AppState, pane: &str, to: &str, harness: Option<cmux_protocol::Harness>) -> Result<Option<Vec<u8>>, String> {
+    use cmux_protocol::Harness;
+    match harness {
+        Some(Harness::Claude) => {
+            let (remote, pid, transcript) = {
+                let meta = state.meta.lock().unwrap();
+                let m = meta.get(pane);
+                (m.is_some_and(|m| m.remote_host.is_some()), m.and_then(|m| m.agent_pid), m.and_then(|m| m.agent_transcript.clone()))
+            };
+            let dir = (!remote)
+                .then(|| state.agent_accounts.lock().unwrap().config_dir(pid, transcript.as_deref()))
+                .map(|account| account.or_else(cmux_core::claude_integration::claude_dir));
+            let file = dir.flatten().and_then(|dir| std::fs::read_to_string(dir.join("keybindings.json")).ok());
+            cmux_core::handoff::send_now_keys(file.as_deref()).map(Some).map_err(|e| format!("{to}: {e}"))
+        }
+        Some(Harness::Codex) => Ok(None),
+        Some(other) => Err(format!("{to} runs {}, which has no send-now: send without --now", other.label())),
+        None => Err(format!("{to}'s harness is not known, so it has no send-now: send without --now")),
+    }
 }
 
 /// A message `send` queued: its id, how many were ahead of it, and why it
@@ -378,7 +421,7 @@ fn deliver(app: tauri::AppHandle, pane: String) {
             queues.get(&pane).and_then(|q| q.front()).map(|m| (m.id, m.paste.clone(), m.enter.clone()))
         };
         let Some((id, paste, enter)) = head else { return };
-        if type_message(&app, state, &pane, harness, &paste, &enter).is_err() {
+        if type_message(&app, state, &pane, harness, &paste, &enter, None).is_err() {
             continue;
         }
         state.delivered.lock().unwrap().insert(id, crate::runs::now_ms());
@@ -442,6 +485,7 @@ fn type_message(
     harness: Option<cmux_protocol::Harness>,
     paste: &[u8],
     enter: &[u8],
+    send_now: Option<&[u8]>,
 ) -> Result<(), String> {
     // Held from before the screen is read: Codex's read can take seconds,
     // and a key pressed then would land under the paste.
@@ -459,6 +503,11 @@ fn type_message(
     // as part of the paste and leave the message unsent.
     std::thread::sleep(cmux_core::handoff::enter_delay(harness));
     state.pty.write(pane, enter)?;
+    if let Some(keys) = send_now {
+        // On a read of its own too, once the Enter has queued the message.
+        std::thread::sleep(cmux_core::handoff::enter_delay(harness));
+        state.pty.write(pane, keys)?;
+    }
     drop(typing);
     Ok(())
 }

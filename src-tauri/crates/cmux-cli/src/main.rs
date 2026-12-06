@@ -644,6 +644,13 @@ enum AgentAction {
         /// turn rather than queue it.
         #[arg(long)]
         force: bool,
+        /// Into the agent's turn at work, not after it: for Claude Code,
+        /// press its send-now key after the message, so it goes in at once
+        /// rather than after the current step; for Codex, type it into the
+        /// running turn as a steer rather than queue it. Refused for other
+        /// harnesses. Never answers a permission prompt, as --force does.
+        #[arg(long)]
+        now: bool,
         /// The card the message is for, written with `task add` (its id,
         /// or the start of it): logged on that card, not on a new one.
         #[arg(long)]
@@ -1289,13 +1296,14 @@ fn run(cli: Cli) -> Result<(), String> {
                 pane_id: own_pane(),
                 target: tab.then(|| "tab".to_string()),
             },
-            AgentAction::Send { to, message, force, card, title, wait, timeout } => {
+            AgentAction::Send { to, message, force, now, card, title, wait, timeout } => {
                 let started = now_ms();
                 let resp = send_request(Request::AgentSend {
                     to: to.clone(),
                     message: message.join(" "),
                     pane_id: own_pane(),
                     force,
+                    now,
                     card,
                     title,
                 })?;
@@ -4007,6 +4015,12 @@ mod tests {
             panic!()
         };
         assert_eq!((message.join(" ").as_str(), card.as_deref()), ("use -v", Some("ab12")));
+        let Command::Agent { action: AgentAction::Send { message, now, force, wait, .. } } =
+            parse(&["agent", "send", "worker", "--now", "--force", "stop", "--wait"])
+        else {
+            panic!()
+        };
+        assert_eq!((message.join(" ").as_str(), now, force, wait), ("stop", true, true, true));
     }
 
     #[test]

@@ -178,7 +178,7 @@ fn drafts_seen_in(name: &str, role: &str) {
         format!("cursor {} on:\n{}", read["cursor"], read["text"].as_str().unwrap_or_default())
     };
     let send = |message: &str| {
-        sb.request(Request::AgentSend { title: None, to: pane.clone(), message: message.into(), pane_id: Some(first.clone()), force: false, card: None })
+        sb.request(Request::AgentSend { now: false, title: None, to: pane.clone(), message: message.into(), pane_id: Some(first.clone()), force: false, card: None })
             .unwrap_or_else(|e| sb.fail(&format!("send: {e}; {}", look())))
     };
     // Past the window in which typing alone holds a message back
