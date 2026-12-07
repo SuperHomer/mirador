@@ -448,9 +448,14 @@ ships without it. A feature a user would notice — a new pane type, a new
 site in the same PR or the one right after: its card in
 `web/src/components/Features.tsx`, `CliShowcase.tsx` for a new command,
 and a showcase section of its own when it is a headline (as the diff pane
-and the commit graph have). A changed feature corrects its card — the
-"Session persistence" card described the old restore for two releases
-after processes started surviving the quit. Shortcuts go through
+and the commit graph have). Merging it does not publish it: the site is
+deployed when the next release is published (`release.yml`'s `site` job),
+so it never describes a feature no download has. A fix to the site alone
+goes out by hand with `gh workflow run deploy-web.yml --ref main`, which
+deploys main as it is — unreleased features on main included, so mind
+what main's `web/` says before running it. A changed feature corrects its
+card — the "Session persistence" card described the old restore for two
+releases after processes started surviving the quit. Shortcuts go through
 `BothKeys` in `web/src/components/Keys.tsx`, which shows the macOS and the
 Windows/Linux key side by side: the page is static and gets shared, so it
 never guesses the reader's OS. Check the rendered page, not the bundle
@@ -474,8 +479,9 @@ git tag vX.Y.Z && git push origin vX.Y.Z
 
 The tag push runs `release.yml`: it checks the tag matches
 `tauri.conf.json` and that the draft exists, builds both platforms, attaches
-everything, and publishes the draft last. Never publish it by hand — that
-reopens the window where `/releases/latest/` names a release with no
+everything, and publishes the draft last, then deploys the site from the
+tag. Never publish the draft by hand — that reopens the window where
+`/releases/latest/` names a release with no
 `latest-<target>-<arch>.json` and every running app's update check 404s,
 which is what the old publish-then-build order did. A failed build leaves
 an invisible draft; re-run the failed jobs.
