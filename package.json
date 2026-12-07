@@ -11,7 +11,8 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "build:cli": "node scripts/build-cli.mjs",
-    "check:prices": "node scripts/check-prices.mjs"
+    "check:prices": "node scripts/check-prices.mjs",
+    "check:versions": "node scripts/check-versions.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.12.4",

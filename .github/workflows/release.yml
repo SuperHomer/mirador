@@ -37,6 +37,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # A release commit bumps the version in five files. v0.1.53 left the npm
+      # lockfile a release behind, and nothing noticed until an unrelated
+      # npm install carried the fix.
+      - name: Every release file names the same version
+        run: node scripts/check-versions.mjs
+
       - name: The tag names the version being built, and a draft is waiting
         env:
           GH_TOKEN: ${{ github.token }}
