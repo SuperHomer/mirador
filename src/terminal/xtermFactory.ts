@@ -1,4 +1,4 @@
-import { IBufferLine, IDisposable, ILink, IMarker, ITerminalAddon, Terminal } from "@xterm/xterm";
+import { IBuffer, IBufferLine, IDisposable, ILink, IMarker, ITerminalAddon, Terminal } from "@xterm/xterm";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { ClipboardAddon } from "@xterm/addon-clipboard";
@@ -283,6 +283,8 @@ const MESSAGE_ROWS_ABOVE = 30;
 /** The most a pass waits after output, a scroll or a resize. */
 const MESSAGE_PASS_MS = 100;
 
+type DrawnSpan = { marker: IMarker; x: number; width: number; text: string };
+
 /**
  * Colors the messages agents send each other with `mira agent send` in
  * the pane of the agent that received them, so a person watching can
@@ -298,13 +300,20 @@ const MESSAGE_PASS_MS = 100;
  * resize — not reset by each write, so a pane streaming output is not
  * starved of passes. It reads the screen and `MESSAGE_ROWS_ABOVE` rows
  * above it, and asks Rust only when a row holds `[message`, which every
- * header starts with, even one the TUI wrapped. The decorations of the
- * last pass stay while the next finds the same spans and xterm has not
- * dropped them (a full repaint, `CSI J`, disposes the markers on the rows
- * it clears), so a busy pane does not flicker. An answer that comes after
- * a newer pass began is dropped, and a span is placed only on a row that
- * still reads as it was sent: with full scrollback each new line shifts
- * every row's index while Rust answers.
+ * header starts with, even one the TUI wrapped.
+ *
+ * Each span keeps its own decoration from one pass to the next, and goes
+ * only when xterm disposes its marker (a full repaint, `CSI J`, disposes
+ * the markers on the rows it clears), when its row's text changes, or
+ * when Rust finds other spans on its row. Rebuilding them all whenever a
+ * pass found anything different — which a scroll does, since the rows
+ * read move with it — painted frames with no color and made it blink.
+ * So a span stays after its row leaves the rows read, or its header
+ * scrolls too far above for Rust to recognize it: its text is the same,
+ * so it is still that message. An answer that comes after a newer pass
+ * began is dropped, and a span is placed only on a row that still reads
+ * as it was sent: with full scrollback each new line shifts every row's
+ * index while Rust answers.
  *
  * The color is a decoration's foregroundColor, which the WebGL and DOM
  * renderers both draw per cell, on whichever buffer is active, by row
@@ -317,7 +326,9 @@ class ReceivedMessages implements ITerminalAddon {
   private color: string | null = null;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private pass = 0;
-  private drawn: { key: string; markers: IMarker[] } = { key: "", markers: [] };
+  /** A marker follows its row as the buffer scrolls or trims, so its
+   *  line is where the span is now; `text` is that row when placed. */
+  private drawn: DrawnSpan[] = [];
   private subscriptions: IDisposable[] = [];
 
   activate(term: Terminal) {
@@ -360,8 +371,19 @@ class ReceivedMessages implements ITerminalAddon {
 
   private clear() {
     // A marker's decorations go with it.
-    this.drawn.markers.forEach((m) => m.dispose());
-    this.drawn = { key: "", markers: [] };
+    this.drawn.forEach((span) => span.marker.dispose());
+    this.drawn = [];
+  }
+
+  /** Drops the spans xterm disposed, and those whose row was rewritten. */
+  private prune(buffer: IBuffer) {
+    this.drawn = this.drawn.filter((span) => {
+      const keep =
+        !span.marker.isDisposed &&
+        buffer.getLine(span.marker.line)?.translateToString(true) === span.text;
+      if (!keep) span.marker.dispose();
+      return keep;
+    });
   }
 
   private async run() {
@@ -373,7 +395,7 @@ class ReceivedMessages implements ITerminalAddon {
     const last = Math.min(buffer.length - 1, buffer.viewportY + term.rows - 1);
     const rows: string[] = [];
     for (let i = first; i <= last; i++) rows.push(buffer.getLine(i)?.translateToString(true) ?? "");
-    if (!rows.some((row) => row.includes("[message"))) return this.clear();
+    if (!rows.some((row) => row.includes("[message"))) return this.prune(buffer);
     let spans;
     try {
       spans = await terminalMessageRows(rows);
@@ -394,21 +416,26 @@ class ReceivedMessages implements ITerminalAddon {
       if (end <= start) return [];
       const { cellOf, widthOf } = cellsOf(term, line);
       const x = cellOf[start];
-      return [{ y: first + row, x, width: cellOf[end - 1] + widthOf[end - 1] - x }];
+      return [{ y: first + row, x, width: cellOf[end - 1] + widthOf[end - 1] - x, text: rows[row] }];
     });
     if (moved) this.schedule();
-    const key = JSON.stringify([color, placed]);
-    if (key === this.drawn.key && !this.drawn.markers.some((m) => m.isDisposed)) return;
-    this.clear();
+    this.prune(buffer);
+    const same = (a: { y: number; x: number; width: number }, b: DrawnSpan) =>
+      a.y === b.marker.line && a.x === b.x && a.width === b.width;
+    const answered = new Set(placed.map(({ y }) => y));
+    this.drawn = this.drawn.filter((span) => {
+      const keep = !answered.has(span.marker.line) || placed.some((p) => same(p, span));
+      if (!keep) span.marker.dispose();
+      return keep;
+    });
     const cursor = buffer.baseY + buffer.cursorY;
-    const markers: IMarker[] = [];
-    for (const { y, x, width } of placed) {
-      const marker = term.registerMarker(y - cursor);
+    for (const span of placed) {
+      if (this.drawn.some((d) => same(span, d))) continue;
+      const marker = term.registerMarker(span.y - cursor);
       if (!marker) continue;
-      markers.push(marker);
-      term.registerDecoration({ marker, x, width, foregroundColor: color });
+      this.drawn.push({ marker, x: span.x, width: span.width, text: span.text });
+      term.registerDecoration({ marker, x: span.x, width: span.width, foregroundColor: color });
     }
-    this.drawn = { key, markers };
   }
 }
 
