@@ -37,6 +37,41 @@ fn a_pane_mounts_and_its_terminal_echoes() {
     assert!(cwd.ends_with("proj"), "the first pane works in defaultCwd, not {cwd:?}");
 }
 
+/// With persistSessions on, as it is by default, a new tab's pane runs its
+/// shell under a session holder (`mira __hold`) rather than straight from
+/// the app — a path the other tests, all with persistence off, never take.
+/// On Windows such a pane once showed a cursor and no shell (#354), and
+/// only after a few tabs, so this opens a dozen and types into the last.
+#[test]
+fn a_new_tab_with_persistence_on_runs_its_shell() {
+    e2e!();
+    let mut sb = Sandbox::new("newtab");
+    let path = sb.config.join("mirador/mirador.json");
+    let mut cfg: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    cfg["persistSessions"] = Value::Bool(true);
+    std::fs::write(&path, cfg.to_string()).unwrap();
+    sb.launch();
+    sb.first_pane();
+
+    for _ in 0..12 {
+        let (code, _, err) = sb.mira(None, &["new-tab"]);
+        assert_eq!(code, 0, "mira new-tab: {err}");
+    }
+    let pane = sb.panes().pop().unwrap();
+    sb.wait_for("the last tab's pane to mount", LONG, || sb.screen(&pane));
+    sb.type_into(&pane, "echo tab-$((6*7))\r");
+    sb.wait_for("the shell's answer", LONG, || {
+        sb.screen(&pane).filter(|s| s.lines().any(|l| l.trim() == "tab-42"))
+    });
+    // A holder runs it, in this sandbox's runtime directory: otherwise the
+    // test proved only the path every other test already takes.
+    let holder = format!("mira __hold --pane {pane} --socket {}/", sb.runtime.display());
+    assert!(cmux_e2e::process_running(&holder), "no holder for {pane}");
+    let tab = sb.snapshot()["tabs"].as_array().unwrap().last().cloned().unwrap();
+    let cwd = tab["cwd"].as_str().unwrap_or_default().to_string();
+    assert!(cwd.ends_with("proj"), "a new tab works in defaultCwd, not {cwd:?}");
+}
+
 /// Output the app strips before the terminal sees it is not output the
 /// terminal owes an ack for. 3 MB of OSC 99 with an empty payload — a
 /// notification sequence the scanner drops, and that raises nothing —
