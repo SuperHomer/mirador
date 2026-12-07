@@ -12,7 +12,8 @@ name: Release
 #   gh release create vX.Y.Z --draft --title "vX.Y.Z — …" --notes-file notes.md
 #   git tag vX.Y.Z && git push origin vX.Y.Z
 # The draft must exist before the tag is pushed: its body is the What's New
-# pane and goes into the update manifests, so notes come first.
+# pane and goes into the update manifests, so notes come first. Once the
+# release is published, the site is deployed from the tag.
 on:
   push:
     tags: ["v*"]
@@ -195,3 +196,20 @@ jobs:
           TAG: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
         run: gh release edit "$TAG" --repo "$REPO" --draft=false --latest
+
+  # The site describes the released app, so it goes out with the release.
+  # Dispatched rather than calling pages.yml here: a called workflow deploys
+  # on this run's ref, the tag, and the github-pages environment accepts
+  # deploys from main only. The dispatched run is on main and builds the tag.
+  site:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Deploy the site from the release tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: gh workflow run deploy-web.yml --repo "$REPO" --ref main -f ref="$TAG"

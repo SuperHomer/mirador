@@ -1,14 +1,24 @@
 name: Deploy landing page
 
-# Rebuild the site whenever the web/ source changes on main.
+# The site describes the released app, so it is deployed when a release is
+# published, not when web/ changes on main. Deploying on every merge put a
+# feature on the site as soon as its PR added it there, before any release
+# had it: Antigravity was advertised from 2026-12-04 until v0.1.53 shipped it
+# on 2026-12-07.
+#
+# release.yml dispatches this after publishing, on main, building the
+# release tag. It runs on main because that is the only ref the github-pages
+# environment accepts a deploy from; the tag is what gets built. By hand,
+# `gh workflow run deploy-web.yml --ref main` deploys main as it is, e.g. for
+# a fix to the site alone.
 on:
-  push:
-    branches: [main]
-    paths:
-      - "web/**"
-      - ".github/workflows/pages.yml"
-      - ".github/workflows/deploy-web.yml"
   workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref to build, e.g. a release tag. Empty = the branch dispatched on."
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -18,3 +28,5 @@ permissions:
 jobs:
   pages:
     uses: ./.github/workflows/pages.yml
+    with:
+      ref: ${{ inputs.ref }}

@@ -1,10 +1,11 @@
 name: Build landing page
 
-# The landing page had no CI at all: no build workflow watched `web/**`, and
-# deploy-web.yml only runs after a merge to main. So a change that broke the
-# page — or a dependency bump that broke the build — was discovered by the
-# deploy, in public. This is the same `tsc -b && vite build` the deploy runs,
-# on the pull request instead.
+# The landing page had no CI at all: no build workflow watched `web/**`, so a
+# change that broke the page — or a dependency bump that broke the build —
+# was discovered by the deploy, in public. The deploy now runs only after a
+# release (deploy-web.yml), which makes this the only check of web/ before
+# it reaches main. It is the same `tsc -b && vite build` the deploy runs, on
+# the pull request instead.
 on:
   push:
     branches: [main]
