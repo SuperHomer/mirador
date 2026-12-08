@@ -895,6 +895,27 @@ team member's name first, then a Claude session's, then a role's; the
 first kind that matches must match exactly one pane — or takes any pane id.
 `<team>/<name>` looks the name up the same way in the tab running team
 `<team>` (`mira team list` names them).
+
+**A Codex with a thread is not typed into.** A message for a running
+Codex whose thread Mirador has recorded (from its first turn on) is
+handed to it with `codex queue --thread <id> --message <text>`, the
+sender's header included: it runs at once when Codex is idle, and as a
+turn of its own after the one at work, never as a steer; a draft in its
+input box is left alone. So no screen is read, and neither the person's
+draft nor Codex's turn holds the message back. `codex queue` runs with
+the Codex process's own `CODEX_HOME` and PATH, and is killed after 5 s.
+A Codex in a pane on a remote is handed its messages the same way, over
+ssh, under the login shell's PATH and `CODEX_HOME` there (a wrong
+`CODEX_HOME` finds no thread and says so, and the message is typed). The
+first Codex with `codex queue` is 0.149.0.
+
+The message is **typed** instead, as below, for every other harness, and
+for a Codex before its first turn (no thread yet), one older than
+0.149.0, one whose `codex queue` fails or does not answer in time, and
+with `--now`, which asks for a steer. On Windows the app sees no
+processes, so it never knows a Codex is running there: every message to a
+Codex there is typed.
+
 It writes the message as a bracketed paste (`ESC[200~ … ESC[201~`), every
 control character but newline and tab removed so nothing in it can end
 the paste, then Enter as a separate write. When the caller is an agent the
@@ -931,13 +952,13 @@ glyph or past it, and by whether what follows it is drawn dim, since an
 empty box shows a dim placeholder — or whose pane
 the person typed into in the last 2 s, is **queued** instead, and so is
 any message for a pane that already has some queued, to keep their order.
-A message for a **Codex agent at work on a turn** — its screen showing
+A message typed to a **Codex agent at work on a turn** — its screen showing
 `• Working (… esc to interrupt)` over its input box — is queued too, to go
 in once the turn ends: Codex takes a message entered mid-turn as a steer,
 and may drop what it was doing. Any other agent at work takes a message at
 once, as before: Claude Code holds a message entered mid-turn in its
 input box until its current step ends, agy queues it for after the turn.
-Every message is typed, agy's too: its programmatic inputs (`agy -p`,
+Every message but Codex's is typed, agy's too: its programmatic inputs (`agy -p`,
 `agy acp`) run an agent of their own, headless, that cannot reach the one
 in the pane.
 `send` answers at once: `queued for lead: the person has a draft in its
@@ -952,6 +973,20 @@ quit; while any wait, the agent's bar (and its card on the board) shows
 `2 messages waiting`, and `agent list` gives the count as `queued`. While a message is being typed, keys the person presses in that
 pane are held and typed after its Enter. `--force` types at once, into a
 draft or a Codex agent's running turn too.
+
+A typed message is checked after its Enter: within 2 s it has to leave
+the input box (the box's first line no longer the one it was typed on;
+for Pi, OpenCode and agy, which draw no glyph, the screen no longer as
+it was), or a turn has to start (Codex's status line, or a hook status
+the agent did not have). If not, Enter is pressed once more and it is
+checked again. A message still in the box then fails the send, `typed
+but not submitted: the message is still in its input box`, exit 1, and
+the pane gets the attention ring, as a failed turn does. One the queue
+typed is taken off the queue and not typed again, and `send --wait` on it
+exits 1 saying so. Until a look shows the box without it, it counts as
+the person's draft: the next messages wait behind it rather than being
+pasted in with it. A screen that cannot be read proves nothing, and the
+message counts as sent.
 
 `--now` sends a message into the turn at work rather than after it, to
 pause or redirect an agent. For Claude Code it presses send-now after the
@@ -979,9 +1014,25 @@ until it shows its input box again. Only the messages queued when it is
 run are pushed; one sent after waits its turn. It is refused when none
 are queued. In the app, clicking an agent's `2 messages waiting` label —
 in its bar or its card's header — or the palette's *Agents: Send Queued
-Messages Now* on the focused agent does the same. `--wait` on a queued message first waits for it to go in, then
-for the turn it starts; if the timeout runs out first it says the message
-is still queued (exit 124).
+Messages Now* on the focused agent does the same. A count made only of
+messages handed to Codex cannot be pushed: Codex already holds them.
+
+`--wait` on a queued message first waits for it to go in, then for the
+turn it starts; if the timeout runs out first it says the message is
+still queued (exit 124). A message handed to Codex counts as waiting
+(`queued` in `agent list`, the bar's `messages waiting`) until the turn
+carrying it starts, and `--wait` on it ends when that turn ends: matched
+by Codex's turn id and the message's exact text (as Codex's rollout and
+its notify tell them), not by which turn ends first. It exits 0 then; 2
+if the agent asks a person something after the send; 3 if its Codex
+stopped first; 124 at the timeout.
+
+**After an Esc.** When the person interrupts Codex with Esc, the messages
+handed to it stay with Codex, unrun, until the person's next prompt has
+run; then each runs after it as a turn of its own. Waiting, or handing it
+another message, releases none, and Codex's screen shows nothing pending.
+The count goes on showing them, and `send --wait` waits that long, or
+until its timeout.
 
 `wait` polls `agent list` once a second and ends on a status that changed
 after it started, or after it saw the agent working — so a wait begun

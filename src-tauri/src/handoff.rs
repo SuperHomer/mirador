@@ -649,8 +649,8 @@ pub fn push_queued(state: &AppState, pane: &str, to: &str) -> Result<usize, Stri
     let waiting: Vec<&mut Message> = queue.iter_mut().filter(|m| m.to != To::Handed).collect();
     if waiting.is_empty() {
         return Err(format!(
-            "{to}'s queued messages are already with Codex: each runs as its own turn once the current one ends, \
-             and none can go in sooner"
+            "{to}'s queued messages are already with Codex: each runs as its own turn after the one at work, \
+             or after the person's next prompt if that turn was interrupted, and none can go in sooner"
         ));
     }
     let count = waiting.len();
