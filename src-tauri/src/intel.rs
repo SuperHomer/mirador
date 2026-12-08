@@ -312,6 +312,7 @@ fn codex_turn_ends(app: &tauri::AppHandle, state: &AppState) -> Vec<cmux_protoco
         .map(|(pane, _)| pane.clone())
         .collect();
     let mut ends = Vec::new();
+    let mut changed = false;
     for pane in &codex {
         let Ok(crate::commands::TrailFile::Codex(known)) = crate::commands::trail_file(state, pane) else { continue };
         if let Some(record) = cmux_core::agents::codex_record(&known.path) {
@@ -337,8 +338,15 @@ fn codex_turn_ends(app: &tauri::AppHandle, state: &AppState) -> Vec<cmux_protoco
         let events = tails.get_mut(pane).expect("followed above").events();
         drop(tails);
         for event in events {
+            // Its status, which nothing else of Codex says is Working. No
+            // task event for it: the end is recorded below, once.
+            let working = !matches!(event, RolloutEvent::Ended { .. });
+            if let Some(m) = state.meta.lock().unwrap().get_mut(pane) {
+                changed |= m.apply_codex_turn(working, crate::runs::now_ms());
+            }
             match event {
                 RolloutEvent::Started { prompt, turn } => crate::handoff::turn_started(app, pane, &prompt, turn.as_deref()),
+                RolloutEvent::Running { .. } => {}
                 RolloutEvent::Ended { end, turn } => {
                     crate::handoff::turn_ended(app, pane, turn.as_deref(), None, crate::runs::now_ms());
                     ends.push(cmux_protocol::TaskEventKind::TurnEnded { pane: pane.clone(), end });
@@ -348,5 +356,8 @@ fn codex_turn_ends(app: &tauri::AppHandle, state: &AppState) -> Vec<cmux_protoco
     }
     state.codex_tails.lock().unwrap().retain(|pane, _| codex.contains(pane));
     crate::handoff::drop_handed(app);
+    if changed {
+        crate::commands::request_workspace_emit(app);
+    }
     ends
 }

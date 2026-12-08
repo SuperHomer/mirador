@@ -491,6 +491,10 @@ pub enum RolloutEvent {
     /// text, since a queued message runs whenever Codex gets to it.
     /// `turn` is Codex's `turn_id`, when the rollout names it.
     Started { prompt: String, turn: Option<String> },
+    /// A turn already running when Mirador began following the rollout
+    /// ([`RolloutTail::at_end`]): its start was missed, and with it the
+    /// prompt, so it is no handed message's start — only work going on.
+    Running { turn: Option<String> },
     Ended { end: TurnEnd, turn: Option<String> },
 }
 
@@ -509,20 +513,48 @@ pub struct RolloutTail {
     /// The turn the latest `task_started` began: whose prompt an
     /// older `user_message`, which names no turn, is.
     current: Option<String>,
+    /// A turn was open where following began: told as
+    /// [`RolloutEvent::Running`] once a line of it is appended, since a
+    /// Codex killed mid-turn leaves one open for good.
+    open: bool,
 }
 
 impl RolloutTail {
     /// From the end of `path` as it is now: the turns it holds already
-    /// ended before Mirador looked, and are not logged (again).
+    /// ended before Mirador looked, and are not logged (again). One its
+    /// last `task_started` began and nothing ended yet is open: running —
+    /// a restored pane, or one first looked up mid-turn — or dead, its
+    /// Codex killed mid-turn. `codex resume` does not close a dead one
+    /// (0.173 writes nothing for it, then the next turn's `task_started`),
+    /// so it is told running only once a line of it is appended. That
+    /// takes reading the whole file, once per pane.
     pub fn at_end(path: PathBuf) -> Self {
-        let offset = std::fs::metadata(&path).map_or(0, |m| m.len());
-        Self { offset, ..Self::from_start(path) }
+        let bytes = std::fs::read(&path).unwrap_or_default();
+        let whole = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        let mut tail = Self { offset: whole as u64, ..Self::from_start(path) };
+        let marks = |line: &[u8], word: &[u8]| line.windows(word.len()).any(|w| w == word);
+        for line in bytes[..whole].split(|&b| b == b'\n') {
+            if !marks(line, b"task_") && !marks(line, b"turn_aborted") {
+                continue;
+            }
+            let Ok(entry) = serde_json::from_slice::<Value>(line) else { continue };
+            let p = &entry["payload"];
+            if entry["type"] != "event_msg" {
+                continue;
+            }
+            match p["type"].as_str() {
+                Some("task_started") => (tail.open, tail.current) = (true, text(&p["turn_id"])),
+                Some("task_complete" | "turn_aborted") => tail.open = false,
+                _ => {}
+            }
+        }
+        tail
     }
 
     /// From the start of `path`: a session that began while its pane was
     /// followed, whose every turn is new work.
     pub fn from_start(path: PathBuf) -> Self {
-        Self { path, offset: 0, ended: HashSet::new(), started: HashSet::new(), current: None }
+        Self { path, offset: 0, ended: HashSet::new(), started: HashSet::new(), current: None, open: false }
     }
 
     /// The turns that ended in what was appended since the last read.
@@ -532,7 +564,7 @@ impl RolloutTail {
             .into_iter()
             .filter_map(|e| match e {
                 RolloutEvent::Ended { end, .. } => Some(end),
-                RolloutEvent::Started { .. } => None,
+                RolloutEvent::Started { .. } | RolloutEvent::Running { .. } => None,
             })
             .collect()
     }
@@ -568,6 +600,9 @@ impl RolloutTail {
         for line in bytes[..whole].split(|&b| b == b'\n') {
             let Ok(entry) = serde_json::from_slice::<Value>(line) else { continue };
             let p = &entry["payload"];
+            if self.open {
+                self.open_turn_goes_on(&entry, &mut events);
+            }
             if entry["type"] != "event_msg" {
                 continue;
             }
@@ -600,6 +635,32 @@ impl RolloutTail {
             }
         }
         (events, whole as u64)
+    }
+
+    /// Tells the turn left open where following began running, on the
+    /// first line appended to it: one naming it, or a response item, which
+    /// only a turn writes. A `task_started` first is the next turn, the
+    /// open one dead.
+    fn open_turn_goes_on(&mut self, entry: &Value, events: &mut Vec<RolloutEvent>) {
+        let p = &entry["payload"];
+        if entry["type"] == "event_msg" && p["type"] == "task_started" {
+            self.open = false;
+        } else if entry["type"] == "response_item" || (self.current.is_some() && text(&p["turn_id"]) == self.current) {
+            self.open = false;
+            events.push(RolloutEvent::Running { turn: self.current.clone() });
+        }
+    }
+
+    /// Whether a notify naming `turn` as ended is about the turn this
+    /// tail last saw start: one naming an older turn comes late, after
+    /// the next one started (a `codex queue` message runs at once), and
+    /// must not make that one idle. A notify naming no turn, or a tail
+    /// that saw none start, cannot tell: it counts.
+    pub fn notify_is_current(&self, turn: Option<&str>) -> bool {
+        match (self.current.as_deref(), turn) {
+            (Some(current), Some(turn)) => current == turn,
+            _ => true,
+        }
     }
 
     /// Tells `turn`'s start on its first prompt; a later user message in
@@ -1181,6 +1242,87 @@ mod tests {
         // `read` still tells only the ends.
         append(&[started("C", "07"), said("C", "GAMMA", "08"), complete("C", "09")]);
         assert_eq!(tail.read(), [TurnEnd::Done]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_turn_running_when_following_begins_is_told_without_its_prompt() {
+        let dir = std::env::temp_dir().join(format!("mira-tail-running-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout-1.jsonl");
+        let append = |lines: &[String]| {
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path).unwrap();
+            std::io::Write::write_all(&mut f, (lines.join("\n") + "\n").as_bytes()).unwrap();
+        };
+
+        // Ended before Mirador looked: nothing running, nothing told.
+        append(&[started("A", "00"), said("A", "ALPHA", "01"), complete("A", "02")]);
+        assert_eq!(RolloutTail::at_end(path.clone()).events(), []);
+        // Interrupted is ended too.
+        append(&[started("B", "03"), line("04", "event_msg", r#"{"type":"turn_aborted","turn_id":"B"}"#)]);
+        assert_eq!(RolloutTail::at_end(path.clone()).events(), []);
+
+        // Mid-turn: told running, once, with no prompt to match a handed
+        // message by, as the turn goes on; then its end as it comes.
+        append(&[started("C", "05"), said("C", "GAMMA", "06")]);
+        let mut tail = RolloutTail::at_end(path.clone());
+        assert_eq!(tail.events(), []);
+        append(&[line("07", "response_item", r#"{"type":"message","role":"assistant"}"#), complete("C", "08")]);
+        assert_eq!(
+            tail.events(),
+            [RolloutEvent::Running { turn: Some("C".into()) }, RolloutEvent::Ended { end: TurnEnd::Done, turn: Some("C".into()) }]
+        );
+        assert_eq!(tail.events(), []);
+
+        // Its Codex killed mid-turn: `codex resume` leaves the turn open,
+        // and writes nothing for it, then the next turn. Never running.
+        append(&[started("D", "09"), said("D", "DELTA", "10")]);
+        let mut tail = RolloutTail::at_end(path.clone());
+        append(&[line("11", "event_msg", r#"{"type":"thread_settings_applied"}"#)]);
+        assert_eq!(tail.events(), []);
+        append(&[started("E", "12"), said("E", "EPSILON", "13")]);
+        assert_eq!(tail.events(), [RolloutEvent::Started { prompt: "EPSILON".into(), turn: Some("E".into()) }]);
+
+        // Started, its prompt not yet written: the prompt still starts it
+        // when it comes, so a message handed to it is delivered.
+        append(&[complete("E", "14"), started("F", "15")]);
+        let mut tail = RolloutTail::at_end(path.clone());
+        append(&[said("F", "PHI", "16")]);
+        assert_eq!(
+            tail.events(),
+            [
+                RolloutEvent::Running { turn: Some("F".into()) },
+                RolloutEvent::Started { prompt: "PHI".into(), turn: Some("F".into()) },
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_late_notify_does_not_end_the_turn_after_it() {
+        let dir = std::env::temp_dir().join(format!("mira-tail-notify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout-1.jsonl");
+        std::fs::write(&path, "").unwrap();
+        let mut tail = RolloutTail::at_end(path.clone());
+        // No turn seen: a notify cannot be told late.
+        assert!(tail.notify_is_current(Some("A")));
+
+        let lines = [started("A", "00"), said("A", "ALPHA", "01")].join("\n") + "\n";
+        std::fs::write(&path, &lines).unwrap();
+        tail.events();
+        assert!(tail.notify_is_current(Some("A")));
+        // A's end and a queued message's turn B read together, A's notify
+        // after them: it is about A, and B goes on.
+        let more = [complete("A", "02"), started("B", "03")].join("\n") + "\n";
+        std::fs::write(&path, lines + &more).unwrap();
+        tail.events();
+        assert!(!tail.notify_is_current(Some("A")));
+        assert!(tail.notify_is_current(Some("B")));
+        // An older Codex's notify names no turn.
+        assert!(tail.notify_is_current(None));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

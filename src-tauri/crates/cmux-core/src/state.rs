@@ -362,6 +362,27 @@ impl PaneMeta {
         before != (self.agent_model.clone(), self.agent_context_tokens, self.agent_context_window)
     }
 
+    /// Takes a Codex turn starting (`working`) or ending, as its rollout
+    /// tells, and says whether the status changed. Codex has no hooks to
+    /// say it is at work: its notify reports only a turn's end. Nor can it
+    /// be NeedsYou — nothing of Codex reports a prompt — so a start never
+    /// has one to leave alone.
+    pub fn apply_codex_turn(&mut self, working: bool, now_ms: u64) -> bool {
+        use cmux_protocol::AgentStatus::{Idle, Working};
+        let status = if working { Working } else { Idle };
+        if self.agent_status == Some(status) {
+            return false;
+        }
+        self.agent_status = Some(status);
+        self.agent_since_ms = Some(now_ms);
+        self.agent_message = None;
+        self.agent_asking = None;
+        if working {
+            self.agent_background.clear();
+        }
+        true
+    }
+
     /// Takes the name and status from the Claude Code session file found
     /// for this pane (`agents::find_claude_session`), and says whether
     /// either changed. None found leaves the last ones: a file being
@@ -1378,6 +1399,26 @@ mod tests {
         assert!(m.observe_agent(None, true));
         assert!(!m.is_agent());
         assert_eq!(m.agent_model, None);
+    }
+
+    #[test]
+    fn a_codex_turn_makes_it_working_until_it_ends() {
+        use cmux_protocol::AgentStatus::{Idle, Working};
+        let mut m = PaneMeta::default();
+        m.observe_agent(Some(&running(cmux_protocol::Harness::Codex, "codex")), true);
+        assert_eq!(m.status(), None);
+
+        assert!(m.apply_codex_turn(true, 100));
+        assert_eq!((m.status(), m.agent_since_ms), (Some(Working), Some(100)));
+        // Told again (a start read twice): no change, the same since.
+        assert!(!m.apply_codex_turn(true, 200));
+        assert_eq!(m.agent_since_ms, Some(100));
+
+        assert!(m.apply_codex_turn(false, 300));
+        assert_eq!((m.status(), m.agent_since_ms), (Some(Idle), Some(300)));
+        // Its notify already said so: nothing new.
+        assert!(!m.apply_codex_turn(false, 400));
+        assert_eq!(m.agent_since_ms, Some(300));
     }
 
     #[test]
