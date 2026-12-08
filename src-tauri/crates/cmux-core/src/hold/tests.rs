@@ -27,9 +27,10 @@ fn sh(posix: &str, pwsh: &str) -> String {
 /// Creates a file — the marker a command leaves as its last act, so a test
 /// knows it ran without guessing how long a shell takes to start.
 fn touch(path: &Path) -> String {
+    let quoted = crate::pty::shell::quote_for(crate::pty::shell::Kind::PowerShell, &path.to_string_lossy());
     sh(
         &format!("touch '{}'", path.display()),
-        &format!("New-Item -ItemType File -Force -Path '{}' | Out-Null", path.display()),
+        &format!("New-Item -ItemType File -Force -Path {quoted} | Out-Null"),
     )
 }
 
