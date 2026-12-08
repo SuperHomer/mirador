@@ -2296,6 +2296,10 @@ fn wait_queued(name: &str, pane: &str, id: u64, sent_ms: u64, timeout: u64) -> R
     loop {
         let resp = send_request(Request::AgentQueued { message_id: id })?;
         let data = resp.data.unwrap_or_default();
+        if let Some(failed) = data["failed"].as_str() {
+            eprintln!("{name}: {failed}");
+            std::process::exit(1);
+        }
         if data["handed"].as_bool() == Some(true) {
             let (status, since) = agent_status(pane)?;
             let end = cmux_core::handoff::handed_wait(

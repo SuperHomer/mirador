@@ -558,6 +558,7 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
                 "handed": q.handed,
                 "finishedMs": q.finished,
                 "dropped": q.dropped,
+                "failed": q.failed,
             }))
         }
         Request::AgentClear { name, pane_id, force } => {

@@ -190,6 +190,7 @@ leaves a shell in the background on `!bg <description>`, ended by
 `!bgdone`, and sends the after-compacting `session-start` on `!compact`.
 As either, it draws an input box when ready for a message (`❯ `, `› `),
 which a send waits for; `!menu` draws a numbered menu no hook reports;
+`!deaf` ignores Enter from then on, leaving what is typed in its box;
 and `E2E_WELCOME=1` starts it on a welcome screen with no input box. As
 `agy` it runs the handlers in the sandbox's `~/.gemini/config/hooks.json`
 through `sh`, as agy does, so a test exercises what `mira hooks setup`

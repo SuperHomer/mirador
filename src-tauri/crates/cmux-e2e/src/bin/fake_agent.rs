@@ -36,6 +36,8 @@
 //!   columns: the size whatever draws the pane last gave its PTY. `!menu`
 //!   (as either) draws a numbered menu as its last lines, `❯ 1. Yes`, and
 //!   leaves it up with no hook: a dialog like Codex's update prompt.
+//!   `!deaf` (as either) ignores Enter from then on: what is typed next
+//!   stays in its input box, unsent, as a TUI that swallows the Enter.
 //!
 //! Ready for a message, either draws its input box as the real ones do,
 //! `❯ ` as `claude` and `› ` as `codex`, Pi's and OpenCode's boxes as
@@ -95,6 +97,8 @@ struct LineEditor {
     line: Vec<char>,
     /// Where the cursor is in `line`.
     at: usize,
+    /// Enter is ignored (`!deaf`).
+    deaf: bool,
 }
 
 impl LineEditor {
@@ -102,7 +106,7 @@ impl LineEditor {
         // No flow control either, as a raw-mode one has none (libuv's raw
         // mode clears IXON): Ctrl+S is a key, not a pause.
         let _ = std::process::Command::new("stty").args(["-icanon", "-echo", "-ixon", "min", "1"]).status();
-        LineEditor { input: std::io::Read::bytes(std::io::stdin().lock()), line: Vec::new(), at: 0 }
+        LineEditor { input: std::io::Read::bytes(std::io::stdin().lock()), line: Vec::new(), at: 0, deaf: false }
     }
 
     fn byte(&mut self) -> Option<u8> {
@@ -125,7 +129,7 @@ impl LineEditor {
                     // Focus and mouse reports, replies, other keys.
                     _ => {}
                 },
-                b'\n' if !pasting => {
+                b'\n' if !pasting && !self.deaf => {
                     print!("\r\n");
                     let _ = std::io::stdout().flush();
                     self.at = 0;
@@ -784,6 +788,11 @@ fn main() {
         }
         if message.trim() == "!size" {
             let _ = std::process::Command::new("stty").arg("size").status();
+            input_box();
+            continue;
+        }
+        if message.trim() == "!deaf" {
+            editor.deaf = true;
             input_box();
             continue;
         }

@@ -476,6 +476,32 @@ fn input_box(screen: &str) -> &str {
     selection_line(screen).map_or(screen, |at| &screen[at..])
 }
 
+/// Whether a message typed into an agent's input box, then Enter, is
+/// still there, unsent, from the screen `before` the paste, once it
+/// `pasted` (before the Enter), and `now`. Where the box has a glyph
+/// (`❯`, `›`, `>`), by its first line: a footer ticks, a long paste shows
+/// as a placeholder (`[Pasted Content 1700 chars]`), and an Enter taken as
+/// part of the paste only adds a line under it, but the line the message
+/// went in on stays as it was until the message goes. Where it has none
+/// (Pi, OpenCode, agy), by the whole screen: one that has not changed at
+/// all since the paste took nothing in. Not judged — never "still there" —
+/// when the paste changed nothing to go by.
+pub fn still_in_box(before: &str, pasted: &str, now: &str) -> bool {
+    let line = |screen: &str| selection_line(screen).map(|at| screen[at..].lines().next().unwrap_or_default().trim_end().to_string());
+    match line(pasted) {
+        Some(typed) if line(before).as_ref() != Some(&typed) => line(now).as_ref() == Some(&typed),
+        Some(_) => false,
+        None => pasted.trim_end() != before.trim_end() && now.trim_end() == pasted.trim_end(),
+    }
+}
+
+/// Whether a message typed, then Enter, went in, from the screens as
+/// [`still_in_box`] takes them: out of its box, or the agent at work now
+/// where it was not once pasted — a turn started (Codex's status line).
+pub fn typed_went_in(before: &str, pasted: &str, now: &str, harness: Option<cmux_protocol::Harness>) -> bool {
+    !still_in_box(before, pasted, now) || (at_work_on_screen(now, harness) && !at_work_on_screen(pasted, harness))
+}
+
 /// Where `screen`'s last selection line starts: a glyph (Claude Code's
 /// `❯`, Codex's `›`, or the ASCII `>` some of Codex's menus draw) alone or
 /// before a space.
@@ -2358,6 +2384,39 @@ ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path (off) · ctrl+r rena
         let typed = String::from_utf8(paste).unwrap();
         let header = typed.trim_start_matches("\x1b[200~").lines().next().unwrap().to_string();
         assert_eq!(colored(&format!("› {header}\n  hi\n")), [header.as_str(), "hi"]);
+    }
+
+    #[test]
+    fn tells_a_typed_message_still_in_its_box_from_one_that_went_in() {
+        use cmux_protocol::Harness::{Claude, Codex, Pi};
+        // Claude Code: still drawn after the Enter, or gone into a turn.
+        let pasted = CLAUDE_IDLE.replace("❯ \n", "❯ [message from planner, via mira agent send]\n  hi\n");
+        assert!(still_in_box(CLAUDE_IDLE, &pasted, &pasted));
+        assert!(!typed_went_in(CLAUDE_IDLE, &pasted, &pasted, Some(Claude)));
+        assert!(typed_went_in(CLAUDE_IDLE, &pasted, CLAUDE_WORKING, Some(Claude)));
+        assert!(typed_went_in(CLAUDE_IDLE, &pasted, CLAUDE_IDLE, Some(Claude)));
+        // Codex, a long paste shown as a placeholder: its footer changing,
+        // or an Enter taken as a newline in the box, is not the message
+        // going in; the box back to its placeholder is.
+        let pasted = CODEX_IDLE.replace("› Ask Codex to do anything", "› [Pasted Content 1700 chars]");
+        let footer = pasted.replace("? for shortcuts", "⏎ send   ⇧⏎ newline");
+        let newline = pasted.replace("[Pasted Content 1700 chars]\n", "[Pasted Content 1700 chars]\n  \n");
+        for now in [&pasted, &footer, &newline] {
+            assert!(!typed_went_in(CODEX_IDLE, &pasted, now, Some(Codex)), "{now}");
+        }
+        assert!(typed_went_in(CODEX_IDLE, &pasted, CODEX_WORKING, Some(Codex)));
+        assert!(typed_went_in(CODEX_IDLE, &pasted, CODEX_AFTER_A_TURN, Some(Codex)));
+        // Steering a working Codex: its box empties under the status line.
+        let steer = CODEX_WORKING.replace("› Ask Codex to do anything", "› and also the docs");
+        assert!(still_in_box(CODEX_WORKING, &steer, &steer));
+        assert!(typed_went_in(CODEX_WORKING, &steer, CODEX_WORKING, Some(Codex)));
+        // Pi's box has no glyph: the whole screen, unchanged, is unsent.
+        let pasted = PI_IDLE.replacen("\n\n", "\nReply with PELICAN.\n", 1);
+        assert!(still_in_box(PI_IDLE, &pasted, &pasted));
+        assert!(typed_went_in(PI_IDLE, &pasted, PI_WORKING, Some(Pi)));
+        // A paste that showed nothing gives nothing to judge by.
+        assert!(!still_in_box(CLAUDE_IDLE, CLAUDE_IDLE, CLAUDE_IDLE));
+        assert!(!still_in_box(PI_IDLE, PI_IDLE, PI_IDLE));
     }
 
     #[test]
