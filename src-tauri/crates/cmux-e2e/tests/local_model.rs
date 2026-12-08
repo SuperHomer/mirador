@@ -520,13 +520,17 @@ fn codex_conversations(sb: &Sandbox) -> Vec<(String, Vec<Turn>)> {
 }
 
 /// The environment of each `name` (`claude`, `codex`) running in the
-/// sandbox, as `ps` gives it: one line of words per process.
+/// sandbox, as `ps` gives it: one line of words per process. Its program,
+/// the command's first word, is `name` by its file name: a native build
+/// linked into the sandbox shows as `codex`, npm's Codex as the full path
+/// of the binary its `codex.js` starts (`…/vendor/<triple>/bin/codex`).
 fn agent_env(sb: &Sandbox, name: &str) -> Vec<String> {
     let home = format!("HOME={}", sb.home.display());
     let out = Command::new("ps").args(["-A", "-ww", "-E", "-o", "command="]).output().expect("ps");
+    let program = |l: &str| l.split(' ').next().and_then(|p| Path::new(p).file_name()).is_some_and(|f| f == name);
     String::from_utf8_lossy(&out.stdout)
         .lines()
-        .filter(|l| l.starts_with(&format!("{name} ")) && l.split(' ').any(|w| w == home))
+        .filter(|l| program(l) && l.split(' ').any(|w| w == home))
         .map(String::from)
         .collect()
 }
