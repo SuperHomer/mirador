@@ -26,6 +26,47 @@ pub fn process_cwd(_pid: u32) -> Option<String> {
     None
 }
 
+/// A Windows folder as Windows compares folders: `/` read as `\`, no
+/// trailing separator, any case. Pure, so tested on every platform.
+fn windows_folder(dir: &str) -> String {
+    dir.replace('/', "\\").trim_end_matches('\\').to_lowercase()
+}
+
+/// Whether `dir` is Windows' own folder, `system_root` (`%SystemRoot%`),
+/// or its `System32`. A process started with no folder of its own lands
+/// there: Mirador opened from a shortcut with an empty "Start in", and a
+/// shell Mirador starts with no folder. Nobody chose to work there. A drive
+/// root such as `C:\` is not one.
+pub fn is_system_folder(dir: &str, system_root: &str) -> bool {
+    let (dir, root) = (windows_folder(dir), windows_folder(system_root));
+    !root.is_empty() && (dir == root || dir == format!("{root}\\system32"))
+}
+
+/// Whether `dir` is `system_root` or a folder inside it.
+pub fn is_in_system_root(dir: &str, system_root: &str) -> bool {
+    let (dir, root) = (windows_folder(dir), windows_folder(system_root));
+    !root.is_empty() && (dir == root || dir.starts_with(&format!("{root}\\")))
+}
+
+/// Where a pane saved in `saved` starts instead, when `saved` is Windows'
+/// own folder ([`is_system_folder`]): `default` (the `defaultCwd` key),
+/// else `home`, each read only then. Windows reports a shell's launch
+/// folder as its working directory, and PowerShell's `cd` never changes
+/// it, so the poller saved that folder and every restore started the pane
+/// there again; an agent there loses its project's settings and memory.
+/// None leaves the pane where it is: another folder, or nowhere to go.
+pub fn instead_of_system_folder(
+    saved: &str,
+    system_root: &str,
+    default: impl FnOnce() -> Option<String>,
+    home: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if !is_system_folder(saved, system_root) {
+        return None;
+    }
+    default().or_else(home)
+}
+
 /// Windows keeps a process's working directory in its PEB, with no API to
 /// read another process's copy — so we read it out of the target's address
 /// space, the way Process Explorer does. Same-user processes only (that is
@@ -250,5 +291,43 @@ mod tests {
             std::path::PathBuf::from(cwd),
             std::env::current_dir().unwrap()
         );
+    }
+
+    #[test]
+    fn the_system_folder_is_told_in_any_spelling() {
+        use super::{is_in_system_root, is_system_folder};
+        let root = r"C:\Windows";
+        for dir in [r"C:\Windows", r"C:\WINDOWS", r"c:\windows\", "C:/Windows", r"C:\Windows\System32", r"C:\WINDOWS\system32\"] {
+            assert!(is_system_folder(dir, root), "{dir}");
+            assert!(is_in_system_root(dir, root), "{dir}");
+        }
+        for dir in [r"C:\", "C:", r"C:\Workspace", r"C:\Windows2", r"C:\Windows\System32\drivers", r"D:\Windows"] {
+            assert!(!is_system_folder(dir, root), "{dir}");
+        }
+        // The app's own folder anywhere under it counts; a look-alike does not.
+        assert!(is_in_system_root(r"C:\Windows\System32\drivers", root));
+        assert!(!is_in_system_root(r"C:\Windows2", root));
+        assert!(!is_in_system_root(r"C:\", root));
+        // With no system folder known, nothing is one.
+        assert!(!is_system_folder(r"C:\", ""));
+        assert!(!is_in_system_root(r"C:\Windows", ""));
+    }
+
+    #[test]
+    fn a_pane_in_the_system_folder_goes_to_the_default_folder_else_home() {
+        use super::instead_of_system_folder;
+        let root = r"C:\Windows";
+        let default = || Some(r"C:\Workspace".to_string());
+        let home = || Some(r"C:\Users\me".to_string());
+        let none = || None;
+        assert_eq!(instead_of_system_folder(r"C:\WINDOWS\System32", root, default, home).as_deref(), Some(r"C:\Workspace"));
+        assert_eq!(instead_of_system_folder(r"C:\Windows", root, none, home).as_deref(), Some(r"C:\Users\me"));
+        assert_eq!(instead_of_system_folder(r"C:\Windows", root, none, none), None, "nowhere to go: left as it is");
+        // Any other folder, a drive root included, is left alone, and
+        // neither fallback is read.
+        let unread = || -> Option<String> { panic!("read for a folder that stays") };
+        for dir in [r"C:\Workspace\mirador", r"C:\", r"C:\Windows\Temp"] {
+            assert_eq!(instead_of_system_folder(dir, root, unread, unread), None, "{dir}");
+        }
     }
 }

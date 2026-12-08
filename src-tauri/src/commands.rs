@@ -1378,6 +1378,26 @@ fn attach_pane_blocking(
     }
     state.restored_panes.lock().unwrap().remove(&pane_id);
 
+    // A local pane saved in Windows' own folder starts in the person's
+    // folder instead, and is saved there (`instead_of_system_folder`). Only
+    // here, where a process is started: a live one, reattached above, is
+    // where it is, and its saved folder says so.
+    #[cfg(windows)]
+    let cwd = {
+        let instead = cwd.as_deref().filter(|_| remote_host.is_none()).zip(std::env::var("SystemRoot").ok()).and_then(
+            |(saved, root)| {
+                cmux_core::cwd::instead_of_system_folder(saved, &root, cmux_core::config::default_cwd, cmux_core::config::home_dir)
+            },
+        );
+        if let Some(instead) = &instead {
+            if let Some(m) = state.meta.lock().unwrap().get_mut(&pane_id) {
+                m.cwd = Some(instead.clone());
+            }
+            emit_workspace(app);
+        }
+        instead.or(cwd)
+    };
+
     let command_builder = match remote_host.as_deref() {
         // Remote pane: the system ssh handles auth/agent/2FA/ProxyJump.
         Some(host) => Some(cmux_core::ssh::interactive_command(host, ssh_command.as_deref())),
