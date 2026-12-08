@@ -198,6 +198,12 @@ fn local(name: &str, tools: &[&str]) -> Option<Local> {
         let _ = std::fs::remove_file(bin.join(tool));
         std::os::unix::fs::symlink(on_path(tool).unwrap(), bin.join(tool)).unwrap();
     }
+    // Codex installed from npm (as CI installs it) is a node script, and
+    // the panes' PATH has only the sandbox's `bin` and the system's.
+    if let Some(node) = on_path("node").filter(|_| tools.contains(&"codex")) {
+        let _ = std::fs::remove_file(bin.join("node"));
+        std::os::unix::fs::symlink(node, bin.join("node")).unwrap();
+    }
     if tools.contains(&"pi") {
         set_up_pi(&sb, llama.port);
     }
@@ -1056,7 +1062,7 @@ fn send_request(sb: &Sandbox, from: &str, to: &str, message: &str) -> Value {
 /// the message is typed, and still goes in: a turn runs on it and the
 /// input box is empty again (#356).
 #[test]
-fn a_message_to_a_codex_with_no_thread_yet_is_typed_and_goes_in() {
+fn handoff_to_a_codex_with_no_thread_yet_is_typed_and_goes_in() {
     let Some((sb, first, coder)) = codex_up_fresh("lmcodexfresh") else { return };
     let sent = send_request(&sb, &first, &coder, "Reply with the word ONE.");
     assert!(sent.get("queued").is_none(), "typed at once, not queued: {sent}");
@@ -1072,7 +1078,7 @@ fn a_message_to_a_codex_with_no_thread_yet_is_typed_and_goes_in() {
 /// the count of those waiting once its turn starts, is logged as given,
 /// and `send --wait` ends with that turn's end.
 #[test]
-fn a_message_to_an_idle_codex_is_handed_to_it() {
+fn handoff_to_an_idle_codex_is_handed_to_it() {
     let Some((sb, first, coder)) = codex_with_a_thread("lmcodexidle") else { return };
     let sent = send_request(&sb, &first, &coder, "Reply with the word ALPHA.");
     assert_eq!(sent["queued"]["why"].as_str(), Some("handed to Codex: it runs as its own turn"), "{sent}");
@@ -1108,7 +1114,7 @@ fn a_message_to_an_idle_codex_is_handed_to_it() {
 /// call: given a `sleep`, the 0.8B model goes on calling `write_stdin` on
 /// sessions that do not exist, and the turn never ends.
 #[test]
-fn a_message_to_a_working_codex_runs_as_its_own_turn() {
+fn handoff_to_a_working_codex_runs_as_its_own_turn() {
     let Some((sb, first, coder)) = codex_with_a_thread("lmcodexbusy") else { return };
     let long_ask = format!("Reply with the word SLEPT. Notes, to ignore: {}", "lorem ipsum dolor ".repeat(3000));
     send_request(&sb, &first, &coder, &long_ask);
@@ -1132,7 +1138,7 @@ fn a_message_to_a_working_codex_runs_as_its_own_turn() {
 /// A draft the person left in Codex's box stays there through a message
 /// handed to it, and the message runs all the same.
 #[test]
-fn a_draft_in_codexs_box_is_left_alone() {
+fn handoff_leaves_a_draft_in_codexs_box_alone() {
     let Some((sb, first, coder)) = codex_with_a_thread("lmcodexdraft") else { return };
     sb.type_into(&coder, "half typed draft");
     sb.wait_for_screen(&coder, "the draft in the box", LONG, |s| input_box(s).contains("half typed draft"));
@@ -1160,7 +1166,7 @@ fn claude_up_role(name: &str) -> Option<(Local, String, String)> {
 /// A message typed into an idle Claude Code goes in: a turn runs on it,
 /// and its input box is empty again.
 #[test]
-fn a_message_to_an_idle_claude_code_goes_in() {
+fn handoff_to_an_idle_claude_code_goes_in() {
     let Some((sb, first, scout)) = claude_up_role("lmclaudeidle") else { return };
     let (code, out, err) = sb.mira(Some(&first), &["agent", "send", &scout, "Reply with the word ECHO."]);
     assert_eq!(code, 0, "{out}{err}");
@@ -1176,7 +1182,7 @@ fn a_message_to_an_idle_claude_code_goes_in() {
 /// tools, ends a turn in seconds whatever it is asked, so the first
 /// message carries filler that takes it seconds to read.
 #[test]
-fn a_message_to_a_working_claude_code_is_not_called_stuck() {
+fn handoff_to_a_working_claude_code_is_not_called_stuck() {
     let Some((sb, first, scout)) = claude_up_role("lmclaudebusy") else { return };
     let long = format!("Count from 1 to 300, one number per line. Notes, to ignore: {}", "lorem ipsum dolor ".repeat(1500));
     let (code, _, err) = sb.mira(Some(&first), &["agent", "send", &scout, &long]);

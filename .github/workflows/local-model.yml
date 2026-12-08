@@ -1,0 +1,218 @@
+name: Real agents on a local model
+
+# e2e.yml sends every message to fake-agent, which takes any paste and any
+# Enter: it passes whatever the real Codex and Claude Code do with a
+# message, so a release of theirs that changes their input box is found by
+# a person, not a test (#356). This runs the real ones, on Qwen 3.5 0.8B
+# under llama-server: no login, no key, nothing billed, so there is no
+# secret here and nothing to scrub from what it uploads.
+#
+# Its own workflow, and not a required check, as e2e.yml is not: a 0.8B
+# model wanders, and this has yet to show it is not flaky.
+#
+# On a pull request it runs the pinned versions below, the ones the tests
+# last passed on, so a PR's result does not depend on the day. Every day,
+# and by hand, it runs the latest Codex and Claude Code instead, and a
+# failure of that opens an issue (or adds to the open one): their update
+# broke something, found before a person does.
+on:
+  pull_request:
+    paths:
+      - "src-tauri/src/handoff.rs"
+      - "src-tauri/src/intel.rs"
+      - "src-tauri/src/server.rs"
+      - "src-tauri/crates/cmux-core/src/ssh.rs"
+      - "src-tauri/crates/cmux-cli/src/main.rs"
+      - "src-tauri/crates/cmux-core/src/handoff.rs"
+      - "src-tauri/crates/cmux-core/src/codex_*.rs"
+      - "src-tauri/crates/cmux-core/src/agents.rs"
+      - "src-tauri/crates/cmux-e2e/tests/local_model.rs"
+      - ".github/workflows/local-model.yml"
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # The versions a pull request runs: a bump is a deliberate one-line change.
+  CODEX_VERSION: "0.173.0"
+  CLAUDE_CODE_VERSION: "2.1.339"
+  # llama.cpp's own macOS build, by release, checksummed: the build the
+  # tests passed on (b12359). Homebrew's formula would move under them on
+  # any day, and its server is what parses every harness's requests.
+  LLAMA_CPP_RELEASE: "b12359"
+  LLAMA_CPP_SHA256: "82b00abc740160e1b9980e6cc79c117345fa34af058c80e6c0a69aa8ddccde75"
+  # The model local_model.rs defaults to, from the repository it came from,
+  # at a fixed revision, and checked by its sha256 (Hugging Face's own LFS
+  # id for the file).
+  MODEL_URL: "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/6ab461498e2023f6e3c1baea90a8f0fe38ab64d0/Qwen3.5-0.8B-Q8_0.gguf"
+  MODEL_SHA256: "0ad885ffd4bb022fc4f0d33a3308fa108ef8613159d3b3a67e23abca056b7a6c"
+
+jobs:
+  local-model:
+    # A GUI session, which the app's window needs, and Apple silicon, which
+    # the llama.cpp build and Metal need.
+    runs-on: macos-15
+    timeout-minutes: 75
+    outputs:
+      codex: ${{ steps.agents.outputs.codex }}
+      claude: ${{ steps.agents.outputs.claude }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        with:
+          workspaces: src-tauri
+
+      - run: npm ci
+
+      # In this order, as e2e.yml explains: the debug app loads `dist`, and
+      # building the app copies the `mira` sidecar over target/debug/mira.
+      - name: Frontend
+        run: npm run build
+      - name: mira sidecar
+        run: npm run build:cli
+      - name: Build
+        working-directory: src-tauri
+        run: cargo build --workspace
+
+      - name: llama-server
+        run: |
+          dir="$RUNNER_TEMP/llama"
+          mkdir -p "$dir"
+          tarball="$dir/llama.tar.gz"
+          curl -fsSL -o "$tarball" \
+            "https://github.com/ggml-org/llama.cpp/releases/download/$LLAMA_CPP_RELEASE/llama-$LLAMA_CPP_RELEASE-bin-macos-arm64.tar.gz"
+          echo "$LLAMA_CPP_SHA256  $tarball" | shasum -a 256 -c -
+          tar xzf "$tarball" -C "$dir"
+          echo "$dir/llama-$LLAMA_CPP_RELEASE" >> "$GITHUB_PATH"
+
+      - name: Model cache
+        id: model
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/models/Qwen3.5-0.8B-Q8_0.gguf
+          key: model-qwen3.5-0.8b-q8_0-${{ env.MODEL_SHA256 }}
+      - name: Model
+        run: |
+          model="$HOME/models/Qwen3.5-0.8B-Q8_0.gguf"
+          if [ ! -f "$model" ]; then
+            mkdir -p "$HOME/models"
+            curl -fsSL --retry 3 -o "$model" "$MODEL_URL"
+          fi
+          echo "$MODEL_SHA256  $model" | shasum -a 256 -c -
+          echo "MIRA_E2E_MODEL=$model" >> "$GITHUB_ENV"
+
+      # The pins on a pull request; the latest every day and by hand.
+      - name: Agent versions
+        id: versions
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            echo "codex=$CODEX_VERSION" >> "$GITHUB_OUTPUT"
+            echo "claude=$CLAUDE_CODE_VERSION" >> "$GITHUB_OUTPUT"
+          else
+            echo "codex=$(npm view @openai/codex version)" >> "$GITHUB_OUTPUT"
+            echo "claude=$(npm view @anthropic-ai/claude-code version)" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Agents cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/agents
+          key: agents-codex-${{ steps.versions.outputs.codex }}-claude-${{ steps.versions.outputs.claude }}
+      # Codex from npm is a node script; the tests link this `node` into the
+      # sandbox beside it, whose panes have none on their PATH.
+      - name: Codex and Claude Code
+        id: agents
+        env:
+          CODEX: ${{ steps.versions.outputs.codex }}
+          CLAUDE: ${{ steps.versions.outputs.claude }}
+        run: |
+          prefix="$RUNNER_TEMP/agents"
+          if [ ! -x "$prefix/node_modules/.bin/codex" ] || [ ! -x "$prefix/node_modules/.bin/claude" ]; then
+            npm install --prefix "$prefix" --no-save --no-audit --no-fund \
+              "@openai/codex@$CODEX" "@anthropic-ai/claude-code@$CLAUDE"
+          fi
+          echo "$prefix/node_modules/.bin" >> "$GITHUB_PATH"
+          export PATH="$prefix/node_modules/.bin:$PATH"
+          codex --version
+          claude --version
+          echo "codex=$(codex --version | tail -n 1)" >> "$GITHUB_OUTPUT"
+          echo "claude=$(claude --version | tail -n 1)" >> "$GITHUB_OUTPUT"
+
+      # The Codex and Claude Code hand-over cases (`handoff_…`), and the
+      # Codex role's answer. Left out: `a_claude_code_role_answers_from_its_prompt`,
+      # which this model fails on its own (it says SPRITE or SPY for the
+      # codeword OSPREY), and the Pi and OpenCode tests, which no part of
+      # this hand-over touches. A test that cannot run says `skipped: …`
+      # (on its own `test … ...` line, with --nocapture), which here is a
+      # failure: a green run must have run.
+      - name: Real agents
+        working-directory: src-tauri
+        env:
+          MIRA_E2E: "1"
+          MIRA_E2E_LOCAL: "1"
+        run: |
+          set +e
+          cargo test -p cmux-e2e --test local_model -- --test-threads=1 --nocapture \
+            handoff_ a_codex_role_answers_a_message 2>&1 | tee "$RUNNER_TEMP/local-model.log"
+          status=${PIPESTATUS[0]}
+          if grep -q 'skipped: ' "$RUNNER_TEMP/local-model.log"; then
+            echo "::error::a test skipped instead of running"
+            exit 1
+          fi
+          exit "$status"
+
+      # A failing test keeps its sandbox: the app's and llama-server's logs,
+      # the agents' own session files.
+      - name: Keep the failed sandboxes
+        if: failure()
+        run: |
+          mkdir -p local-model-failed
+          for d in "${TMPDIR:-/tmp}"/me2e-*; do [ -d "$d" ] && cp -R "$d" local-model-failed/ || true; done
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: local-model-sandboxes
+          path: local-model-failed
+          if-no-files-found: ignore
+
+  # The daily run against the latest Codex and Claude Code failed: say so
+  # where someone will see it, once, and add each later failure to it.
+  report:
+    needs: local-model
+    # Cancelled too: a run that hangs until timeout-minutes is one.
+    if: (failure() || cancelled()) && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          CODEX: ${{ needs.local-model.outputs.codex }}
+          CLAUDE: ${{ needs.local-model.outputs.claude }}
+        run: |
+          title="Real-agent tests fail against the latest Codex or Claude Code"
+          body="The daily local-model run failed: $RUN
+
+          Codex: ${CODEX:-not installed}
+          Claude Code: ${CLAUDE:-not installed}"
+          open=$(gh issue list --state open --search "in:title \"$title\"" --json number,title \
+            --jq ".[] | select(.title == \"$title\") | .number" | head -n 1)
+          if [ -n "$open" ]; then
+            gh issue comment "$open" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi
