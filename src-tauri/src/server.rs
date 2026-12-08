@@ -352,6 +352,7 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
             context_tokens,
             context_window,
             input_messages,
+            turn_id,
         } => {
             use cmux_core::agents::{hook_fits, hook_harness, hook_record};
             let harness = hook_harness(&agent).ok_or_else(|| format!("unknown agent `{agent}`"))?;
@@ -377,14 +378,12 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
             let pane = resolve_pane(&state, pane_id, tty, job)
                 .ok_or("could not resolve the pane for this agent session")?;
             let turn_ended = matches!(event.as_deref(), Some("stop" | "stop-failure"));
-            // A message handed to Codex ran in the turn this stop ends, if
-            // the rollout did not say so first (`handoff::turn_ran`; with
-            // no inputs, from an older remote `mira`, the oldest ran).
-            // Delivered before the stop sets the status's time below, so
-            // `send --wait`, which waits for a stop at or after the
-            // delivery, ends on this one.
+            // The messages handed to Codex that this stop's turn carried
+            // are finished, and delivered if the rollout did not say so
+            // first (`handoff::turn_ended`; with no inputs, from an older
+            // remote `mira`, the oldest ran).
             if harness == cmux_protocol::Harness::Codex && turn_ended {
-                crate::handoff::turn_ran(app, &pane, &input_messages, crate::runs::now_ms());
+                crate::handoff::turn_ended(app, &pane, turn_id.as_deref(), Some(&input_messages), crate::runs::now_ms());
             }
             let turn = {
                 let mut meta = state.meta.lock().unwrap();
@@ -552,8 +551,14 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
             Ok(json!({ "paneId": pane, "pushed": pushed }))
         }
         Request::AgentQueued { message_id: id } => {
-            let (ahead, delivered) = crate::handoff::queued(&state, id);
-            Ok(json!({ "ahead": ahead, "deliveredMs": delivered }))
+            let q = crate::handoff::queued(&state, id);
+            Ok(json!({
+                "ahead": q.ahead,
+                "deliveredMs": q.delivered,
+                "handed": q.handed,
+                "finishedMs": q.finished,
+                "dropped": q.dropped,
+            }))
         }
         Request::AgentClear { name, pane_id, force } => {
             let pane = crate::handoff::clear(app, name.as_deref(), pane_id, force)?;

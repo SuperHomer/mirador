@@ -299,8 +299,9 @@ fn fetch_pr(repo_root: &str, branch: &str) -> Option<PrStatus> {
 /// Its thread is recorded on the way (`agent_session`, `codex:<id>`): what
 /// a restart resumes when the pane's Codex is gone by then. And a turn's
 /// start is matched to the message handed to it with `codex queue`
-/// (`handoff::prompt_seen`), which is delivered then; one handed to a
-/// Codex no longer running is dropped.
+/// (`handoff::turn_started`), which is delivered then, and its end to
+/// finish it (`handoff::turn_ended`); one handed to a Codex no longer
+/// running is dropped.
 fn codex_turn_ends(app: &tauri::AppHandle, state: &AppState) -> Vec<cmux_protocol::TaskEventKind> {
     let codex: Vec<String> = state
         .meta
@@ -337,8 +338,11 @@ fn codex_turn_ends(app: &tauri::AppHandle, state: &AppState) -> Vec<cmux_protoco
         drop(tails);
         for event in events {
             match event {
-                RolloutEvent::Started { prompt } => crate::handoff::prompt_seen(app, pane, &prompt, crate::runs::now_ms()),
-                RolloutEvent::Ended(end) => ends.push(cmux_protocol::TaskEventKind::TurnEnded { pane: pane.clone(), end }),
+                RolloutEvent::Started { prompt, turn } => crate::handoff::turn_started(app, pane, &prompt, turn.as_deref()),
+                RolloutEvent::Ended { end, turn } => {
+                    crate::handoff::turn_ended(app, pane, turn.as_deref(), None, crate::runs::now_ms());
+                    ends.push(cmux_protocol::TaskEventKind::TurnEnded { pane: pane.clone(), end });
+                }
             }
         }
     }

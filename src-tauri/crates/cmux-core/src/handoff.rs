@@ -966,19 +966,129 @@ impl Wait {
     }
 }
 
-/// Which of the messages handed to a Codex (`handed`, the texts sent,
-/// oldest first) ran in the turn its notify ends, by their positions: each
-/// one a user message of that turn carries ([`turn_carries`]). A notify
-/// with none at all comes from a `mira` older than `input_messages` — a
-/// real turn always has its prompt — which a remote Codex started before
-/// an app update still runs: there arrival order is all there is, and the
-/// oldest is taken as the one that ran, so it is not counted for ever and
-/// `send --wait` ends.
-pub fn ran_in_turn(handed: &[&str], inputs: &[String]) -> Vec<usize> {
-    if inputs.is_empty() {
-        return if handed.is_empty() { Vec::new() } else { vec![0] };
+/// One look at a message handed to Codex, for `send --wait`, which waits
+/// for the turn that carried it rather than for the agent's status: other
+/// turns, the person's or other messages', start and stop around it. Done
+/// when that turn ended (`finished`), when its Codex stopped first
+/// (`dropped`, as `Exited`), or when the agent asks a person something
+/// after the message was sent at `sent_ms`, as any wait ends then.
+pub fn handed_wait(finished: bool, dropped: bool, status: Option<AgentStatus>, since_ms: Option<u64>, sent_ms: u64) -> Option<WaitEnd> {
+    if finished {
+        Some(WaitEnd::Idle)
+    } else if dropped {
+        Some(WaitEnd::Exited)
+    } else if status == Some(AgentStatus::NeedsYou) && since_ms.is_some_and(|s| s >= sent_ms) {
+        Some(WaitEnd::NeedsYou)
+    } else {
+        None
     }
-    (0..handed.len()).filter(|&i| inputs.iter().any(|input| turn_carries(input, handed[i]))).collect()
+}
+
+/// The messages handed to one pane's Codex with `codex queue`, oldest
+/// first, from the hand-over until the turn carrying each ends: which turn
+/// that is, matched by Codex's turn id once its start is seen, else by the
+/// text sent, never by arrival order — Codex runs them whenever it gets to
+/// them, and the notifies of turns ending in the same second reach the app
+/// out of order. The rollout tells a turn's start and end, the notify its
+/// end, each in its own time and either first, so a turn that has ended is
+/// remembered: its start read late, or its end told twice, takes nothing.
+#[derive(Debug, Default)]
+pub struct HandedTurns {
+    messages: Vec<HandedMessage>,
+    /// Turns that ended lately, oldest first.
+    ended: std::collections::VecDeque<String>,
+}
+
+#[derive(Debug)]
+struct HandedMessage {
+    id: u64,
+    sent: String,
+    /// Started in a turn, which the rollout named or did not.
+    started: Option<Option<String>>,
+}
+
+/// How many ended turns a [`HandedTurns`] remembers: more than can end
+/// between a turn's end and the slower of its two reports.
+const ENDED_KEPT: usize = 64;
+
+impl HandedTurns {
+    /// Message `id`, `sent` (from [`message_text`]), handed to the Codex.
+    pub fn hand(&mut self, id: u64, sent: &str) {
+        self.messages.push(HandedMessage { id, sent: sent.to_string(), started: None });
+    }
+
+    /// Forgets message `id`: `codex queue` did not take it after all.
+    pub fn unhand(&mut self, id: u64) {
+        self.messages.retain(|m| m.id != id);
+    }
+
+    pub fn holds(&self, id: u64) -> bool {
+        self.messages.iter().any(|m| m.id == id)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.messages.is_empty()
+    }
+
+    /// Every message still held, taken: its Codex is gone.
+    pub fn drop_all(&mut self) -> Vec<u64> {
+        self.messages.drain(..).map(|m| m.id).collect()
+    }
+
+    /// A turn started on `prompt` (the rollout's): the message it carries,
+    /// if any — the oldest not started yet whose text it is — now known to
+    /// run in `turn`. None for a turn that already ended: its end, told
+    /// first, took what it carried.
+    pub fn start(&mut self, prompt: &str, turn: Option<&str>) -> Option<u64> {
+        if turn.is_some_and(|t| self.ended.iter().any(|e| e == t)) {
+            return None;
+        }
+        let m = self.messages.iter_mut().find(|m| m.started.is_none() && turn_carries(prompt, &m.sent))?;
+        m.started = Some(turn.map(String::from));
+        Some(m.id)
+    }
+
+    /// Turn `turn` ended, its user messages `inputs` (a notify's
+    /// `input-messages`; None from the rollout, which tells only the end):
+    /// the messages it carried, taken. First those whose start named this
+    /// turn; then, for each input none of those accounts for, the oldest
+    /// message not yet started (or started in a turn not named) whose text
+    /// it is — one message an input. A notify with no inputs at all comes
+    /// from a `mira` older than them, which a remote Codex started before an
+    /// app update still runs: a real turn always has its prompt, and there
+    /// arrival order is all there is, so the oldest such message is taken.
+    pub fn end(&mut self, turn: Option<&str>, inputs: Option<&[String]>) -> Vec<u64> {
+        if let Some(t) = turn {
+            if self.ended.iter().any(|e| e == t) {
+                return Vec::new();
+            }
+            if self.ended.len() == ENDED_KEPT {
+                self.ended.pop_front();
+            }
+            self.ended.push_back(t.to_string());
+        }
+        let mut taken: Vec<usize> = (0..self.messages.len())
+            .filter(|&i| turn.is_some() && self.messages[i].started.as_ref().is_some_and(|s| s.as_deref() == turn))
+            .collect();
+        if let Some(inputs) = inputs {
+            let mut left: Vec<&String> = inputs.iter().collect();
+            for &i in &taken {
+                if let Some(at) = left.iter().position(|input| turn_carries(input, &self.messages[i].sent)) {
+                    left.remove(at);
+                }
+            }
+            let open = |m: &HandedMessage| m.started.as_ref().is_none_or(|s| s.is_none());
+            for input in left {
+                let found = (0..self.messages.len()).find(|&i| !taken.contains(&i) && open(&self.messages[i]) && turn_carries(input, &self.messages[i].sent));
+                taken.extend(found);
+            }
+            if inputs.is_empty() && taken.is_empty() {
+                taken.extend((0..self.messages.len()).find(|&i| open(&self.messages[i])));
+            }
+        }
+        taken.sort_unstable();
+        taken.into_iter().rev().map(|i| self.messages.remove(i).id).rev().collect()
+    }
 }
 
 #[cfg(test)]
@@ -1158,13 +1268,65 @@ mod tests {
     #[test]
     fn a_notify_tells_which_handed_messages_ran() {
         let (alpha, beta) = ("[message from planner, via mira agent send]\nALPHA", "[message from planner, via mira agent send]\nBETA");
-        let inputs = |ins: &[&str]| ins.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let ins = |ins: &[&str]| ins.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let handed = |texts: &[&str]| {
+            let mut h = HandedTurns::default();
+            for (id, text) in texts.iter().enumerate() {
+                h.hand(id as u64 + 1, text);
+            }
+            h
+        };
         // By content: the second ran first, and a steer added is no message.
-        assert_eq!(ran_in_turn(&[alpha, beta], &inputs(&[beta, "and faster"])), [1]);
-        assert_eq!(ran_in_turn(&[alpha, beta], &inputs(&["the person's own"])), Vec::<usize>::new());
-        // An older mira tells no inputs: the oldest ran.
-        assert_eq!(ran_in_turn(&[alpha, beta], &[]), [0]);
-        assert_eq!(ran_in_turn(&[], &[]), Vec::<usize>::new());
+        let mut h = handed(&[alpha, beta]);
+        assert_eq!(h.end(Some("t1"), Some(&ins(&[beta, "and faster"]))), [2]);
+        assert_eq!(h.end(Some("t2"), Some(&ins(&["the person's own"]))), Vec::<u64>::new());
+        assert!(h.holds(1) && !h.holds(2));
+        // One input takes one message, the oldest of the same text.
+        let mut h = handed(&[alpha, alpha]);
+        assert_eq!(h.end(Some("t1"), Some(&ins(&[alpha]))), [1]);
+        assert_eq!(h.end(Some("t2"), Some(&ins(&[alpha]))), [2]);
+        // The turn whose start took the first: its notify takes no other.
+        let mut h = handed(&[alpha, alpha]);
+        assert_eq!(h.start(alpha, Some("t1")), Some(1));
+        assert_eq!(h.end(Some("t1"), Some(&ins(&[alpha]))), [1]);
+        assert!(h.holds(2));
+        // An older mira tells no inputs and no turn: the oldest ran.
+        let mut h = handed(&[alpha, beta]);
+        assert_eq!(h.end(None, Some(&[])), [1]);
+        assert_eq!(HandedTurns::default().end(None, Some(&[])), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn a_handed_message_ends_with_its_own_turn_whatever_order_the_reports_come_in() {
+        let (alpha, beta) = ("ALPHA", "BETA");
+        let ins = |ins: &[&str]| ins.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mut h = HandedTurns::default();
+        h.hand(1, alpha);
+        h.hand(2, beta);
+        assert_eq!(h.start(alpha, Some("t1")), Some(1));
+        assert_eq!(h.start(beta, Some("t2")), Some(2));
+        // Notifies out of order: each ends its own turn's message.
+        assert_eq!(h.end(Some("t2"), Some(&ins(&[beta]))), [2]);
+        // The rollout's end of the same turn, after: nothing more.
+        assert_eq!(h.end(Some("t2"), None), Vec::<u64>::new());
+        // The rollout tells only by turn id.
+        assert_eq!(h.end(Some("t9"), None), Vec::<u64>::new());
+        assert_eq!(h.end(Some("t1"), None), [1]);
+        assert!(h.is_empty());
+
+        // A notify before the rollout's start of the same turn: the start,
+        // read late, does not take the next message of that text.
+        let mut h = HandedTurns::default();
+        h.hand(3, alpha);
+        h.hand(4, alpha);
+        assert_eq!(h.end(Some("t3"), Some(&ins(&[alpha]))), [3]);
+        assert_eq!(h.start(alpha, Some("t3")), None);
+        assert_eq!(h.start(alpha, Some("t4")), Some(4));
+        // Taken back, and dropped with its Codex.
+        h.hand(5, beta);
+        h.unhand(5);
+        assert!(!h.holds(5));
+        assert_eq!(h.drop_all(), [4]);
     }
 
     #[test]
@@ -2196,6 +2358,19 @@ ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path (off) · ctrl+r rena
         let typed = String::from_utf8(paste).unwrap();
         let header = typed.trim_start_matches("\x1b[200~").lines().next().unwrap().to_string();
         assert_eq!(colored(&format!("› {header}\n  hi\n")), [header.as_str(), "hi"]);
+    }
+
+    #[test]
+    fn a_wait_for_a_handed_message_ends_with_its_turn() {
+        use AgentStatus::*;
+        // Other turns' stops are not its end.
+        assert_eq!(handed_wait(false, false, Some(Idle), Some(200), 100), None);
+        assert_eq!(handed_wait(false, false, Some(Working), Some(200), 100), None);
+        assert_eq!(handed_wait(true, false, Some(Working), Some(200), 100), Some(WaitEnd::Idle));
+        assert_eq!(handed_wait(false, true, None, None, 100), Some(WaitEnd::Exited));
+        // A question asked since it was sent ends it; one from before not.
+        assert_eq!(handed_wait(false, false, Some(NeedsYou), Some(200), 100), Some(WaitEnd::NeedsYou));
+        assert_eq!(handed_wait(false, false, Some(NeedsYou), Some(50), 100), None);
     }
 
     #[test]

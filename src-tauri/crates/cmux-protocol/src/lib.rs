@@ -640,6 +640,10 @@ pub enum Request {
         /// older CLIs.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         input_messages: Vec<String>,
+        /// The turn a stop ends, from a harness that names it (a Codex's
+        /// notify `turn-id`). Absent from older CLIs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
     },
     /// Starts an agent in a new pane (a split of the calling pane, or a new
     /// tab): plain Claude Code, or a role's harness, model and prompt.

@@ -278,6 +278,7 @@ pub fn send(
                 let mut queues = state.queued.lock().unwrap();
                 let queue = queues.entry(pane.clone()).or_default();
                 message.to = To::Handed;
+                state.handed.lock().unwrap().entry(pane.clone()).or_default().hand(id, &message.sent);
                 queue.push_back(message);
                 queue.len() - 1
             };
@@ -286,6 +287,7 @@ pub fn send(
                 let why = "handed to Codex: it runs as its own turn".into();
                 return Ok((pane, Some(Queued { id, ahead, why })));
             }
+            unhand(state, &pane, id);
             message = take_back(state, &pane, id).ok_or_else(|| format!("{to} was closed before the message went in"))?;
             message.to = To::Type;
         }
@@ -437,70 +439,85 @@ fn take_back(state: &AppState, pane: &str, id: u64) -> Option<Message> {
     message
 }
 
-/// The message handed to `pane`'s Codex that `prompt` is, if any: out of
-/// its queue, and delivered `at` (ms since the epoch). By content, not
-/// order — what `codex queue` was given is the turn's prompt — so a turn
-/// the person started is none of them. Told by the rollout as the turn
-/// starts (`cmux_core::codex_trail::RolloutEvent::Started`), and by the
-/// notify as it ends (its `input-messages`), whichever comes first: a
-/// remote Codex's rollout is not read here, and a start missed is still
-/// seen at the end, never left counted.
-pub fn prompt_seen(app: &tauri::AppHandle, pane: &str, prompt: &str, at: u64) {
-    use tauri::Manager;
-    let state = &*app.state::<AppState>();
-    let message = {
-        let mut queues = state.queued.lock().unwrap();
-        let Some(queue) = queues.get_mut(pane) else { return };
-        let carried = |m: &Message| matches!(m.to, To::Handed | To::Handing) && cmux_core::handoff::turn_carries(prompt, &m.sent);
-        let Some(i) = queue.iter().position(carried) else { return };
-        let message = queue.remove(i);
-        if queue.is_empty() {
-            queues.remove(pane);
-        }
-        message
-    };
-    let Some(message) = message else { return };
-    state.delivered.lock().unwrap().insert(message.id, at);
+/// How a message handed to Codex ended, for `send --wait`.
+#[derive(Clone, Copy)]
+pub enum HandedEnd {
+    /// The turn that carried it ended, at (ms since the epoch).
+    Finished(u64),
+    /// Its Codex stopped first.
+    Dropped,
+}
+
+/// Forgets message `id` as handed to `pane`'s Codex: `codex queue` did not
+/// take it, and it is typed instead.
+/// Kept when emptied, as every pane's is, for the turns it remembers
+/// ended: only [`drop_handed`] removes it, with its Codex.
+fn unhand(state: &AppState, pane: &str, id: u64) {
+    if let Some(turns) = state.handed.lock().unwrap().get_mut(pane) {
+        turns.unhand(id);
+    }
+}
+
+/// Message `id`, if still in `pane`'s queue, out of it, logged as given and
+/// delivered `at` — unless it already was.
+fn delivered_at(app: &tauri::AppHandle, state: &AppState, pane: &str, id: u64, at: u64) {
+    let Some(message) = take_back(state, pane, id) else { return };
+    state.delivered.lock().unwrap().entry(id).or_insert(at);
     crate::commands::broadcast_workspace(app);
     given(app, pane, message);
 }
 
-/// The messages handed to `pane`'s Codex that ran in the turn its notify
-/// ends, as `inputs` (its `input-messages`) tell
-/// ([`cmux_core::handoff::ran_in_turn`]): out of its queue, delivered `at`.
-pub fn turn_ran(app: &tauri::AppHandle, pane: &str, inputs: &[String], at: u64) {
+/// A turn of `pane`'s Codex started on `prompt`, the rollout says: the
+/// message it carries, if one was handed to it
+/// ([`cmux_core::handoff::HandedTurns::start`]), is delivered now, and leaves
+/// the count of those waiting.
+pub fn turn_started(app: &tauri::AppHandle, pane: &str, prompt: &str, turn: Option<&str>) {
     use tauri::Manager;
     let state = &*app.state::<AppState>();
-    let ran: Vec<Message> = {
-        let mut queues = state.queued.lock().unwrap();
-        let Some(queue) = queues.get_mut(pane) else { return };
-        let handed: Vec<usize> = (0..queue.len()).filter(|&i| matches!(queue[i].to, To::Handed | To::Handing)).collect();
-        let sent: Vec<&str> = handed.iter().map(|&i| queue[i].sent.as_str()).collect();
-        let mut picked: Vec<usize> = cmux_core::handoff::ran_in_turn(&sent, inputs).into_iter().map(|i| handed[i]).collect();
-        picked.sort_unstable_by(|a, b| b.cmp(a));
-        let mut ran: Vec<Message> = picked.into_iter().filter_map(|i| queue.remove(i)).collect();
-        ran.reverse();
-        if queue.is_empty() {
-            queues.remove(pane);
+    let started = state.handed.lock().unwrap().get_mut(pane).and_then(|t| t.start(prompt, turn));
+    if let Some(id) = started {
+        delivered_at(app, state, pane, id, crate::runs::now_ms());
+    }
+}
+
+/// Turn `turn` of `pane`'s Codex ended, its user messages `inputs` (a
+/// notify's; None from the rollout): the messages it carried
+/// ([`cmux_core::handoff::HandedTurns::end`]) are finished `at`, and
+/// delivered then too if their start was never seen (a remote Codex, whose
+/// rollout is not read here).
+pub fn turn_ended(app: &tauri::AppHandle, pane: &str, turn: Option<&str>, inputs: Option<&[String]>, at: u64) {
+    use tauri::Manager;
+    let state = &*app.state::<AppState>();
+    // Its end recorded under the same lock it leaves the tracker under, so
+    // `queued` never sees it as neither: it would take it for typed.
+    let ended = {
+        let mut handed = state.handed.lock().unwrap();
+        let Some(turns) = handed.get_mut(pane) else { return };
+        let ended = turns.end(turn, inputs);
+        let mut ends = state.handed_ends.lock().unwrap();
+        for &id in &ended {
+            ends.insert(id, HandedEnd::Finished(at));
         }
-        ran
+        ended
     };
-    if ran.is_empty() {
-        return;
+    for id in ended {
+        delivered_at(app, state, pane, id, at);
     }
-    let mut delivered = state.delivered.lock().unwrap();
-    for m in &ran {
-        delivered.insert(m.id, at);
-    }
-    drop(delivered);
-    crate::commands::broadcast_workspace(app);
-    for m in ran {
-        given(app, pane, m);
+}
+
+/// Drops what was handed to `pane`'s Codex, now gone: each message dropped,
+/// for `send --wait` to say so.
+fn drop_turns(state: &AppState, pane: &str) {
+    let mut handed = state.handed.lock().unwrap();
+    let Some(mut turns) = handed.remove(pane) else { return };
+    let mut ends = state.handed_ends.lock().unwrap();
+    for id in turns.drop_all() {
+        ends.insert(id, HandedEnd::Dropped);
     }
 }
 
 /// Drops the messages handed to a Codex that no longer runs in its pane:
-/// what it never started it will not now, as [`deliver`] drops the queue
+/// what it never ran it will not now, as [`deliver`] drops the queue
 /// of a pane that runs no agent. Here, once the process table no longer
 /// shows it ([`codex_running`]). On a remote, only once the pane is closed
 /// or runs no Codex: a detach is often a reconnect, and the Codex there
@@ -508,7 +525,7 @@ pub fn turn_ran(app: &tauri::AppHandle, pane: &str, inputs: &[String], at: u64) 
 pub fn drop_handed(app: &tauri::AppHandle) {
     use tauri::Manager;
     let state = &*app.state::<AppState>();
-    let panes: Vec<String> = state.queued.lock().unwrap().keys().cloned().collect();
+    let panes: Vec<String> = state.handed.lock().unwrap().keys().cloned().collect();
     let gone: Vec<String> = panes
         .into_iter()
         .filter(|pane| {
@@ -529,21 +546,19 @@ pub fn drop_handed(app: &tauri::AppHandle) {
     if gone.is_empty() {
         return;
     }
-    let mut dropped = false;
     let mut queues = state.queued.lock().unwrap();
     for pane in &gone {
         let Some(queue) = queues.get_mut(pane) else { continue };
-        let before = queue.len();
         queue.retain(|m| m.to != To::Handed);
-        dropped |= queue.len() != before;
         if queue.is_empty() {
             queues.remove(pane);
         }
     }
     drop(queues);
-    if dropped {
-        crate::commands::broadcast_workspace(app);
+    for pane in &gone {
+        drop_turns(state, pane);
     }
+    crate::commands::broadcast_workspace(app);
 }
 
 /// The keys `send --now` presses after a message to `pane`'s agent, refused
@@ -706,6 +721,7 @@ fn deliver(app: tauri::AppHandle, pane: String) {
         let agent = state.meta.lock().unwrap().get(&pane).filter(|m| m.is_agent()).map(|m| (m.status(), m.harness()));
         let Some((status, harness)) = agent.filter(|_| open) else {
             state.queued.lock().unwrap().remove(&pane);
+            drop_turns(state, &pane);
             crate::commands::broadcast_workspace(&app);
             return;
         };
@@ -776,7 +792,11 @@ fn hand_queued(app: &tauri::AppHandle, state: &AppState, pane: &str, id: u64) ->
         })
     };
     let Some(sent) = mark(&|m| m.to = To::Handing) else { return false };
+    state.handed.lock().unwrap().entry(pane.to_string()).or_default().hand(id, &sent);
     let handed = codex_queue(state, pane, &sent).is_some_and(|queue| hand_to_codex(pane, &queue));
+    if !handed {
+        unhand(state, pane, id);
+    }
     mark(&|m| m.to = if handed { To::Handed } else { To::Type });
     if handed {
         crate::commands::broadcast_workspace(app);
@@ -804,11 +824,43 @@ impl Drop for DropQueueOnPanic<'_> {
 }
 
 /// Where a message `send` queued is: still queued, `ahead` of it; typed,
-/// at `delivered` (ms since the epoch); or neither — dropped with its
-/// pane's queue.
-pub fn queued(state: &AppState, id: u64) -> (Option<usize>, Option<u64>) {
-    let ahead = state.queued.lock().unwrap().values().find_map(|q| q.iter().position(|m| m.id == id));
-    (ahead, state.delivered.lock().unwrap().get(&id).copied())
+/// or begun by its Codex, at `delivered` (ms since the epoch); or neither
+/// — dropped with its pane's queue. And for one handed to Codex, whether
+/// the turn carrying it has ended, or its Codex stopped first.
+pub fn queued(state: &AppState, id: u64) -> QueuedNow {
+    let (ahead, handed_now) = state
+        .queued
+        .lock()
+        .unwrap()
+        .values()
+        .find_map(|q| q.iter().position(|m| m.id == id).map(|at| (Some(at), matches!(q[at].to, To::Handing | To::Handed))))
+        .unwrap_or((None, false));
+    // Held, then its end: a message leaves the tracker with its end
+    // already recorded (`turn_ended`), so one of the two sees it.
+    let held = state.handed.lock().unwrap().values().any(|t| t.holds(id));
+    let end = state.handed_ends.lock().unwrap().get(&id).copied();
+    QueuedNow {
+        ahead,
+        delivered: state.delivered.lock().unwrap().get(&id).copied(),
+        handed: handed_now || held || end.is_some(),
+        finished: match end {
+            Some(HandedEnd::Finished(at)) => Some(at),
+            _ => None,
+        },
+        dropped: matches!(end, Some(HandedEnd::Dropped)),
+    }
+}
+
+/// Where a message `send` queued is ([`queued`]).
+pub struct QueuedNow {
+    pub ahead: Option<usize>,
+    pub delivered: Option<u64>,
+    /// Handed to Codex: `send --wait` waits for `finished`, the end of the
+    /// turn that carried it, not for the agent's status.
+    pub handed: bool,
+    pub finished: Option<u64>,
+    /// Handed, and dropped with its Codex before its turn ended.
+    pub dropped: bool,
 }
 
 /// Types a message into `pane`: `paste`, then `enter` on a write of its

@@ -489,8 +489,9 @@ pub enum RolloutEvent {
     /// A turn began on `prompt`, its first user message: how a message
     /// handed over with `codex queue` is known to have started, by its
     /// text, since a queued message runs whenever Codex gets to it.
-    Started { prompt: String },
-    Ended(TurnEnd),
+    /// `turn` is Codex's `turn_id`, when the rollout names it.
+    Started { prompt: String, turn: Option<String> },
+    Ended { end: TurnEnd, turn: Option<String> },
 }
 
 /// Follows a rollout as it grows, for the starts and ends of its turns:
@@ -530,7 +531,7 @@ impl RolloutTail {
         self.events()
             .into_iter()
             .filter_map(|e| match e {
-                RolloutEvent::Ended(end) => Some(end),
+                RolloutEvent::Ended { end, .. } => Some(end),
                 RolloutEvent::Started { .. } => None,
             })
             .collect()
@@ -590,9 +591,9 @@ impl RolloutTail {
                     self.start(turn, Some(said.join("\n")), &mut events);
                 }
                 Some("task_complete" | "turn_aborted") => {
-                    let turn = turn.unwrap_or_default();
-                    if turn.is_empty() || self.ended.insert(turn) {
-                        events.push(RolloutEvent::Ended(TurnEnd::Done));
+                    let turn = turn.filter(|t| !t.is_empty());
+                    if turn.as_ref().is_none_or(|t| self.ended.insert(t.clone())) {
+                        events.push(RolloutEvent::Ended { end: TurnEnd::Done, turn });
                     }
                 }
                 _ => {}
@@ -605,8 +606,8 @@ impl RolloutTail {
     /// the same turn (a steer) is not a turn of its own.
     fn start(&mut self, turn: Option<String>, prompt: Option<String>, events: &mut Vec<RolloutEvent>) {
         let Some(prompt) = prompt.filter(|p| !p.is_empty()) else { return };
-        if turn.is_none_or(|turn| self.started.insert(turn)) {
-            events.push(RolloutEvent::Started { prompt });
+        if turn.as_ref().is_none_or(|turn| self.started.insert(turn.clone())) {
+            events.push(RolloutEvent::Started { prompt, turn });
         }
     }
 }
@@ -669,6 +670,12 @@ pub fn notify_thread(payload: &str) -> Option<String> {
 pub fn notify_last_message(payload: &str) -> Option<String> {
     let json: serde_json::Value = serde_json::from_str(payload).ok()?;
     json["last-assistant-message"].as_str().filter(|m| !m.trim().is_empty()).map(String::from)
+}
+
+/// The turn a Codex `notify` payload ends (its `turn-id`).
+pub fn notify_turn(payload: &str) -> Option<String> {
+    let json: serde_json::Value = serde_json::from_str(payload).ok()?;
+    json["turn-id"].as_str().filter(|t| !t.is_empty()).map(String::from)
 }
 
 /// The user messages of the turn a Codex `notify` payload ends (its
@@ -795,6 +802,8 @@ mod tests {
         assert_eq!(notify_thread(r#"{"type":"agent-turn-complete","turn-id":"1"}"#), None, "no thread");
         assert_eq!(notify_last_message(payload).as_deref(), Some("Done."));
         assert_eq!(notify_input_messages(payload), ["Rename foo"]);
+        assert_eq!(notify_turn(payload).as_deref(), Some("12345"));
+        assert_eq!(notify_turn(r#"{"type":"agent-turn-complete"}"#), None);
         // A queued message, header and all, then one added mid-turn.
         let two = r#"{"type":"agent-turn-complete","input-messages":["[message from planner, via mira agent send]\nGo","and faster"]}"#;
         assert_eq!(notify_input_messages(two), ["[message from planner, via mira agent send]\nGo", "and faster"]);
@@ -1157,17 +1166,17 @@ mod tests {
         };
         let user_message = |text: &str, at: &str| line(at, "event_msg", &format!(r#"{{"type":"user_message","message":"{text}"}}"#));
         let mut tail = RolloutTail::from_start(path.clone());
-        let began = |prompt: &str| RolloutEvent::Started { prompt: prompt.into() };
+        let began = |prompt: &str, turn: &str| RolloutEvent::Started { prompt: prompt.into(), turn: Some(turn.into()) };
 
         // Codex 0.166 writes the prompt only as an item, after the start.
         append(&[started("A", "00"), said("A", r"[message from planner, via mira agent send]\nALPHA", "01")]);
-        assert_eq!(tail.events(), [began("[message from planner, via mira agent send]\nALPHA")]);
+        assert_eq!(tail.events(), [began("[message from planner, via mira agent send]\nALPHA", "A")]);
 
         // Older ones write a `user_message` first, naming no turn: one start.
         append(&[started("B", "02"), user_message("BETA", "03"), said("B", "BETA", "04")]);
         // A steer is a second message in the same turn, not a turn.
         append(&[said("B", "faster", "05"), complete("B", "06")]);
-        assert_eq!(tail.events(), [began("BETA"), RolloutEvent::Ended(TurnEnd::Done)]);
+        assert_eq!(tail.events(), [began("BETA", "B"), RolloutEvent::Ended { end: TurnEnd::Done, turn: Some("B".into()) }]);
 
         // `read` still tells only the ends.
         append(&[started("C", "07"), said("C", "GAMMA", "08"), complete("C", "09")]);
