@@ -66,6 +66,18 @@ pub struct AppState {
     /// for the app's life, and not pruned: a `--wait` may ask after its
     /// message any time, and nothing says when the last one has.
     pub delivered: Mutex<HashMap<u64, u64>>,
+    /// The messages handed to each pane's Codex with `codex queue`, until
+    /// the turn carrying each ends.
+    pub handed: Mutex<HashMap<String, cmux_core::handoff::HandedTurns>>,
+    /// How each handed message ended, by id, for `send --wait`: kept as
+    /// `delivered` is, and for the same reason.
+    pub handed_ends: Mutex<HashMap<u64, handoff::HandedEnd>>,
+    /// Queued messages the deliverer typed and that stayed in the input
+    /// box, for `send --wait` to report.
+    pub not_submitted: Mutex<std::collections::HashSet<u64>>,
+    /// Panes whose input box holds a message typed and left unsent: the
+    /// screens before and once it was pasted (`handoff::stuck`).
+    pub stuck: Mutex<HashMap<String, (String, String)>>,
     /// Command-pane run history (agent audit log).
     pub run_history: Mutex<Vec<RunRecord>>,
     /// Raw output captured per live command pane.
@@ -395,6 +407,10 @@ pub fn run() {
             queued: Mutex::new(HashMap::new()),
             next_queued: AtomicU64::new(1),
             delivered: Mutex::new(HashMap::new()),
+            handed: Mutex::new(HashMap::new()),
+            handed_ends: Mutex::new(HashMap::new()),
+            not_submitted: Mutex::new(std::collections::HashSet::new()),
+            stuck: Mutex::new(HashMap::new()),
             run_history: Mutex::new(Vec::new()),
             run_captures: Mutex::new(HashMap::new()),
             run_waiters: Mutex::new(HashMap::new()),
