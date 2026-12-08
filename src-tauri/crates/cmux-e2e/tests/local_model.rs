@@ -320,7 +320,11 @@ fn set_up_codex(sb: &Sandbox, port: u16) {
     std::fs::write(
         codex.join("config.toml"),
         format!(
-            "model = \"qwen\"\nmodel_provider = \"local\"\ncheck_for_update_on_startup = false\n\n\
+            "model = \"qwen\"\nmodel_provider = \"local\"\ncheck_for_update_on_startup = false\n\
+             # The 0.8B model asks to escalate a plain `sleep` at times, and an\n\
+             # approval prompt nobody answers holds the turn for good.\n\
+             approval_policy = \"never\"\n\
+\n\
              # A plain `codex` copies itself into the home (400 MB) and starts a\n\
              # daemon that outlives it and talks to chatgpt.com. One given `-c`,\n\
              # as Mirador gives every Codex, does not; this keeps one started\n\
@@ -948,4 +952,238 @@ fn opencodes_on_one_server_each_report_only_their_own_session() {
     assert_eq!(saved, id);
     assert!(!unread(&sb, &b), "the other TUI's tab stays dark");
     assert_eq!(status_of(&sb, &b), Some(Value::Null), "the other TUI says nothing");
+}
+
+/// One turn of a Codex rollout: its turn id, the user messages it ran on
+/// (Codex's own context left out), and whether it has ended.
+#[derive(Debug, Clone)]
+struct CodexTurn {
+    id: String,
+    prompts: Vec<String>,
+    ended: bool,
+}
+
+/// The turns of every Codex rollout in the sandbox, in order: a turn runs
+/// from its `task_started` to its `task_complete` (or `turn_aborted`), and
+/// a user message belongs to the turn it names, else to the one running.
+fn codex_turns(sb: &Sandbox) -> Vec<CodexTurn> {
+    let mut turns: Vec<CodexTurn> = Vec::new();
+    for path in jsonl_files(&sb.home.join(".codex/sessions")) {
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        for line in text.lines() {
+            let Ok(entry) = serde_json::from_str::<Value>(line) else { continue };
+            let p = &entry["payload"];
+            let turn_id = p["turn_id"].as_str().map(String::from);
+            match (entry["type"].as_str(), p["type"].as_str()) {
+                (Some("event_msg"), Some("task_started")) => {
+                    turns.push(CodexTurn { id: turn_id.unwrap_or_default(), prompts: Vec::new(), ended: false });
+                }
+                (Some("event_msg"), Some("task_complete" | "turn_aborted")) => {
+                    if let Some(t) = turns.iter_mut().rev().find(|t| Some(&t.id) == turn_id.as_ref()) {
+                        t.ended = true;
+                    }
+                }
+                (Some("event_msg"), Some("item_completed")) if p["item"]["type"] == "UserMessage" => {
+                    let said = texts(&p["item"]["content"]);
+                    let turn = turns.iter_mut().rev().find(|t| turn_id.is_none() || Some(&t.id) == turn_id.as_ref());
+                    if let Some(t) = turn.filter(|_| !said.starts_with('<')) {
+                        t.prompts.push(said);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    turns
+}
+
+/// The line of Codex's or Claude Code's input box (`› …`, `❯ …`): the last
+/// line drawn with its glyph, those above being past messages.
+fn input_box(screen: &str) -> String {
+    let glyph = |l: &&str| l.trim_start().starts_with('›') || l.trim_start().starts_with('❯');
+    screen.lines().rfind(glyph).unwrap_or_default().trim().to_string()
+}
+
+/// Waits until `pane`'s Codex has a thread Mirador recorded (`codex:<id>`
+/// in the saved session): what a message is handed to it on. A Codex
+/// has one from its first turn.
+fn wait_thread(sb: &Sandbox) {
+    let saved = sb.home.join("Library/Application Support/Mirador/session.json");
+    sb.wait_for("Codex's thread recorded", LONG, || {
+        std::fs::read_to_string(&saved).ok().filter(|s| s.contains("\"codex:")).map(|_| ())
+    });
+}
+
+/// A Codex role, up, with no turn yet: its pane, and the shell's.
+fn codex_up_fresh(name: &str) -> Option<(Local, String, String)> {
+    let mut sb = local(name, &["codex"])?;
+    sb.write(".mirador/roles/coder.md", "---\nharness: codex\nmodel: qwen\n---\nYou code. Answer every message briefly.\n");
+    Command::new("git").arg("init").current_dir(&sb.project).output().unwrap();
+    sb.launch();
+    let first = sb.first_pane();
+    let coder = start(&sb, "coder", &first);
+    ready(&sb, &coder, "Codex", codex_up);
+    Some((sb, first, coder))
+}
+
+/// [`codex_up_fresh`], then a first turn, typed (there is no thread to
+/// hand it to yet), ended, and its thread recorded.
+fn codex_with_a_thread(name: &str) -> Option<(Local, String, String)> {
+    let (sb, first, coder) = codex_up_fresh(name)?;
+    send(&sb, &first, &coder, "Reply with the word ONE.");
+    sb.wait_for("the first turn to end", REPLY, || {
+        codex_turns(&sb).iter().any(|t| t.ended && t.prompts.iter().any(|p| p.contains("word ONE"))).then_some(())
+    });
+    wait_thread(&sb);
+    Some((sb, first, coder))
+}
+
+/// Sends `message` to `to` from `from` through the request, as `mira agent
+/// send` does: what the app answered.
+fn send_request(sb: &Sandbox, from: &str, to: &str, message: &str) -> Value {
+    sb.call(Request::AgentSend {
+        to: to.into(),
+        message: message.into(),
+        pane_id: Some(from.into()),
+        force: false,
+        now: false,
+        card: None,
+        title: None,
+    })
+}
+
+/// Before its first turn a Codex has no thread to hand a message to, so
+/// the message is typed, and still goes in: a turn runs on it and the
+/// input box is empty again (#356).
+#[test]
+fn a_message_to_a_codex_with_no_thread_yet_is_typed_and_goes_in() {
+    let Some((sb, first, coder)) = codex_up_fresh("lmcodexfresh") else { return };
+    let sent = send_request(&sb, &first, &coder, "Reply with the word ONE.");
+    assert!(sent.get("queued").is_none(), "typed at once, not queued: {sent}");
+    sb.wait_for("a turn on it", REPLY, || {
+        codex_turns(&sb).iter().any(|t| t.prompts.iter().any(|p| p.contains("word ONE"))).then_some(())
+    });
+    let screen = sb.screen(&coder).unwrap_or_default();
+    assert!(!input_box(&screen).contains("word ONE"), "left in the box:\n{screen}");
+}
+
+/// A Codex with a thread is handed a message with `codex queue`, not
+/// typed: a turn runs on it, its input box is empty, the message leaves
+/// the count of those waiting once its turn starts, is logged as given,
+/// and `send --wait` ends with that turn's end.
+#[test]
+fn a_message_to_an_idle_codex_is_handed_to_it() {
+    let Some((sb, first, coder)) = codex_with_a_thread("lmcodexidle") else { return };
+    let sent = send_request(&sb, &first, &coder, "Reply with the word ALPHA.");
+    assert_eq!(sent["queued"]["why"].as_str(), Some("handed to Codex: it runs as its own turn"), "{sent}");
+    let id = sent["queued"]["id"].as_u64().unwrap();
+    let state = |sb: &Sandbox| sb.call(Request::AgentQueued { message_id: id });
+    sb.wait_for("its turn to end", REPLY, || state(&sb)["finishedMs"].as_u64());
+    let now = state(&sb);
+    assert_eq!((now["handed"].as_bool(), now["deliveredMs"].is_u64()), (Some(true), true), "{now}");
+    assert_eq!(agent(&sb, &coder)["queued"].as_u64(), Some(0));
+    let turns = codex_turns(&sb);
+    let ran = turns.iter().filter(|t| t.prompts.iter().any(|p| p.contains("word ALPHA"))).count();
+    assert_eq!(ran, 1, "one turn on it: {turns:#?}");
+    let screen = sb.screen(&coder).unwrap_or_default();
+    assert!(!input_box(&screen).contains("ALPHA"), "left in the box:\n{screen}");
+    let history = sb.mira(Some(&first), &["agent", "history", &coder]).1;
+    assert!(history.contains("Reply with the word ALPHA."), "not logged as given: {history}");
+    assert!(!sb.home.join(".codex/packages").exists(), "`codex queue` copied Codex into the home");
+
+    // `send --wait`: on the end of the turn carrying it.
+    let (code, out, err) =
+        sb.mira(Some(&first), &["agent", "send", &coder, "--wait", "--timeout", "240", "Reply with the word BRAVO."]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("handed to Codex") && err.contains("finished"), "{out}{err}");
+    let turns = codex_turns(&sb);
+    let bravo = turns.iter().find(|t| t.prompts.iter().any(|p| p.contains("word BRAVO")));
+    assert!(bravo.is_some_and(|t| t.ended), "the wait ended before its turn did: {turns:#?}");
+}
+
+/// A message sent while Codex works on a turn runs as a turn of its own
+/// once that one ends, never inside it as a steer (#246): two turns, each
+/// its own id, the message the second's prompt. The turn is long by what
+/// it has to read, filler that takes the model seconds, not by a tool
+/// call: given a `sleep`, the 0.8B model goes on calling `write_stdin` on
+/// sessions that do not exist, and the turn never ends.
+#[test]
+fn a_message_to_a_working_codex_runs_as_its_own_turn() {
+    let Some((sb, first, coder)) = codex_with_a_thread("lmcodexbusy") else { return };
+    let long_ask = format!("Reply with the word SLEPT. Notes, to ignore: {}", "lorem ipsum dolor ".repeat(3000));
+    send_request(&sb, &first, &coder, &long_ask);
+    let long = |t: &CodexTurn| t.prompts.iter().any(|p| p.contains("word SLEPT"));
+    sb.wait_for("the long turn to start", REPLY, || codex_turns(&sb).iter().any(long).then_some(()));
+    sb.wait_for_screen(&coder, "Codex at work", LONG, |s| s.contains("esc to interrupt"));
+    let sent = send_request(&sb, &first, &coder, "Reply with the word BETA.");
+    assert_eq!(sent["queued"]["why"].as_str(), Some("handed to Codex: it runs as its own turn"), "{sent}");
+    let running = codex_turns(&sb).into_iter().find(long).unwrap();
+    assert!(!running.ended, "the long turn was over before the send, so this tests nothing: {running:#?}");
+
+    let beta = |t: &CodexTurn| t.prompts.iter().any(|p| p.contains("word BETA"));
+    sb.wait_for("a turn on the message", REPLY, || codex_turns(&sb).iter().any(beta).then_some(()));
+    let turns = codex_turns(&sb);
+    let (at_long, at_beta) = (turns.iter().position(long).unwrap(), turns.iter().position(beta).unwrap());
+    assert!(at_beta > at_long && turns[at_beta].id != turns[at_long].id, "{turns:#?}");
+    assert!(!turns[at_long].prompts.iter().any(|p| p.contains("BETA")), "steered into the long turn: {turns:#?}");
+    assert!(turns[at_beta].prompts[0].contains("word BETA"), "{turns:#?}");
+}
+
+/// A draft the person left in Codex's box stays there through a message
+/// handed to it, and the message runs all the same.
+#[test]
+fn a_draft_in_codexs_box_is_left_alone() {
+    let Some((sb, first, coder)) = codex_with_a_thread("lmcodexdraft") else { return };
+    sb.type_into(&coder, "half typed draft");
+    sb.wait_for_screen(&coder, "the draft in the box", LONG, |s| input_box(s).contains("half typed draft"));
+    let sent = send_request(&sb, &first, &coder, "Reply with the word GAMMA.");
+    assert_eq!(sent["queued"]["why"].as_str(), Some("handed to Codex: it runs as its own turn"), "{sent}");
+    let gamma = |t: &CodexTurn| t.prompts.iter().any(|p| p.contains("word GAMMA"));
+    sb.wait_for("its turn to end", REPLY, || codex_turns(&sb).iter().any(|t| gamma(t) && t.ended).then_some(()));
+    let turns = codex_turns(&sb);
+    assert!(!turns.iter().any(|t| t.prompts.iter().any(|p| p.contains("half typed draft"))), "the draft was sent: {turns:#?}");
+    let screen = sb.screen(&coder).unwrap_or_default();
+    assert!(input_box(&screen).contains("half typed draft"), "the draft is gone:\n{screen}");
+}
+
+/// A Claude Code role, with no tools (its role denies them).
+fn claude_up_role(name: &str) -> Option<(Local, String, String)> {
+    let mut sb = local(name, &["claude"])?;
+    sb.write(".mirador/roles/scout.md", "---\nharness: claude\nmodel: qwen\ntools:\n  deny: [\"*\"]\n---\nAnswer every message briefly.\n");
+    sb.launch();
+    let first = sb.first_pane();
+    let scout = start(&sb, "scout", &first);
+    ready(&sb, &scout, "Claude Code", claude_up);
+    Some((sb, first, scout))
+}
+
+/// A message typed into an idle Claude Code goes in: a turn runs on it,
+/// and its input box is empty again.
+#[test]
+fn a_message_to_an_idle_claude_code_goes_in() {
+    let Some((sb, first, scout)) = claude_up_role("lmclaudeidle") else { return };
+    let (code, out, err) = sb.mira(Some(&first), &["agent", "send", &scout, "Reply with the word ECHO."]);
+    assert_eq!(code, 0, "{out}{err}");
+    wait_answer(&sb, "Claude Code's answer", &scout, claude_conversations, "word ECHO");
+    let screen = sb.screen(&scout).unwrap_or_default();
+    assert!(!input_box(&screen).contains("ECHO"), "left in the box:\n{screen}");
+}
+
+/// A message typed into a Claude Code at work is held by Claude Code
+/// until its step ends, and not reported as left in its input box: the
+/// send succeeds and the message runs. Sent as soon as the first send
+/// returns and Claude Code says it is at work: the 0.8B model, given no
+/// tools, ends a turn in seconds whatever it is asked, so the first
+/// message carries filler that takes it seconds to read.
+#[test]
+fn a_message_to_a_working_claude_code_is_not_called_stuck() {
+    let Some((sb, first, scout)) = claude_up_role("lmclaudebusy") else { return };
+    let long = format!("Count from 1 to 300, one number per line. Notes, to ignore: {}", "lorem ipsum dolor ".repeat(1500));
+    let (code, _, err) = sb.mira(Some(&first), &["agent", "send", &scout, &long]);
+    assert_eq!(code, 0, "{err}");
+    sb.wait_for("Claude Code at work", Duration::from_secs(10), || (agent(&sb, &scout)["status"] == "working").then_some(()));
+    let (code, out, err) = sb.mira(Some(&first), &["agent", "send", &scout, "Reply with the word DELTA."]);
+    let screen = sb.screen(&scout).unwrap_or_default();
+    assert_eq!(code, 0, "{out}{err}\n{screen}");
+    wait_answer(&sb, "Claude Code's answer to the second", &scout, claude_conversations, "word DELTA");
 }
