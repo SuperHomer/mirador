@@ -672,6 +672,14 @@ fn main() {
         return;
     }
 
+    // Like a Codex older than `codex queue`: Mirador hands a message over
+    // with it, and falls back to typing, which is what the e2e tests
+    // check. Refused at once, as clap does, never a TUI started on it.
+    if kind == "codex" && args.first().is_some_and(|a| a == "queue") {
+        eprintln!("error: unrecognized subcommand 'queue'\n\nUsage: codex [OPTIONS] [PROMPT]");
+        std::process::exit(2);
+    }
+
     if kind == "agy" && args.first().is_some_and(|a| a == "usage") {
         println!("{AGY_USAGE}");
         return;

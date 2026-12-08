@@ -483,14 +483,31 @@ pub fn action_detail(path: &Path, id: &str) -> Option<ActionDetail> {
     detail
 }
 
-/// Follows a rollout as it grows, for the ends of its turns: what Claude
-/// Code's `Stop` hook tells of its turns, Codex writes only here.
+/// What a [`RolloutTail`] tells of a turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RolloutEvent {
+    /// A turn began on `prompt`, its first user message: how a message
+    /// handed over with `codex queue` is known to have started, by its
+    /// text, since a queued message runs whenever Codex gets to it.
+    Started { prompt: String },
+    Ended(TurnEnd),
+}
+
+/// Follows a rollout as it grows, for the starts and ends of its turns:
+/// what Claude Code's hooks tell of its turns, Codex writes only here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RolloutTail {
     pub path: PathBuf,
     offset: u64,
     /// Turns already ended, so a turn ends once whatever its lines say.
     ended: HashSet<String>,
+    /// Turns whose start was told, so a turn starts once: Codex writes
+    /// its prompt twice (`user_message`, then a `UserMessage` item) in
+    /// some versions, and only the item in others.
+    started: HashSet<String>,
+    /// The turn the latest `task_started` began: whose prompt an
+    /// older `user_message`, which names no turn, is.
+    current: Option<String>,
 }
 
 impl RolloutTail {
@@ -498,18 +515,31 @@ impl RolloutTail {
     /// ended before Mirador looked, and are not logged (again).
     pub fn at_end(path: PathBuf) -> Self {
         let offset = std::fs::metadata(&path).map_or(0, |m| m.len());
-        Self { path, offset, ended: HashSet::new() }
+        Self { offset, ..Self::from_start(path) }
     }
 
     /// From the start of `path`: a session that began while its pane was
     /// followed, whose every turn is new work.
     pub fn from_start(path: PathBuf) -> Self {
-        Self { path, offset: 0, ended: HashSet::new() }
+        Self { path, offset: 0, ended: HashSet::new(), started: HashSet::new(), current: None }
     }
 
-    /// The turns that ended in what was appended since the last read. A
-    /// file that shrank was rewritten: it is followed from its new end.
+    /// The turns that ended in what was appended since the last read.
+    /// Reads the same lines as [`Self::events`], so a tail is read one way.
     pub fn read(&mut self) -> Vec<TurnEnd> {
+        self.events()
+            .into_iter()
+            .filter_map(|e| match e {
+                RolloutEvent::Ended(end) => Some(end),
+                RolloutEvent::Started { .. } => None,
+            })
+            .collect()
+    }
+
+    /// The turns that started or ended in what was appended since the last
+    /// read, in the order written. A file that shrank was rewritten: it is
+    /// followed from its new end.
+    pub fn events(&mut self) -> Vec<RolloutEvent> {
         let Ok(mut file) = std::fs::File::open(&self.path) else { return Vec::new() };
         let len = file.metadata().map_or(0, |m| m.len());
         if len <= self.offset {
@@ -520,35 +550,64 @@ impl RolloutTail {
         if file.seek(SeekFrom::Start(self.offset)).is_err() || file.take(len - self.offset).read_to_end(&mut bytes).is_err() {
             return Vec::new();
         }
-        let (ends, used) = self.turn_ends(&bytes);
+        let (events, used) = self.turn_events(&bytes);
         self.offset += used;
-        ends
+        events
     }
 
-    /// The turn ends in `bytes`, appended at the offset, and how many of
-    /// them were whole lines: a line still being written waits for the
-    /// next read. A `task_complete` is a turn done; a `turn_aborted` (an
-    /// interrupted turn) is one too, its agent waiting for its next prompt.
-    fn turn_ends(&mut self, bytes: &[u8]) -> (Vec<TurnEnd>, u64) {
+    /// The turn starts and ends in `bytes`, appended at the offset, and
+    /// how many of them were whole lines: a line still being written waits
+    /// for the next read. A `task_complete` is a turn done; a
+    /// `turn_aborted` (an interrupted turn) is one too, its agent waiting
+    /// for its next prompt. A start is told on its turn's first user
+    /// message, not its `task_started`, which carries no prompt.
+    fn turn_events(&mut self, bytes: &[u8]) -> (Vec<RolloutEvent>, u64) {
         let whole = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-        let mut ends = Vec::new();
+        let mut events = Vec::new();
         for line in bytes[..whole].split(|&b| b == b'\n') {
             let Ok(entry) = serde_json::from_slice::<Value>(line) else { continue };
             let p = &entry["payload"];
-            if entry["type"] != "event_msg" || !matches!(p["type"].as_str(), Some("task_complete" | "turn_aborted")) {
+            if entry["type"] != "event_msg" {
                 continue;
             }
             // Bounded: turn ids are not reused, so forgetting old ones
-            // only matters for a turn ending twice across that.
-            if self.ended.len() > 1024 {
-                self.ended.clear();
+            // only matters for a turn told twice across that.
+            for seen in [&mut self.ended, &mut self.started] {
+                if seen.len() > 1024 {
+                    seen.clear();
+                }
             }
-            let turn = text(&p["turn_id"]).unwrap_or_default();
-            if turn.is_empty() || self.ended.insert(turn) {
-                ends.push(TurnEnd::Done);
+            let turn = text(&p["turn_id"]);
+            match p["type"].as_str() {
+                Some("task_started") => self.current = turn,
+                Some("user_message") => {
+                    let prompt = text(&p["message"]);
+                    self.start(turn.or_else(|| self.current.clone()), prompt, &mut events);
+                }
+                Some("item_completed") if p["item"]["type"] == "UserMessage" => {
+                    let said: Vec<&str> =
+                        p["item"]["content"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str()).collect();
+                    self.start(turn, Some(said.join("\n")), &mut events);
+                }
+                Some("task_complete" | "turn_aborted") => {
+                    let turn = turn.unwrap_or_default();
+                    if turn.is_empty() || self.ended.insert(turn) {
+                        events.push(RolloutEvent::Ended(TurnEnd::Done));
+                    }
+                }
+                _ => {}
             }
         }
-        (ends, whole as u64)
+        (events, whole as u64)
+    }
+
+    /// Tells `turn`'s start on its first prompt; a later user message in
+    /// the same turn (a steer) is not a turn of its own.
+    fn start(&mut self, turn: Option<String>, prompt: Option<String>, events: &mut Vec<RolloutEvent>) {
+        let Some(prompt) = prompt.filter(|p| !p.is_empty()) else { return };
+        if turn.is_none_or(|turn| self.started.insert(turn)) {
+            events.push(RolloutEvent::Started { prompt });
+        }
     }
 }
 
@@ -1068,6 +1127,36 @@ mod tests {
         std::fs::write(&path, format!("{}\n", complete("E", "08"))).unwrap();
         assert_eq!(tail.read(), []);
         append(&[complete("F", "09")]);
+        assert_eq!(tail.read(), [TurnEnd::Done]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tells_each_turn_start_once_with_its_prompt() {
+        let dir = std::env::temp_dir().join(format!("mira-tail-start-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout-1.jsonl");
+        let append = |lines: &[String]| {
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path).unwrap();
+            std::io::Write::write_all(&mut f, (lines.join("\n") + "\n").as_bytes()).unwrap();
+        };
+        let user_message = |text: &str, at: &str| line(at, "event_msg", &format!(r#"{{"type":"user_message","message":"{text}"}}"#));
+        let mut tail = RolloutTail::from_start(path.clone());
+        let began = |prompt: &str| RolloutEvent::Started { prompt: prompt.into() };
+
+        // Codex 0.166 writes the prompt only as an item, after the start.
+        append(&[started("A", "00"), said("A", r"[message from planner, via mira agent send]\nALPHA", "01")]);
+        assert_eq!(tail.events(), [began("[message from planner, via mira agent send]\nALPHA")]);
+
+        // Older ones write a `user_message` first, naming no turn: one start.
+        append(&[started("B", "02"), user_message("BETA", "03"), said("B", "BETA", "04")]);
+        // A steer is a second message in the same turn, not a turn.
+        append(&[said("B", "faster", "05"), complete("B", "06")]);
+        assert_eq!(tail.events(), [began("BETA"), RolloutEvent::Ended(TurnEnd::Done)]);
+
+        // `read` still tells only the ends.
+        append(&[started("C", "07"), said("C", "GAMMA", "08"), complete("C", "09")]);
         assert_eq!(tail.read(), [TurnEnd::Done]);
         let _ = std::fs::remove_dir_all(&dir);
     }

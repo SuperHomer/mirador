@@ -133,6 +133,17 @@ pub fn can_receive(status: Option<AgentStatus>, force: bool) -> Result<(), Strin
 /// that sees the paste and the Enter in one read can take the Enter as
 /// part of the paste.
 pub fn keystrokes(message: &str, from: Option<&str>) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let body = message_text(message, from)?;
+    let mut paste = b"\x1b[200~".to_vec();
+    paste.extend_from_slice(body.as_bytes());
+    paste.extend_from_slice(b"\x1b[201~");
+    Ok((paste, b"\r".to_vec()))
+}
+
+/// The message as the recipient reads it, said to be from `from`: what
+/// [`keystrokes`] pastes and what [`codex_queue_args`] queues, so a
+/// message reads the same whichever way it went.
+pub fn message_text(message: &str, from: Option<&str>) -> Result<String, String> {
     let clean: String = message
         .chars()
         .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
@@ -142,14 +153,128 @@ pub fn keystrokes(message: &str, from: Option<&str>) -> Result<(Vec<u8>, Vec<u8>
     if clean.is_empty() {
         return Err("the message is empty".into());
     }
-    let body = match from {
+    Ok(match from {
         Some(from) => format!("{HEADER_START}{from}{HEADER_END}\n{clean}"),
         None => clean.to_string(),
+    })
+}
+
+/// The arguments to `codex` that hand `text` (from [`message_text`]) to
+/// the thread of a Codex pane's `agent_session` (`codex:<thread>`), with
+/// no typing: `codex queue` runs it at once when Codex is idle, and as a
+/// turn of its own after a running one, never as a steer of it. None for
+/// a pane with no Codex thread recorded, or a record whose id is not a
+/// plain thread id. The message goes as `--message=<text>`, in one
+/// argument, so a text that starts with `-` is never read as a flag.
+pub fn codex_queue_args(agent_session: Option<&str>, text: &str) -> Option<Vec<String>> {
+    let thread = crate::codex_trail::thread_id(agent_session?.strip_prefix("codex:")?)?;
+    Some(vec!["queue".into(), "--thread".into(), thread, format!("--message={text}")])
+}
+
+/// Reads a finished `codex queue` run from its exit code and its output
+/// (stderr and stdout together): Ok when the message was queued, else why
+/// not. Every failure is the sender's cue to type the message, as for
+/// every other harness; the reason is only logged.
+///
+/// Codex says `Queued message … for thread …` and exits 0, or `Error: …
+/// no rollout found for thread id …` and exits 1: a fresh Codex before
+/// its first turn, or one run under another `CODEX_HOME`. A Codex older
+/// than `queue` takes the word as its prompt and then refuses `--thread`
+/// (clap: `unexpected argument`), or refuses the subcommand itself
+/// (`unrecognized subcommand`). A shell's 127 is a `codex` it could not
+/// find, on a remote over ssh.
+pub fn queue_outcome(exit: Option<i32>, output: &str) -> Result<(), String> {
+    if exit == Some(0) {
+        return Ok(());
+    }
+    if output.contains("no rollout found") {
+        return Err("Codex has no thread to queue on yet (before its first turn)".into());
+    }
+    if exit == Some(127) || output.contains("unrecognized subcommand") || output.contains("unexpected argument") {
+        return Err("this Codex has no `codex queue`".into());
+    }
+    let said = output.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or_default();
+    let code = exit.map_or("a signal".to_string(), |c| format!("exit {c}"));
+    Err(if said.is_empty() { format!("codex queue: {code}") } else { format!("codex queue: {said} ({code})") })
+}
+
+/// Runs `program` (a `codex`) with `args` from [`codex_queue_args`] and
+/// `env` on top of this process's, and reads how it ended
+/// ([`queue_outcome`]). No shell: the message is one argument. Killed at
+/// `limit`, which is a failure: whatever `codex` turns out to be, a send
+/// never hangs on it. Its output goes to a file, read once it exits, not
+/// to a pipe: a process it leaves behind (an npm `codex` is a node
+/// wrapper, and Codex can start a daemon) would hold a pipe open, and a
+/// read to its end would wait for that process, past `limit`.
+pub fn run_codex_queue(
+    program: &std::path::Path,
+    args: &[String],
+    env: &[(&str, String)],
+    limit: std::time::Duration,
+) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let run = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let out = std::env::temp_dir().join(format!("mira-codex-queue-{}-{run}.log", std::process::id()));
+    let said = |out: &std::path::Path| {
+        let text = std::fs::read(out).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        let _ = std::fs::remove_file(out);
+        text
     };
-    let mut paste = b"\x1b[200~".to_vec();
-    paste.extend_from_slice(body.as_bytes());
-    paste.extend_from_slice(b"\x1b[201~");
-    Ok((paste, b"\r".to_vec()))
+    let file = std::fs::File::create(&out).map_err(|e| format!("codex queue: {e}"))?;
+    let (stdout, stderr) = match file.try_clone() {
+        Ok(copy) => (Stdio::from(file), Stdio::from(copy)),
+        Err(e) => {
+            said(&out);
+            return Err(format!("codex queue: {e}"));
+        }
+    };
+    let spawned = Command::new(program)
+        .args(args)
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr)
+        .spawn();
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(e) => {
+            said(&out);
+            return Err(match e.kind() {
+                std::io::ErrorKind::NotFound => format!("no {} to run", program.display()),
+                _ => format!("codex queue: {e}"),
+            });
+        }
+    };
+    let deadline = std::time::Instant::now() + limit;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                said(&out);
+                return Err(format!("codex queue did not answer in {limit:?}"));
+            }
+            Err(e) => {
+                said(&out);
+                return Err(format!("codex queue: {e}"));
+            }
+        }
+    };
+    queue_outcome(status.code(), &said(&out))
+}
+
+/// Whether a turn whose prompt is `prompt` (a turn start the rollout
+/// told, [`crate::codex_trail::RolloutEvent::Started`]) is the one
+/// carrying `sent`, a queued [`message_text`]. The text has to be the one
+/// sent, header included: two messages alike but for a word are two
+/// messages. Only line endings and trailing whitespace may differ, as
+/// Codex may store them.
+pub fn turn_carries(prompt: &str, sent: &str) -> bool {
+    let norm = |s: &str| s.replace("\r\n", "\n").trim_end().to_string();
+    norm(prompt) == norm(sent)
 }
 
 /// The line [`keystrokes`] puts above a message, around the sender's
@@ -927,6 +1052,92 @@ mod tests {
         assert_eq!(evil, "\x1b[200~hi[201~rm -rf ~\x1b[201~");
         assert_eq!(evil.matches('\x1b').count(), 2);
         assert!(keystrokes(" \n\x07 ", None).is_err());
+    }
+
+    #[test]
+    fn queues_to_a_codex_thread_the_text_it_would_have_typed() {
+        const THREAD: &str = "01a1a33b-9734-7550-86c0-568d0d0fdc39";
+        let text = message_text("Tests pass.\tok", Some("dev-1")).unwrap();
+        assert_eq!(text, "[message from dev-1, via mira agent send]\nTests pass.  ok");
+        let (paste, _) = keystrokes("Tests pass.\tok", Some("dev-1")).unwrap();
+        assert_eq!(paste, [b"\x1b[200~", text.as_bytes(), b"\x1b[201~"].concat());
+
+        let record = format!("codex:{}", THREAD.to_uppercase());
+        assert_eq!(
+            codex_queue_args(Some(&record), &text).unwrap(),
+            ["queue", "--thread", THREAD, "--message=[message from dev-1, via mira agent send]\nTests pass.  ok"]
+        );
+        // A text that looks like a flag stays the message.
+        assert_eq!(codex_queue_args(Some(&record), "--help").unwrap()[3], "--message=--help");
+        // No thread to queue on: typed instead.
+        for bad in [None, Some("pi:a1"), Some("claude-fg:s"), Some("codex:"), Some("codex:abc; rm -rf ~"), Some("codex:--help")] {
+            assert_eq!(codex_queue_args(bad, &text), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn tells_a_queued_message_from_one_to_type() {
+        const THREAD: &str = "01a1a33b-9734-7550-86c0-568d0d0fdc39";
+        assert_eq!(queue_outcome(Some(0), &format!("Queued message 4 for thread {THREAD}\n")), Ok(()));
+        let none = format!("Error: thread/queue/add failed: no rollout found for thread id {THREAD}\n");
+        assert_eq!(queue_outcome(Some(1), &none), Err("Codex has no thread to queue on yet (before its first turn)".into()));
+        // An older Codex, which takes `queue` as its prompt or refuses it,
+        // and no Codex at all on a remote.
+        let older = Err("this Codex has no `codex queue`".to_string());
+        assert_eq!(queue_outcome(Some(2), "error: unexpected argument '--thread' found\n\nUsage: codex [OPTIONS] [PROMPT]\n"), older);
+        assert_eq!(queue_outcome(Some(2), "error: unrecognized subcommand 'queue'\n"), older);
+        assert_eq!(queue_outcome(Some(127), "zsh:1: command not found: codex\n"), older);
+        // Anything else failed, saying why.
+        assert_eq!(queue_outcome(Some(1), "Error: database is locked\n\n"), Err("codex queue: Error: database is locked (exit 1)".into()));
+        assert_eq!(queue_outcome(None, ""), Err("codex queue: a signal".into()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runs_codex_queue_with_the_panes_environment_and_never_hangs() {
+        use std::path::Path;
+        use std::time::{Duration, Instant};
+        let sh = Path::new("/bin/sh");
+        let script = |s: &str| vec!["-c".to_string(), s.to_string()];
+        let limit = Duration::from_secs(5);
+        let env = [("CODEX_HOME", "/pane/.codex".to_string())];
+        assert_eq!(run_codex_queue(sh, &script(r#"[ "$CODEX_HOME" = /pane/.codex ] && echo Queued"#), &env, limit), Ok(()));
+        assert_eq!(
+            run_codex_queue(sh, &script("echo 'Error: no rollout found for thread id x' >&2; exit 1"), &[], limit),
+            Err("Codex has no thread to queue on yet (before its first turn)".into())
+        );
+        assert_eq!(run_codex_queue(Path::new("/nonexistent/codex"), &[], &[], limit), Err("no /nonexistent/codex to run".into()));
+        // One that never answers is killed at the limit.
+        let began = Instant::now();
+        let hung = run_codex_queue(sh, &script("sleep 10"), &[], Duration::from_millis(200));
+        assert!(hung.is_err_and(|e| e.contains("did not answer")));
+        assert!(began.elapsed() < Duration::from_secs(5));
+        // One that answers and leaves a process holding its output behind
+        // (a node wrapper's child, a daemon) is read when it exits.
+        let began = Instant::now();
+        assert_eq!(run_codex_queue(sh, &script("sleep 10 & echo Queued"), &[], Duration::from_secs(3)), Ok(()));
+        assert!(began.elapsed() < Duration::from_secs(3));
+        assert_eq!(
+            run_codex_queue(sh, &script("sleep 10 & echo 'error: unrecognized subcommand' >&2; exit 2"), &[], limit),
+            Err("this Codex has no `codex queue`".into())
+        );
+    }
+
+    #[test]
+    fn matches_each_turn_to_the_message_it_carries() {
+        let alpha = message_text("Reply with ALPHA.", Some("planner")).unwrap();
+        let beta = message_text("Reply with ALPHAS.", Some("planner")).unwrap();
+        let queued = [alpha.clone(), beta.clone()];
+        let which = |prompt: &str| queued.iter().position(|m| turn_carries(prompt, m));
+        // In either order, each start names its own message.
+        assert_eq!(which(&beta), Some(1));
+        assert_eq!(which(&alpha), Some(0));
+        // Stored with other line endings or a trailing newline: the same.
+        assert_eq!(which(&format!("{}\n", alpha.replace('\n', "\r\n"))), Some(0));
+        // Not the same text: the header, a word, leading space all count.
+        assert_eq!(which("Reply with ALPHA."), None);
+        assert_eq!(which(&alpha.replace("planner", "worker")), None);
+        assert_eq!(which(&format!(" {alpha}")), None);
     }
 
     #[test]

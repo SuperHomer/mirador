@@ -198,6 +198,16 @@ pub fn find(state: &AppState, name: &str, caller: Option<String>) -> Result<Stri
 /// either. `now` types it into a working agent's turn, not the person's
 /// draft, and presses a working Claude Code's send-now key after it: see
 /// [`send_now_keys`].
+///
+/// A running local Codex with a thread recorded is not typed into at all:
+/// the message is handed to it with `codex queue` ([`hand_to_codex`]),
+/// which runs it at once when Codex is idle and as a turn of its own
+/// after a running one, and leaves a draft alone — so no screen is read,
+/// and neither the person nor the turn holds it. It is still returned as
+/// `Queued` until the turn carrying it starts. Not with `now`: `codex
+/// queue` never steers a turn, and a steer is what `now` asks for, so
+/// that is still typed. Where `codex queue` fails — no thread yet before
+/// the first turn, an older Codex without it — the message is typed.
 #[allow(clippy::too_many_arguments)]
 pub fn send(
     app: &tauri::AppHandle,
@@ -242,17 +252,51 @@ pub fn send(
     // perhaps already asking a person something.
     let (status, harness) = status(state)?;
     cmux_core::handoff::can_receive(status, force).map_err(|e| format!("{to}: {e}"))?;
+    let to_tab = state.workspace.lock().unwrap().tab_of_pane(&pane).map(|t| t.id.clone());
+    let from = caller.as_deref().and_then(|c| sender_in(state, c, to_tab.as_deref()));
+    let (paste, enter) = cmux_core::handoff::keystrokes(message, from.as_deref())?;
+    let sent = cmux_core::handoff::message_text(message, from.as_deref())?;
+    let id = state.next_queued.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut message = Message {
+        id,
+        message: message.to_string(),
+        from,
+        card,
+        title,
+        sent,
+        paste,
+        enter,
+        pushed: false,
+        to: To::Type,
+    };
+    // Behind messages still to be typed, it waits its turn, and the
+    // deliverer hands it over then: messages never overtake each other.
+    match (now, codex_queue(state, &pane, &message.sent)) {
+        (false, Some(queue)) if !to_type(state, &pane) => {
+            let ahead = {
+                let mut queues = state.queued.lock().unwrap();
+                let queue = queues.entry(pane.clone()).or_default();
+                message.to = To::Handed;
+                queue.push_back(message);
+                queue.len() - 1
+            };
+            if hand_to_codex(&pane, &queue) {
+                crate::commands::broadcast_workspace(app);
+                let why = "handed to Codex: it runs as its own turn".into();
+                return Ok((pane, Some(Queued { id, ahead, why })));
+            }
+            message = take_back(state, &pane, id).ok_or_else(|| format!("{to} was closed before the message went in"))?;
+            message.to = To::Type;
+        }
+        (false, Some(_)) => message.to = To::Hand,
+        _ => {}
+    }
     // Not read when forced: the answer would not change, and a read can
     // take seconds.
     if !force {
         if let Some(why) = screen_refusal(app, &pane, harness) {
             return Err(format!("{to} {why}, or send with --force"));
         }
-    }
-    let to_tab = state.workspace.lock().unwrap().tab_of_pane(&pane).map(|t| t.id.clone());
-    let from = caller.as_deref().and_then(|c| sender_in(state, c, to_tab.as_deref()));
-    let (paste, enter) = cmux_core::handoff::keystrokes(message, from.as_deref())?;
-    if !force {
         // At work is Codex's screen alone (#246): Codex takes a message
         // typed mid-turn as a steer, which is what `now` asks for. A
         // working Claude Code still gets it now, and holds it in its input
@@ -266,14 +310,13 @@ pub fn send(
         // Queued, a message sent now goes in once the agent is idle, when
         // nothing holds it: it needs no send-now key then.
         if let Some(why) = cmux_core::handoff::queue_reason(draft, typed, at_work, now, ahead) {
-            let id = state.next_queued.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let queued = Queued { id, ahead, why };
-            let message = Message { id, message: message.to_string(), from, card, title, paste, enter, pushed: false };
             let queue = queues.entry(pane.clone()).or_default();
+            let first = queue.iter().all(|m| m.to == To::Handed);
             queue.push_back(message);
-            // One deliverer a pane, for as long as its queue is not empty:
-            // it removes the queue, under this lock, when it ends.
-            if queue.len() == 1 {
+            // One deliverer a pane, for as long as its queue holds a
+            // message to type: it ends, under this lock, when none is left.
+            if first {
                 let (app, pane) = (app.clone(), pane.clone());
                 std::thread::spawn(move || deliver(app, pane));
             }
@@ -287,10 +330,119 @@ pub fn send(
     // takes it with the Enter. Its status from before the Enter, which
     // starts a turn of an idle one.
     let send_now = send_now.flatten().filter(|_| status == Some(cmux_protocol::AgentStatus::Working));
-    type_message(app, state, &pane, harness, &paste, &enter, send_now.as_deref())?;
-    let from = from.unwrap_or_else(|| "you".into());
-    crate::tasks::given(app, cmux_protocol::TaskSource::AgentSend, from, &pane, message, card, title);
+    type_message(app, state, &pane, harness, &message.paste, &message.enter, send_now.as_deref())?;
+    given(app, &pane, message);
     Ok((pane, None))
+}
+
+/// Logs a message as given to `pane`'s agent: once it is typed, or, handed
+/// to Codex, once the turn carrying it starts.
+fn given(app: &tauri::AppHandle, pane: &str, m: Message) {
+    let from = m.from.unwrap_or_else(|| "you".into());
+    crate::tasks::given(app, cmux_protocol::TaskSource::AgentSend, from, pane, &m.message, m.card, m.title);
+}
+
+/// How long `codex queue` has to answer: it takes under a second, and a
+/// send must never hang on whatever `codex` turns out to be.
+const QUEUE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How `sent` would reach `pane` with no typing: a local, running Codex
+/// whose thread is recorded, and the pid of that Codex, whose environment
+/// `codex queue` runs with. None for anything else, which is typed.
+fn codex_queue(state: &AppState, pane: &str, sent: &str) -> Option<(u32, Vec<String>)> {
+    let meta = state.meta.lock().unwrap();
+    let m = meta.get(pane)?;
+    let local_codex = m.harness() == Some(cmux_protocol::Harness::Codex) && m.remote_host.is_none() && m.agent_live;
+    let pid = m.agent_pid.filter(|_| local_codex)?;
+    Some((pid, cmux_core::handoff::codex_queue_args(m.agent_session.as_deref(), sent)?))
+}
+
+/// Runs `codex queue` for `pane` ([`codex_queue`]) as its Codex would: its
+/// `CODEX_HOME`, where the queue is — a `.zshrc` can set one the app does
+/// not have — and the `codex` on its PATH, with that PATH, since an npm
+/// `codex` needs the `node` beside it. The app's own when they cannot be
+/// read. Whether it took the message; why not goes to the log, and the
+/// message is typed instead. A run killed at [`QUEUE_LIMIT`] after it
+/// wrote the queue is typed too, so that message runs twice: rare, since
+/// `codex queue` answers in under a second, and a message lost is worse.
+fn hand_to_codex(pane: &str, (pid, args): &(u32, Vec<String>)) -> bool {
+    let path = cmux_core::proc_env::process_env_var(*pid, "PATH");
+    let program = path
+        .as_deref()
+        .and_then(|p| cmux_core::external_editor::find_on_path("codex", std::ffi::OsStr::new(p), &[""]))
+        .unwrap_or_else(|| "codex".into());
+    let env: Vec<(&str, String)> = [("PATH", path), ("CODEX_HOME", cmux_core::proc_env::process_env_var(*pid, "CODEX_HOME"))]
+        .into_iter()
+        .filter_map(|(k, v)| Some((k, v?)))
+        .collect();
+    match cmux_core::handoff::run_codex_queue(&program, args, &env, QUEUE_LIMIT) {
+        Ok(()) => true,
+        Err(why) => {
+            eprintln!("mirador: typing the message to {pane} instead of queueing it: {why}");
+            false
+        }
+    }
+}
+
+/// Whether `pane`'s queue holds a message still to be typed: one handed to
+/// Codex waits for no one.
+fn to_type(state: &AppState, pane: &str) -> bool {
+    state.queued.lock().unwrap().get(pane).is_some_and(|q| q.iter().any(|m| m.to != To::Handed))
+}
+
+/// Takes message `id` back out of `pane`'s queue, which goes when emptied:
+/// a message `codex queue` would not take.
+fn take_back(state: &AppState, pane: &str, id: u64) -> Option<Message> {
+    let mut queues = state.queued.lock().unwrap();
+    let queue = queues.get_mut(pane)?;
+    let message = queue.remove(queue.iter().position(|m| m.id == id)?);
+    if queue.is_empty() {
+        queues.remove(pane);
+    }
+    message
+}
+
+/// The messages handed to `pane`'s Codex whose turn began on `prompt`
+/// (`cmux_core::codex_trail::RolloutEvent::Started`): out of its queue,
+/// and delivered now. By content, not order — what `codex queue` was given
+/// is the turn's prompt — so a turn the person started is none of them.
+pub fn turn_started(app: &tauri::AppHandle, pane: &str, prompt: &str) {
+    use tauri::Manager;
+    let state = &*app.state::<AppState>();
+    let message = {
+        let mut queues = state.queued.lock().unwrap();
+        let Some(queue) = queues.get_mut(pane) else { return };
+        let Some(at) = queue.iter().position(|m| matches!(m.to, To::Handed | To::Handing) && cmux_core::handoff::turn_carries(prompt, &m.sent)) else { return };
+        let message = queue.remove(at);
+        if queue.is_empty() {
+            queues.remove(pane);
+        }
+        message
+    };
+    let Some(message) = message else { return };
+    state.delivered.lock().unwrap().insert(message.id, crate::runs::now_ms());
+    crate::commands::broadcast_workspace(app);
+    given(app, pane, message);
+}
+
+/// Drops the messages handed to a Codex that no longer runs in its pane:
+/// what it never started it will not now, as [`deliver`] drops the queue
+/// of a pane that runs no agent. `live` are the panes running Codex.
+pub fn drop_handed(app: &tauri::AppHandle, live: &[String]) {
+    use tauri::Manager;
+    let state = &*app.state::<AppState>();
+    let mut dropped = false;
+    state.queued.lock().unwrap().retain(|pane, queue| {
+        if !live.contains(pane) {
+            let before = queue.len();
+            queue.retain(|m| m.to != To::Handed);
+            dropped |= queue.len() != before;
+        }
+        !queue.is_empty()
+    });
+    if dropped {
+        crate::commands::broadcast_workspace(app);
+    }
 }
 
 /// The keys `send --now` presses after a message to `pane`'s agent, refused
@@ -337,10 +489,29 @@ pub struct Message {
     from: Option<String>,
     card: Option<String>,
     title: Option<String>,
+    /// The text as the agent receives it, header included: what a turn
+    /// started by `codex queue` has for its prompt.
+    sent: String,
     paste: Vec<u8>,
     enter: Vec<u8>,
     /// The person asked for it now ([`push_queued`]).
     pushed: bool,
+    to: To,
+}
+
+/// How a queued message is to reach its agent.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum To {
+    /// Typed by the deliverer.
+    Type,
+    /// Queued behind messages to type, for a Codex `codex queue` could
+    /// take it: the deliverer tries that first, once, else types it.
+    Hand,
+    /// The deliverer is running `codex queue` for it.
+    Handing,
+    /// Handed to Codex by `codex queue`: it waits for its turn to start
+    /// ([`turn_started`]), not to be typed.
+    Handed,
 }
 
 /// Has [`deliver`] type the messages queued for `pane` now, past what
@@ -353,11 +524,21 @@ pub struct Message {
 /// look and it goes with them. How many there are; refused when none.
 pub fn push_queued(state: &AppState, pane: &str, to: &str) -> Result<usize, String> {
     let mut queues = state.queued.lock().unwrap();
-    let queue = queues.get_mut(pane).filter(|q| !q.is_empty()).ok_or_else(|| format!("{to} has no messages queued"))?;
-    for message in queue.iter_mut() {
+    let Some(queue) = queues.get_mut(pane).filter(|q| !q.is_empty()) else {
+        return Err(format!("{to} has no messages queued"));
+    };
+    let waiting: Vec<&mut Message> = queue.iter_mut().filter(|m| m.to != To::Handed).collect();
+    if waiting.is_empty() {
+        return Err(format!(
+            "{to}'s queued messages are already with Codex: each runs as its own turn once the current one ends, \
+             and none can go in sooner"
+        ));
+    }
+    let count = waiting.len();
+    for message in waiting {
         message.pushed = true;
     }
-    Ok(queue.len())
+    Ok(count)
 }
 
 /// The person's click on an agent's queued messages: [`push_queued`].
@@ -427,9 +608,22 @@ fn deliver(app: tauri::AppHandle, pane: String) {
             crate::commands::broadcast_workspace(&app);
             return;
         };
+        // The head is the oldest message to type: those handed to Codex
+        // wait for their turn, not for this. None left, the deliverer ends.
+        let head = {
+            let mut queues = state.queued.lock().unwrap();
+            let head = queues.get(&pane).and_then(|q| q.iter().find(|m| m.to != To::Handed)).map(|m| (m.id, m.pushed, m.to));
+            if head.is_none() && queues.get(&pane).is_some_and(|q| q.is_empty()) {
+                queues.remove(&pane);
+            }
+            head
+        };
+        let Some((id, pushed, to)) = head else { return };
+        if to == To::Hand && hand_queued(&app, state, &pane, id) {
+            continue;
+        }
         // Pushed, the head goes past the agent's work and the person's
         // draft; never past a question asked of the person.
-        let pushed = state.queued.lock().unwrap().get(&pane).and_then(|q| q.front()).is_some_and(|m| m.pushed);
         let working = status == Some(AgentStatus::Working);
         if status == Some(AgentStatus::NeedsYou) || (working && !pushed) || !state.pty.is_running(&pane) {
             continue;
@@ -450,34 +644,43 @@ fn deliver(app: tauri::AppHandle, pane: String) {
         let send_now = (pushed && working && harness == Some(cmux_protocol::Harness::Claude))
             .then(|| send_now_keys(state, &pane, &pane, harness).ok().flatten())
             .flatten();
-        let head = {
+        let keys = {
             let queues = state.queued.lock().unwrap();
-            queues.get(&pane).and_then(|q| q.front()).map(|m| (m.id, m.paste.clone(), m.enter.clone()))
+            queues.get(&pane).and_then(|q| q.iter().find(|m| m.id == id)).map(|m| (m.paste.clone(), m.enter.clone()))
         };
-        let Some((id, paste, enter)) = head else { return };
+        let Some((paste, enter)) = keys else { continue };
         if type_message(&app, state, &pane, harness, &paste, &enter, send_now.as_deref()).is_err() {
             continue;
         }
         state.delivered.lock().unwrap().insert(id, crate::runs::now_ms());
-        let (message, emptied) = {
-            let mut queues = state.queued.lock().unwrap();
-            let Some(queue) = queues.get_mut(&pane) else { return };
-            let message = queue.pop_front();
-            let emptied = queue.is_empty();
-            if emptied {
-                queues.remove(&pane);
-            }
-            (message, emptied)
-        };
+        let message = take_back(state, &pane, id);
         crate::commands::broadcast_workspace(&app);
         if let Some(m) = message {
-            let from = m.from.unwrap_or_else(|| "you".into());
-            crate::tasks::given(&app, cmux_protocol::TaskSource::AgentSend, from, &pane, &m.message, m.card, m.title);
-        }
-        if emptied {
-            return;
+            given(&app, &pane, m);
         }
     }
+}
+
+/// Hands message `id`, queued for `pane` behind others, to its Codex now
+/// that its turn has come ([`hand_to_codex`]), once: one `codex queue`
+/// would not take is typed like any other. Handing during the run, so a
+/// turn it starts at once is matched to it ([`turn_started`]) while it is
+/// still this deliverer's.
+fn hand_queued(app: &tauri::AppHandle, state: &AppState, pane: &str, id: u64) -> bool {
+    let mark = |f: &dyn Fn(&mut Message)| {
+        let mut queues = state.queued.lock().unwrap();
+        queues.get_mut(pane).and_then(|q| q.iter_mut().find(|m| m.id == id)).map(|m| {
+            f(m);
+            m.sent.clone()
+        })
+    };
+    let Some(sent) = mark(&|m| m.to = To::Handing) else { return false };
+    let handed = codex_queue(state, pane, &sent).is_some_and(|queue| hand_to_codex(pane, &queue));
+    mark(&|m| m.to = if handed { To::Handed } else { To::Type });
+    if handed {
+        crate::commands::broadcast_workspace(app);
+    }
+    handed
 }
 
 /// Drops `pane`'s queue if its deliverer panics. Left behind, a queue no

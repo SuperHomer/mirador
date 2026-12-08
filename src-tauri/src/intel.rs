@@ -157,7 +157,7 @@ pub fn spawn(handle: tauri::AppHandle) {
                     turns.extend(cmux_core::tasks::status_event(pane, before, m.status()));
                 }
                 drop(meta);
-                turns.extend(codex_turn_ends(&state));
+                turns.extend(codex_turn_ends(&handle, &state));
                 for turn in turns {
                     crate::tasks::record(&handle, turn);
                 }
@@ -297,8 +297,11 @@ fn fetch_pr(repo_root: &str, branch: &str) -> Option<PrStatus> {
 /// may have changed).
 ///
 /// Its thread is recorded on the way (`agent_session`, `codex:<id>`): what
-/// a restart resumes when the pane's Codex is gone by then.
-fn codex_turn_ends(state: &AppState) -> Vec<cmux_protocol::TaskEventKind> {
+/// a restart resumes when the pane's Codex is gone by then. And a turn's
+/// start is matched to the message handed to it with `codex queue`
+/// (`handoff::turn_started`), which is delivered then; one handed to a
+/// Codex no longer running is dropped.
+fn codex_turn_ends(app: &tauri::AppHandle, state: &AppState) -> Vec<cmux_protocol::TaskEventKind> {
     let codex: Vec<String> = state
         .meta
         .lock()
@@ -319,7 +322,7 @@ fn codex_turn_ends(state: &AppState) -> Vec<cmux_protocol::TaskEventKind> {
                 state.session_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        use cmux_core::codex_trail::{follow_from_start, RolloutTail};
+        use cmux_core::codex_trail::{follow_from_start, RolloutEvent, RolloutTail};
         let mut tails = state.codex_tails.lock().unwrap();
         let before = tails.get(pane).map(|t| t.path.clone());
         if before.as_ref() != Some(&known.path) {
@@ -330,9 +333,16 @@ fn codex_turn_ends(state: &AppState) -> Vec<cmux_protocol::TaskEventKind> {
             };
             tails.insert(pane.clone(), tail);
         }
-        let tail = tails.get_mut(pane).expect("followed above");
-        ends.extend(tail.read().into_iter().map(|end| cmux_protocol::TaskEventKind::TurnEnded { pane: pane.clone(), end }));
+        let events = tails.get_mut(pane).expect("followed above").events();
+        drop(tails);
+        for event in events {
+            match event {
+                RolloutEvent::Started { prompt } => crate::handoff::turn_started(app, pane, &prompt),
+                RolloutEvent::Ended(end) => ends.push(cmux_protocol::TaskEventKind::TurnEnded { pane: pane.clone(), end }),
+            }
+        }
     }
     state.codex_tails.lock().unwrap().retain(|pane, _| codex.contains(pane));
+    crate::handoff::drop_handed(app, &codex);
     ends
 }
