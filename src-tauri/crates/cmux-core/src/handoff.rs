@@ -966,6 +966,21 @@ impl Wait {
     }
 }
 
+/// Which of the messages handed to a Codex (`handed`, the texts sent,
+/// oldest first) ran in the turn its notify ends, by their positions: each
+/// one a user message of that turn carries ([`turn_carries`]). A notify
+/// with none at all comes from a `mira` older than `input_messages` — a
+/// real turn always has its prompt — which a remote Codex started before
+/// an app update still runs: there arrival order is all there is, and the
+/// oldest is taken as the one that ran, so it is not counted for ever and
+/// `send --wait` ends.
+pub fn ran_in_turn(handed: &[&str], inputs: &[String]) -> Vec<usize> {
+    if inputs.is_empty() {
+        return if handed.is_empty() { Vec::new() } else { vec![0] };
+    }
+    (0..handed.len()).filter(|&i| inputs.iter().any(|input| turn_carries(input, handed[i]))).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1138,6 +1153,18 @@ mod tests {
         assert_eq!(which("Reply with ALPHA."), None);
         assert_eq!(which(&alpha.replace("planner", "worker")), None);
         assert_eq!(which(&format!(" {alpha}")), None);
+    }
+
+    #[test]
+    fn a_notify_tells_which_handed_messages_ran() {
+        let (alpha, beta) = ("[message from planner, via mira agent send]\nALPHA", "[message from planner, via mira agent send]\nBETA");
+        let inputs = |ins: &[&str]| ins.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // By content: the second ran first, and a steer added is no message.
+        assert_eq!(ran_in_turn(&[alpha, beta], &inputs(&[beta, "and faster"])), [1]);
+        assert_eq!(ran_in_turn(&[alpha, beta], &inputs(&["the person's own"])), Vec::<usize>::new());
+        // An older mira tells no inputs: the oldest ran.
+        assert_eq!(ran_in_turn(&[alpha, beta], &[]), [0]);
+        assert_eq!(ran_in_turn(&[], &[]), Vec::<usize>::new());
     }
 
     #[test]

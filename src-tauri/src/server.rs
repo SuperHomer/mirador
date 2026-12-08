@@ -351,6 +351,7 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
             model,
             context_tokens,
             context_window,
+            input_messages,
         } => {
             use cmux_core::agents::{hook_fits, hook_harness, hook_record};
             let harness = hook_harness(&agent).ok_or_else(|| format!("unknown agent `{agent}`"))?;
@@ -376,6 +377,15 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
             let pane = resolve_pane(&state, pane_id, tty, job)
                 .ok_or("could not resolve the pane for this agent session")?;
             let turn_ended = matches!(event.as_deref(), Some("stop" | "stop-failure"));
+            // A message handed to Codex ran in the turn this stop ends, if
+            // the rollout did not say so first (`handoff::turn_ran`; with
+            // no inputs, from an older remote `mira`, the oldest ran).
+            // Delivered before the stop sets the status's time below, so
+            // `send --wait`, which waits for a stop at or after the
+            // delivery, ends on this one.
+            if harness == cmux_protocol::Harness::Codex && turn_ended {
+                crate::handoff::turn_ran(app, &pane, &input_messages, crate::runs::now_ms());
+            }
             let turn = {
                 let mut meta = state.meta.lock().unwrap();
                 if !hook_fits(harness, meta.get(&pane).and_then(|m| m.harness())) {

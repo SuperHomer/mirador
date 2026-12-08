@@ -199,7 +199,8 @@ pub fn find(state: &AppState, name: &str, caller: Option<String>) -> Result<Stri
 /// draft, and presses a working Claude Code's send-now key after it: see
 /// [`send_now_keys`].
 ///
-/// A running local Codex with a thread recorded is not typed into at all:
+/// A running Codex with a thread recorded, here or on a remote, is not
+/// typed into at all:
 /// the message is handed to it with `codex queue` ([`hand_to_codex`]),
 /// which runs it at once when Codex is idle and as a turn of its own
 /// after a running one, and leaves a draft alone — so no screen is read,
@@ -346,36 +347,70 @@ fn given(app: &tauri::AppHandle, pane: &str, m: Message) {
 /// send must never hang on whatever `codex` turns out to be.
 const QUEUE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// How `sent` would reach `pane` with no typing: a local, running Codex
-/// whose thread is recorded, and the pid of that Codex, whose environment
-/// `codex queue` runs with. None for anything else, which is typed.
-fn codex_queue(state: &AppState, pane: &str, sent: &str) -> Option<(u32, Vec<String>)> {
-    let meta = state.meta.lock().unwrap();
-    let m = meta.get(pane)?;
-    let local_codex = m.harness() == Some(cmux_protocol::Harness::Codex) && m.remote_host.is_none() && m.agent_live;
-    let pid = m.agent_pid.filter(|_| local_codex)?;
-    Some((pid, cmux_core::handoff::codex_queue_args(m.agent_session.as_deref(), sent)?))
+/// How long a `codex queue` on a remote has: an ssh session, often on a
+/// connection already open, and a login shell there, before the same run.
+const REMOTE_QUEUE_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Where a pane's Codex runs, known to be running: here, as process `pid`,
+/// whose environment `codex queue` runs with, or on a remote `host`.
+#[derive(Clone)]
+enum CodexAt {
+    Here(u32),
+    On(String),
 }
 
-/// Runs `codex queue` for `pane` ([`codex_queue`]) as its Codex would: its
-/// `CODEX_HOME`, where the queue is — a `.zshrc` can set one the app does
-/// not have — and the `codex` on its PATH, with that PATH, since an npm
-/// `codex` needs the `node` beside it. The app's own when they cannot be
-/// read. Whether it took the message; why not goes to the log, and the
-/// message is typed instead. A run killed at [`QUEUE_LIMIT`] after it
-/// wrote the queue is typed too, so that message runs twice: rare, since
-/// `codex queue` answers in under a second, and a message lost is worse.
-fn hand_to_codex(pane: &str, (pid, args): &(u32, Vec<String>)) -> bool {
-    let path = cmux_core::proc_env::process_env_var(*pid, "PATH");
-    let program = path
-        .as_deref()
-        .and_then(|p| cmux_core::external_editor::find_on_path("codex", std::ffi::OsStr::new(p), &[""]))
-        .unwrap_or_else(|| "codex".into());
-    let env: Vec<(&str, String)> = [("PATH", path), ("CODEX_HOME", cmux_core::proc_env::process_env_var(*pid, "CODEX_HOME"))]
-        .into_iter()
-        .filter_map(|(k, v)| Some((k, v?)))
-        .collect();
-    match cmux_core::handoff::run_codex_queue(&program, args, &env, QUEUE_LIMIT) {
+/// Where `pane`'s Codex runs, if it is known to be running. Here, the
+/// process table says (`agent_live`, its pid). On a remote, the pane is
+/// attached to the holder its agent runs under: the run script `exec`s
+/// Codex, so the holder, and the attach, end when Codex does. Never one
+/// that is not running: a message queued for a thread no Codex has open
+/// would run on its next `codex resume`, unasked.
+fn codex_running(state: &AppState, pane: &str) -> Option<CodexAt> {
+    let attached = state.pty.is_running(pane);
+    let meta = state.meta.lock().unwrap();
+    let m = meta.get(pane).filter(|m| m.harness() == Some(cmux_protocol::Harness::Codex))?;
+    match &m.remote_host {
+        None => m.agent_pid.filter(|_| m.agent_live).map(CodexAt::Here),
+        Some(host) => (attached && m.remote_command.is_some()).then(|| CodexAt::On(host.clone())),
+    }
+}
+
+/// How `sent` would reach `pane` with no typing: a running Codex
+/// ([`codex_running`]) whose thread is recorded, and the arguments for its
+/// `codex queue`. None for anything else, which is typed.
+fn codex_queue(state: &AppState, pane: &str, sent: &str) -> Option<(CodexAt, Vec<String>)> {
+    let at = codex_running(state, pane)?;
+    let session = state.meta.lock().unwrap().get(pane)?.agent_session.clone();
+    Some((at, cmux_core::handoff::codex_queue_args(session.as_deref(), sent)?))
+}
+
+/// Runs `codex queue` for `pane` ([`codex_queue`]) as its Codex would.
+/// Here: its `CODEX_HOME`, where the queue is — a `.zshrc` can set one the
+/// app does not have — and the `codex` on its PATH, with that PATH, since
+/// an npm `codex` needs the `node` beside it; the app's own when they
+/// cannot be read. On a remote, over ssh, under the login shell's
+/// (`cmux_core::ssh::codex_queue`). Whether it took the message; why not
+/// goes to the log, and the message is typed instead. A run killed at its
+/// limit after it wrote the queue is typed too, so that message runs
+/// twice: rare, since `codex queue` answers in under a second, and a
+/// message lost is worse.
+fn hand_to_codex(pane: &str, (at, args): &(CodexAt, Vec<String>)) -> bool {
+    let queued = match at {
+        CodexAt::Here(pid) => {
+            let path = cmux_core::proc_env::process_env_var(*pid, "PATH");
+            let program = path
+                .as_deref()
+                .and_then(|p| cmux_core::external_editor::find_on_path("codex", std::ffi::OsStr::new(p), &[""]))
+                .unwrap_or_else(|| "codex".into());
+            let env: Vec<(&str, String)> = [("PATH", path), ("CODEX_HOME", cmux_core::proc_env::process_env_var(*pid, "CODEX_HOME"))]
+                .into_iter()
+                .filter_map(|(k, v)| Some((k, v?)))
+                .collect();
+            cmux_core::handoff::run_codex_queue(&program, args, &env, QUEUE_LIMIT)
+        }
+        CodexAt::On(host) => cmux_core::ssh::codex_queue(host, args, REMOTE_QUEUE_LIMIT),
+    };
+    match queued {
         Ok(()) => true,
         Err(why) => {
             eprintln!("mirador: typing the message to {pane} instead of queueing it: {why}");
@@ -402,44 +437,110 @@ fn take_back(state: &AppState, pane: &str, id: u64) -> Option<Message> {
     message
 }
 
-/// The messages handed to `pane`'s Codex whose turn began on `prompt`
-/// (`cmux_core::codex_trail::RolloutEvent::Started`): out of its queue,
-/// and delivered now. By content, not order — what `codex queue` was given
-/// is the turn's prompt — so a turn the person started is none of them.
-pub fn turn_started(app: &tauri::AppHandle, pane: &str, prompt: &str) {
+/// The message handed to `pane`'s Codex that `prompt` is, if any: out of
+/// its queue, and delivered `at` (ms since the epoch). By content, not
+/// order — what `codex queue` was given is the turn's prompt — so a turn
+/// the person started is none of them. Told by the rollout as the turn
+/// starts (`cmux_core::codex_trail::RolloutEvent::Started`), and by the
+/// notify as it ends (its `input-messages`), whichever comes first: a
+/// remote Codex's rollout is not read here, and a start missed is still
+/// seen at the end, never left counted.
+pub fn prompt_seen(app: &tauri::AppHandle, pane: &str, prompt: &str, at: u64) {
     use tauri::Manager;
     let state = &*app.state::<AppState>();
     let message = {
         let mut queues = state.queued.lock().unwrap();
         let Some(queue) = queues.get_mut(pane) else { return };
-        let Some(at) = queue.iter().position(|m| matches!(m.to, To::Handed | To::Handing) && cmux_core::handoff::turn_carries(prompt, &m.sent)) else { return };
-        let message = queue.remove(at);
+        let carried = |m: &Message| matches!(m.to, To::Handed | To::Handing) && cmux_core::handoff::turn_carries(prompt, &m.sent);
+        let Some(i) = queue.iter().position(carried) else { return };
+        let message = queue.remove(i);
         if queue.is_empty() {
             queues.remove(pane);
         }
         message
     };
     let Some(message) = message else { return };
-    state.delivered.lock().unwrap().insert(message.id, crate::runs::now_ms());
+    state.delivered.lock().unwrap().insert(message.id, at);
     crate::commands::broadcast_workspace(app);
     given(app, pane, message);
 }
 
-/// Drops the messages handed to a Codex that no longer runs in its pane:
-/// what it never started it will not now, as [`deliver`] drops the queue
-/// of a pane that runs no agent. `live` are the panes running Codex.
-pub fn drop_handed(app: &tauri::AppHandle, live: &[String]) {
+/// The messages handed to `pane`'s Codex that ran in the turn its notify
+/// ends, as `inputs` (its `input-messages`) tell
+/// ([`cmux_core::handoff::ran_in_turn`]): out of its queue, delivered `at`.
+pub fn turn_ran(app: &tauri::AppHandle, pane: &str, inputs: &[String], at: u64) {
     use tauri::Manager;
     let state = &*app.state::<AppState>();
-    let mut dropped = false;
-    state.queued.lock().unwrap().retain(|pane, queue| {
-        if !live.contains(pane) {
-            let before = queue.len();
-            queue.retain(|m| m.to != To::Handed);
-            dropped |= queue.len() != before;
+    let ran: Vec<Message> = {
+        let mut queues = state.queued.lock().unwrap();
+        let Some(queue) = queues.get_mut(pane) else { return };
+        let handed: Vec<usize> = (0..queue.len()).filter(|&i| matches!(queue[i].to, To::Handed | To::Handing)).collect();
+        let sent: Vec<&str> = handed.iter().map(|&i| queue[i].sent.as_str()).collect();
+        let mut picked: Vec<usize> = cmux_core::handoff::ran_in_turn(&sent, inputs).into_iter().map(|i| handed[i]).collect();
+        picked.sort_unstable_by(|a, b| b.cmp(a));
+        let mut ran: Vec<Message> = picked.into_iter().filter_map(|i| queue.remove(i)).collect();
+        ran.reverse();
+        if queue.is_empty() {
+            queues.remove(pane);
         }
-        !queue.is_empty()
-    });
+        ran
+    };
+    if ran.is_empty() {
+        return;
+    }
+    let mut delivered = state.delivered.lock().unwrap();
+    for m in &ran {
+        delivered.insert(m.id, at);
+    }
+    drop(delivered);
+    crate::commands::broadcast_workspace(app);
+    for m in ran {
+        given(app, pane, m);
+    }
+}
+
+/// Drops the messages handed to a Codex that no longer runs in its pane:
+/// what it never started it will not now, as [`deliver`] drops the queue
+/// of a pane that runs no agent. Here, once the process table no longer
+/// shows it ([`codex_running`]). On a remote, only once the pane is closed
+/// or runs no Codex: a detach is often a reconnect, and the Codex there
+/// goes on running what it was handed.
+pub fn drop_handed(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    let state = &*app.state::<AppState>();
+    let panes: Vec<String> = state.queued.lock().unwrap().keys().cloned().collect();
+    let gone: Vec<String> = panes
+        .into_iter()
+        .filter(|pane| {
+            let open = state.workspace.lock().unwrap().has_pane(pane);
+            let remote_codex = state
+                .meta
+                .lock()
+                .unwrap()
+                .get(pane)
+                .filter(|m| m.harness() == Some(cmux_protocol::Harness::Codex))
+                .map(|m| m.remote_host.is_some());
+            match remote_codex {
+                Some(true) => !open,
+                _ => codex_running(state, pane).is_none(),
+            }
+        })
+        .collect();
+    if gone.is_empty() {
+        return;
+    }
+    let mut dropped = false;
+    let mut queues = state.queued.lock().unwrap();
+    for pane in &gone {
+        let Some(queue) = queues.get_mut(pane) else { continue };
+        let before = queue.len();
+        queue.retain(|m| m.to != To::Handed);
+        dropped |= queue.len() != before;
+        if queue.is_empty() {
+            queues.remove(pane);
+        }
+    }
+    drop(queues);
     if dropped {
         crate::commands::broadcast_workspace(app);
     }
@@ -510,7 +611,7 @@ enum To {
     /// The deliverer is running `codex queue` for it.
     Handing,
     /// Handed to Codex by `codex queue`: it waits for its turn to start
-    /// ([`turn_started`]), not to be typed.
+    /// ([`prompt_seen`]), not to be typed.
     Handed,
 }
 
@@ -664,7 +765,7 @@ fn deliver(app: tauri::AppHandle, pane: String) {
 /// Hands message `id`, queued for `pane` behind others, to its Codex now
 /// that its turn has come ([`hand_to_codex`]), once: one `codex queue`
 /// would not take is typed like any other. Handing during the run, so a
-/// turn it starts at once is matched to it ([`turn_started`]) while it is
+/// turn it starts at once is matched to it ([`prompt_seen`]) while it is
 /// still this deliverer's.
 fn hand_queued(app: &tauri::AppHandle, state: &AppState, pane: &str, id: u64) -> bool {
     let mark = |f: &dyn Fn(&mut Message)| {

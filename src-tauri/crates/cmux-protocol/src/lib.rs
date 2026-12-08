@@ -634,6 +634,12 @@ pub enum Request {
         context_tokens: Option<u64>,
         #[serde(default)]
         context_window: Option<u64>,
+        /// The user messages of the turn a stop ends, from a harness that
+        /// says (a Codex's notify `input-messages`): how a message handed
+        /// to it with `codex queue` is known to have run. Absent from
+        /// older CLIs.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        input_messages: Vec<String>,
     },
     /// Starts an agent in a new pane (a split of the calling pane, or a new
     /// tab): plain Claude Code, or a role's harness, model and prompt.

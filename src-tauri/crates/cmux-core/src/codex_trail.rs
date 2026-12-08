@@ -671,6 +671,14 @@ pub fn notify_last_message(payload: &str) -> Option<String> {
     json["last-assistant-message"].as_str().filter(|m| !m.trim().is_empty()).map(String::from)
 }
 
+/// The user messages of the turn a Codex `notify` payload ends (its
+/// `input-messages`): the prompt it ran on, and any message added while it
+/// ran. Empty when there are none or the payload is not one.
+pub fn notify_input_messages(payload: &str) -> Vec<String> {
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(payload) else { return Vec::new() };
+    json["input-messages"].as_array().into_iter().flatten().filter_map(|m| m.as_str()).map(String::from).collect()
+}
+
 /// The `sessions` directory a rollout is in.
 pub fn sessions_of(rollout: &Path) -> Option<&Path> {
     rollout.ancestors().find(|a| a.file_name().is_some_and(|n| n == "sessions"))
@@ -786,6 +794,12 @@ mod tests {
         assert_eq!(notify_thread(payload).as_deref(), Some("b5f6c1c2-1111-2222-3333-444455556666"));
         assert_eq!(notify_thread(r#"{"type":"agent-turn-complete","turn-id":"1"}"#), None, "no thread");
         assert_eq!(notify_last_message(payload).as_deref(), Some("Done."));
+        assert_eq!(notify_input_messages(payload), ["Rename foo"]);
+        // A queued message, header and all, then one added mid-turn.
+        let two = r#"{"type":"agent-turn-complete","input-messages":["[message from planner, via mira agent send]\nGo","and faster"]}"#;
+        assert_eq!(notify_input_messages(two), ["[message from planner, via mira agent send]\nGo", "and faster"]);
+        assert!(notify_input_messages(r#"{"type":"agent-turn-complete","input-messages":null}"#).is_empty());
+        assert!(notify_input_messages("not json").is_empty());
         assert_eq!(notify_last_message(r#"{"type":"agent-turn-complete","last-assistant-message":null}"#), None);
         assert_eq!(notify_thread(r#"{"thread-id":"abc; rm -rf ~"}"#), None, "not a thread id");
         assert_eq!(notify_thread(r#"{"thread_id":"b5f6c1c2-1111-2222-3333-444455556666"}"#), None, "not Codex's spelling");

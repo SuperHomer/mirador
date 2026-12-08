@@ -3464,6 +3464,7 @@ fn claude_hook(event: &str) -> Result<(), String> {
             model: None,
             context_tokens: None,
             context_window: None,
+            input_messages: Vec::new(),
         });
     }
 
@@ -3506,6 +3507,8 @@ fn claude_hook(event: &str) -> Result<(), String> {
 struct Report {
     /// A Codex's last reply.
     message: Option<String>,
+    /// The user messages of the turn a Codex's stop ends.
+    input_messages: Vec<String>,
     model: Option<String>,
     context_tokens: Option<u64>,
     context_window: Option<u64>,
@@ -3522,7 +3525,7 @@ struct Report {
 /// and a `Notify` with no pane goes to the focused one, which would light
 /// the wrong tab for an agent in another terminal.
 fn agent_hook(harness: cmux_protocol::Harness, event: &str, session_id: Option<String>, report: Report) {
-    let Report { message, model, context_tokens, context_window } = report;
+    let Report { message, input_messages, model, context_tokens, context_window } = report;
     let Some(pane) = own_pane() else { return };
     let (pane, tty) = (Some(pane), own_tty());
     let _ = send_request(Request::AgentSession {
@@ -3539,6 +3542,7 @@ fn agent_hook(harness: cmux_protocol::Harness, event: &str, session_id: Option<S
         model,
         context_tokens,
         context_window,
+        input_messages,
     });
     let body = match event {
         "stop" => "finished responding",
@@ -3598,7 +3602,10 @@ fn codex_notify(args: &[String]) {
     // The turn's last reply rides along as the message, for a Telegram
     // bridge to pass on: a stop's status ignores it.
     let message = cmux_core::codex_trail::notify_last_message(payload);
-    let report = Report { message, ..Report::default() };
+    // And what it ran on: a message handed over with `codex queue` is
+    // delivered by now, though no rollout of it is read (a remote Codex).
+    let input_messages = cmux_core::codex_trail::notify_input_messages(payload);
+    let report = Report { message, input_messages, ..Report::default() };
     agent_hook(cmux_protocol::Harness::Codex, "stop", cmux_core::codex_trail::notify_thread(payload), report);
 }
 
