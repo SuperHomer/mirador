@@ -778,12 +778,32 @@ pub fn newest_rollout(sessions: &Path) -> Option<PathBuf> {
 pub fn thread_gone(codex_home: &Path, id: &str) -> bool {
     let sessions = codex_home.join("sessions");
     let Some(id) = thread_id(id).filter(|_| sessions.is_dir()) else { return false };
-    let entries = |dir: PathBuf| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
-    let dirs = move |dir: PathBuf| entries(dir).filter(|p| p.is_dir());
-    !dirs(sessions).flat_map(dirs).flat_map(dirs).flat_map(entries).any(|p| {
+    !day_dirs(&sessions).flat_map(entries).any(|p| {
         let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
         rollout_id(Path::new(name.strip_suffix(".zst").unwrap_or(name))).as_deref() == Some(id.as_str())
     })
+}
+
+/// What is in `dir`, unsorted; nothing for a directory that cannot be read.
+fn entries(dir: PathBuf) -> impl Iterator<Item = PathBuf> {
+    std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path())
+}
+
+/// The day directories under `sessions` (`YYYY/MM/DD`).
+fn day_dirs(sessions: &Path) -> impl Iterator<Item = PathBuf> {
+    let dirs = |dir: PathBuf| entries(dir).filter(|p| p.is_dir());
+    dirs(sessions.to_path_buf()).flat_map(dirs).flat_map(dirs)
+}
+
+/// The rollout of the Codex thread `id` under `codex_home`, in any day:
+/// where no process's open files can be listed (Windows), how a Codex
+/// whose thread is known — from its notify, or the one a restored pane
+/// resumes — is found. A compressed one (`.zst`) is no file to follow.
+pub fn rollout_by_thread(codex_home: &Path, id: &str) -> Option<PathBuf> {
+    let id = thread_id(id)?;
+    day_dirs(&codex_home.join("sessions"))
+        .flat_map(entries)
+        .find(|p| is_rollout(p) && rollout_id(p).as_deref() == Some(id.as_str()))
 }
 
 /// A Codex's rollout as last found: for the process `pid`, when `newest`
@@ -1122,6 +1142,26 @@ mod tests {
         assert!(needs_lookup(Some(&known), 7, Some(&later)));
         let seen = KnownRollout { newest: Some(later.clone()), ..known };
         assert!(!needs_lookup(Some(&seen), 7, Some(&later)));
+    }
+
+    #[test]
+    fn finds_a_thread_s_rollout_in_any_day() {
+        let thread = "019c812d-9d49-7f22-b906-a49fe4e06491";
+        let other = "019c812d-9d49-7f22-b906-a49fe4e06492";
+        // A restored pane resumes a thread begun days ago: its rollout is
+        // in that day's directory, older than today's.
+        let home = std::env::temp_dir().join(format!("mira-by-thread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        for (day, id) in [("2026/10/20", thread), ("2026/10/25", other)] {
+            let dir = home.join("sessions").join(day);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("rollout-{}T09-00-00-{id}.jsonl", day.replace('/', "-"))), "{}\n").unwrap();
+        }
+        let found = rollout_by_thread(&home, thread).unwrap();
+        assert_eq!(rollout_id(&found).as_deref(), Some(thread));
+        assert!(found.starts_with(home.join("sessions/2026/10/20")));
+        assert_eq!(rollout_by_thread(&home, "019c812d-9d49-7f22-b906-a49fe4e06499"), None);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

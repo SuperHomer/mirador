@@ -420,25 +420,31 @@ pub fn trail_file(state: &AppState, pane_id: &str) -> Result<TrailFile, String> 
 /// The rollout the Codex running in `pane_id` holds open. Finding it runs
 /// `lsof`, so what was found is kept while it can still be right: the same
 /// process, and no rollout started since (see `needs_lookup`).
+///
+/// Windows lists no processes, so there a Codex has no pid (0 stands in)
+/// and the rollout is found by its thread (`find_rollout`), looked up
+/// again when the notify names a thread the one found is not.
 fn codex_rollout(
     state: &AppState,
     pane_id: &str,
     pid: Option<u32>,
 ) -> Result<cmux_core::codex_trail::KnownRollout, String> {
-    use cmux_core::codex_trail::{needs_lookup, newest_rollout, open_rollout, sessions_of, KnownRollout};
-    if cfg!(not(unix)) {
-        return Err("Codex on Windows has no trail yet".into());
-    }
-    let pid = pid.ok_or("no Codex session found: Codex is not running here")?;
+    use cmux_core::codex_trail::{needs_lookup, newest_rollout, rollout_id, sessions_of, thread_id, KnownRollout};
+    let thread = {
+        let meta = state.meta.lock().unwrap();
+        meta.get(pane_id).and_then(|m| thread_id(m.agent_session.as_deref()?.strip_prefix("codex:")?))
+    };
+    let pid = if cfg!(unix) { pid.ok_or("no Codex session found: Codex is not running here")? } else { 0 };
     let known = match state.trail_files.lock().unwrap().get(pane_id) {
         Some(TrailFile::Codex(known)) => Some(known.clone()),
         _ => None,
     };
     let newest = known.as_ref().and_then(|k| sessions_of(&k.path)).and_then(newest_rollout);
-    let lookup = needs_lookup(known.as_ref(), pid, newest.as_deref());
+    let moved = cfg!(not(unix)) && thread.is_some() && known.as_ref().is_some_and(|k| rollout_id(&k.path) != thread);
+    let lookup = moved || needs_lookup(known.as_ref(), pid, newest.as_deref());
     match known {
         Some(known) if !lookup => Ok(known),
-        known => match open_rollout(pid) {
+        known => match find_rollout(pid, thread.as_deref()) {
             Ok(path) => {
                 // The first time, where its sessions are is known only now.
                 let newest = newest.or_else(|| sessions_of(&path).and_then(newest_rollout));
@@ -451,6 +457,23 @@ fn codex_rollout(
             Err(_) => Err("more than one Codex session in this pane".into()),
         },
     }
+}
+
+/// The rollout a pane's Codex writes, else how many it could be. Where
+/// processes are listed, the one its process holds open (`lsof`). On
+/// Windows, the one named after its thread under the Codex home: known
+/// from its notify after its first turn, or the one a restored pane
+/// resumes. So a Codex there is followed only from its first turn's end,
+/// and one typed by hand in a shell, given no notify, never is. After a
+/// `/new` the old rollout is followed until the new thread's first
+/// notify; that turn shows Idle, its pane no longer read from its screen.
+fn find_rollout(pid: u32, thread: Option<&str>) -> Result<std::path::PathBuf, usize> {
+    use cmux_core::codex_trail::{open_rollout, rollout_by_thread};
+    if cfg!(unix) {
+        return open_rollout(pid);
+    }
+    let home = cmux_core::codex_integration::codex_dir().ok_or(0usize)?;
+    thread.and_then(|t| rollout_by_thread(&home, t)).ok_or(0)
 }
 
 /// What a pane's agent did, turn by turn: its last `turns` turns, and any

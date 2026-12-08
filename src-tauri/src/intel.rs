@@ -307,14 +307,17 @@ fn fetch_pr(repo_root: &str, branch: &str) -> Option<PrStatus> {
 ///
 /// Returns the turns ended, and the panes whose rollout was followed.
 fn codex_turn_ends(app: &tauri::AppHandle, state: &AppState) -> (Vec<cmux_protocol::TaskEventKind>, Vec<String>) {
-    let codex: Vec<String> = state
+    // Windows lists no processes, so there no Codex is ever seen live:
+    // a Codex pane whose terminal runs is taken for a live one.
+    let mut codex: Vec<String> = state
         .meta
         .lock()
         .unwrap()
         .iter()
-        .filter(|(_, m)| m.agent_live && m.harness() == Some(cmux_protocol::Harness::Codex))
+        .filter(|(_, m)| (m.agent_live || cfg!(not(unix))) && m.harness() == Some(cmux_protocol::Harness::Codex))
         .map(|(pane, _)| pane.clone())
         .collect();
+    codex.retain(|pane| cfg!(unix) || state.pty.is_running(pane));
     let mut ends = Vec::new();
     let mut followed = Vec::new();
     let mut changed = false;
