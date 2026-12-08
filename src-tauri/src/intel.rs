@@ -157,7 +157,9 @@ pub fn spawn(handle: tauri::AppHandle) {
                     turns.extend(cmux_core::tasks::status_event(pane, before, m.status()));
                 }
                 drop(meta);
-                turns.extend(codex_turn_ends(&handle, &state));
+                let (ends, followed) = codex_turn_ends(&handle, &state);
+                turns.extend(ends);
+                codex_screens(&handle, &state, &followed);
                 for turn in turns {
                     crate::tasks::record(&handle, turn);
                 }
@@ -302,7 +304,9 @@ fn fetch_pr(repo_root: &str, branch: &str) -> Option<PrStatus> {
 /// (`handoff::turn_started`), which is delivered then, and its end to
 /// finish it (`handoff::turn_ended`); one handed to a Codex no longer
 /// running is dropped.
-fn codex_turn_ends(app: &tauri::AppHandle, state: &AppState) -> Vec<cmux_protocol::TaskEventKind> {
+///
+/// Returns the turns ended, and the panes whose rollout was followed.
+fn codex_turn_ends(app: &tauri::AppHandle, state: &AppState) -> (Vec<cmux_protocol::TaskEventKind>, Vec<String>) {
     let codex: Vec<String> = state
         .meta
         .lock()
@@ -312,9 +316,11 @@ fn codex_turn_ends(app: &tauri::AppHandle, state: &AppState) -> Vec<cmux_protoco
         .map(|(pane, _)| pane.clone())
         .collect();
     let mut ends = Vec::new();
+    let mut followed = Vec::new();
     let mut changed = false;
     for pane in &codex {
         let Ok(crate::commands::TrailFile::Codex(known)) = crate::commands::trail_file(state, pane) else { continue };
+        followed.push(pane.clone());
         if let Some(record) = cmux_core::agents::codex_record(&known.path) {
             let mut meta = state.meta.lock().unwrap();
             // Still that pane's Codex: the file was found with the lock let go.
@@ -359,5 +365,40 @@ fn codex_turn_ends(app: &tauri::AppHandle, state: &AppState) -> Vec<cmux_protoco
     if changed {
         crate::commands::request_workspace_emit(app);
     }
-    ends
+    (ends, followed)
+}
+
+/// How long the poller waits for one Codex pane's screen: a webview round
+/// trip, a few milliseconds when the page is well, kept short so a stuck
+/// pane does not hold the tick for every other.
+const CODEX_SCREEN_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// The status of each Codex pane whose rollout is not followed — every
+/// one on Windows, which lists no process's files, and a local one whose
+/// lookup failed — read from its screen (`PaneMeta::apply_codex_screen`):
+/// its notify tells only a turn's end. No task event: as with the
+/// rollout's, the notify's end is not logged for a Codex, so none is
+/// doubled. The first read that fails ends the pass: a page that missed
+/// one will miss the rest, so a stuck page costs one wait a tick.
+fn codex_screens(app: &tauri::AppHandle, state: &AppState, followed: &[String]) {
+    let panes: Vec<String> = state
+        .meta
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(pane, m)| m.harness() == Some(cmux_protocol::Harness::Codex) && !followed.contains(pane))
+        .map(|(pane, _)| pane.clone())
+        .collect();
+    let mut changed = false;
+    for pane in panes.iter().filter(|pane| state.pty.is_running(pane)) {
+        let Ok(screen) = crate::server::read_screen(app, pane, None, CODEX_SCREEN_WAIT) else { break };
+        let mut meta = state.meta.lock().unwrap();
+        // Still a Codex: the screen was read with the lock let go.
+        if let Some(m) = meta.get_mut(pane).filter(|m| m.harness() == Some(cmux_protocol::Harness::Codex)) {
+            changed |= m.apply_codex_screen(&screen, crate::runs::now_ms());
+        }
+    }
+    if changed {
+        crate::commands::request_workspace_emit(app);
+    }
 }

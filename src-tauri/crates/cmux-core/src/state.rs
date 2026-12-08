@@ -383,6 +383,29 @@ impl PaneMeta {
         true
     }
 
+    /// Takes what a Codex's `screen` shows, for one whose rollout is not
+    /// followed (Windows, a local lookup that failed), and says whether
+    /// the status changed. Its status line (`• Working (2s • esc to
+    /// interrupt)`) makes it Working; its input box without that line
+    /// makes a Working one Idle. Anything else — a menu, a screen still
+    /// drawing — says nothing, and a NeedsYou is left alone. Its notify
+    /// still makes it Idle at a turn's end.
+    pub fn apply_codex_screen(&mut self, screen: &str, now_ms: u64) -> bool {
+        use crate::handoff::{at_work_on_screen, showing_in, Showing};
+        use cmux_protocol::AgentStatus::{NeedsYou, Working};
+        let codex = Some(cmux_protocol::Harness::Codex);
+        if self.agent_status == Some(NeedsYou) {
+            return false;
+        }
+        if at_work_on_screen(screen, codex) {
+            self.apply_codex_turn(true, now_ms)
+        } else if self.agent_status == Some(Working) && showing_in(screen, codex) == Showing::Composer {
+            self.apply_codex_turn(false, now_ms)
+        } else {
+            false
+        }
+    }
+
     /// Takes the name and status from the Claude Code session file found
     /// for this pane (`agents::find_claude_session`), and says whether
     /// either changed. None found leaves the last ones: a file being
@@ -1419,6 +1442,34 @@ mod tests {
         // Its notify already said so: nothing new.
         assert!(!m.apply_codex_turn(false, 400));
         assert_eq!(m.agent_since_ms, Some(300));
+    }
+
+    #[test]
+    fn a_codex_s_screen_makes_it_working_until_its_input_box_shows_alone() {
+        use cmux_protocol::AgentStatus::{Idle, NeedsYou, Working};
+        let working = "• I'll look at it.\n\n• Working (2s • esc to interrupt)\n\n\n› Ask Codex to do anything\n";
+        let idle = "• Done.\n\n  Worked for 50s • 12:53\n\n\n› Ask Codex to do anything\n";
+        let menu = "  Update available!\n› 1. Update now\n  2. Skip\n";
+        let mut m = PaneMeta::default();
+
+        // Idle on screen, and nothing said yet: nothing to change.
+        assert!(!m.apply_codex_screen(idle, 100));
+        assert_eq!(m.status(), None);
+        assert!(m.apply_codex_screen(working, 200));
+        assert_eq!((m.status(), m.agent_since_ms), (Some(Working), Some(200)));
+        assert!(!m.apply_codex_screen(working, 300));
+        // A menu, or a screen still drawing, says nothing.
+        assert!(!m.apply_codex_screen(menu, 400));
+        assert!(!m.apply_codex_screen("", 400));
+        assert_eq!((m.status(), m.agent_since_ms), (Some(Working), Some(200)));
+        assert!(m.apply_codex_screen(idle, 500));
+        assert_eq!((m.status(), m.agent_since_ms), (Some(Idle), Some(500)));
+
+        // Waiting on a person is not undone by its screen.
+        m.agent_status = Some(NeedsYou);
+        assert!(!m.apply_codex_screen(working, 600));
+        assert!(!m.apply_codex_screen(idle, 600));
+        assert_eq!(m.status(), Some(NeedsYou));
     }
 
     #[test]
