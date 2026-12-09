@@ -813,16 +813,23 @@ pub struct KnownRollout {
     pub pid: u32,
     pub path: PathBuf,
     pub newest: Option<PathBuf>,
+    /// The thread its notify named when it was last looked up.
+    pub looked_for: Option<String>,
 }
 
 /// Whether the Codex at `pid` must be asked again which rollout it holds,
-/// `newest` being the newest rollout now. A different process, surely;
-/// the same one, only when a rollout has started since the last look —
-/// `/new` starts one in the same process. Any Codex starting one (a
-/// teammate) costs one look, then counts as seen.
-pub fn needs_lookup(known: Option<&KnownRollout>, pid: u32, newest: Option<&Path>) -> bool {
+/// `newest` being the newest rollout now and `thread` the one its notify
+/// last named. A different process, surely; the same one, only when a
+/// rollout has started since the last look — `/new` starts one in the
+/// same process; any Codex starting one (a teammate) costs one look, then
+/// counts as seen — or when its notify names a thread the rollout is not
+/// of: `codex resume` of an older thread in the same process starts no
+/// new rollout. Once for each thread named: a look that cannot find it
+/// (two rollouts open, a sub-agent's thread) is not made every tick.
+pub fn needs_lookup(known: Option<&KnownRollout>, pid: u32, newest: Option<&Path>, thread: Option<&str>) -> bool {
     let Some(known) = known else { return true };
-    known.pid != pid || newest.and_then(Path::file_name) > known.newest.as_deref().and_then(Path::file_name)
+    let moved = thread.is_some_and(|t| rollout_id(&known.path).as_deref() != Some(t) && known.looked_for.as_deref() != Some(t));
+    known.pid != pid || moved || newest.and_then(Path::file_name) > known.newest.as_deref().and_then(Path::file_name)
 }
 
 /// The rollout the Codex at `pid` is writing. Codex keeps it open for as
@@ -1130,18 +1137,32 @@ mod tests {
         let day = std::env::temp_dir().join(".codex/sessions/2026/10/25");
         let mine = day.join("rollout-2026-10-25T10-00-00-a.jsonl");
         let later = day.join("rollout-2026-10-25T11-00-00-b.jsonl");
-        let known = KnownRollout { pid: 7, path: mine.clone(), newest: Some(mine.clone()) };
+        let known = KnownRollout { pid: 7, path: mine.clone(), newest: Some(mine.clone()), looked_for: None };
         // Never looked, or another process: look.
-        assert!(needs_lookup(None, 7, Some(&mine)));
-        assert!(needs_lookup(Some(&known), 8, Some(&mine)));
+        assert!(needs_lookup(None, 7, Some(&mine), None));
+        assert!(needs_lookup(Some(&known), 8, Some(&mine), None));
         // The same process, nothing newer: what was found holds.
-        assert!(!needs_lookup(Some(&known), 7, Some(&mine)));
-        assert!(!needs_lookup(Some(&known), 7, None));
+        assert!(!needs_lookup(Some(&known), 7, Some(&mine), None));
+        assert!(!needs_lookup(Some(&known), 7, None, None));
         // The same process, a rollout started since (its `/new`, or a
         // teammate's): look, once.
-        assert!(needs_lookup(Some(&known), 7, Some(&later)));
-        let seen = KnownRollout { newest: Some(later.clone()), ..known };
-        assert!(!needs_lookup(Some(&seen), 7, Some(&later)));
+        assert!(needs_lookup(Some(&known), 7, Some(&later), None));
+        let seen = KnownRollout { newest: Some(later.clone()), ..known.clone() };
+        assert!(!needs_lookup(Some(&seen), 7, Some(&later), None));
+
+        // Its notify names the thread it holds: nothing to do.
+        let (a, b) = ("019c812d-9d49-7f22-b906-a49fe4e0649a", "019c812d-9d49-7f22-b906-a49fe4e0649b");
+        let mine = day.join(format!("rollout-2026-10-25T10-00-00-{a}.jsonl"));
+        let known = KnownRollout { pid: 7, path: mine.clone(), newest: Some(mine.clone()), looked_for: None };
+        assert!(!needs_lookup(Some(&known), 7, Some(&mine), Some(a)));
+        // Another thread, in the same process with no newer rollout (a
+        // `codex resume` of an older one): look.
+        assert!(needs_lookup(Some(&known), 7, Some(&mine), Some(b)));
+        // Looked for it and still holding `a` (two open, a sub-agent's
+        // thread): not again for the same thread, but for the next.
+        let looked = KnownRollout { looked_for: Some(b.into()), ..known };
+        assert!(!needs_lookup(Some(&looked), 7, Some(&mine), Some(b)));
+        assert!(needs_lookup(Some(&looked), 7, Some(&mine), Some("019c812d-9d49-7f22-b906-a49fe4e0649c")));
     }
 
     #[test]

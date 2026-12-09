@@ -419,17 +419,17 @@ pub fn trail_file(state: &AppState, pane_id: &str) -> Result<TrailFile, String> 
 
 /// The rollout the Codex running in `pane_id` holds open. Finding it runs
 /// `lsof`, so what was found is kept while it can still be right: the same
-/// process, and no rollout started since (see `needs_lookup`).
+/// process, no rollout started since, and no other thread named by its
+/// notify (see `needs_lookup`).
 ///
 /// Windows lists no processes, so there a Codex has no pid (0 stands in)
-/// and the rollout is found by its thread (`find_rollout`), looked up
-/// again when the notify names a thread the one found is not.
+/// and the rollout is found by its thread (`find_rollout`).
 fn codex_rollout(
     state: &AppState,
     pane_id: &str,
     pid: Option<u32>,
 ) -> Result<cmux_core::codex_trail::KnownRollout, String> {
-    use cmux_core::codex_trail::{needs_lookup, newest_rollout, rollout_id, sessions_of, thread_id, KnownRollout};
+    use cmux_core::codex_trail::{needs_lookup, newest_rollout, sessions_of, thread_id, KnownRollout};
     let thread = {
         let meta = state.meta.lock().unwrap();
         meta.get(pane_id).and_then(|m| thread_id(m.agent_session.as_deref()?.strip_prefix("codex:")?))
@@ -440,19 +440,21 @@ fn codex_rollout(
         _ => None,
     };
     let newest = known.as_ref().and_then(|k| sessions_of(&k.path)).and_then(newest_rollout);
-    let moved = cfg!(not(unix)) && thread.is_some() && known.as_ref().is_some_and(|k| rollout_id(&k.path) != thread);
-    let lookup = moved || needs_lookup(known.as_ref(), pid, newest.as_deref());
+    let lookup = needs_lookup(known.as_ref(), pid, newest.as_deref(), thread.as_deref());
+    let looked_for = thread.clone();
     match known {
         Some(known) if !lookup => Ok(known),
         known => match find_rollout(pid, thread.as_deref()) {
             Ok(path) => {
                 // The first time, where its sessions are is known only now.
                 let newest = newest.or_else(|| sessions_of(&path).and_then(newest_rollout));
-                Ok(KnownRollout { pid, path, newest })
+                Ok(KnownRollout { pid, path, newest, looked_for })
             }
             // The same process holding none any more has exited: what it
-            // wrote is still its trail.
-            Err(_) if known.as_ref().is_some_and(|k| k.pid == pid) => Ok(known.unwrap()),
+            // wrote is still its trail. One holding more than one, or none
+            // of the thread named, keeps it too, and is not asked again
+            // for that thread.
+            Err(_) if known.as_ref().is_some_and(|k| k.pid == pid) => Ok(KnownRollout { looked_for, ..known.unwrap() }),
             Err(0) => Err("no Codex session found".into()),
             Err(_) => Err("more than one Codex session in this pane".into()),
         },
