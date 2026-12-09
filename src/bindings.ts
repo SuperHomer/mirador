@@ -1587,10 +1587,22 @@ export interface TerminalMessageSpan {
   start: number;
   end: number;
 }
-/** The received messages `rows` of a terminal show, refused past 500 rows.
+/** The body of a message an earlier pass saw under its header: its rows
+ *  whole, as the screen showed them, and whether the screen cut it. */
+export interface TerminalSeenBody {
+  rows: string[];
+  open: boolean;
+}
+/** The received messages some rows show, and the bodies to remember. */
+export interface TerminalMessages {
+  spans: TerminalMessageSpan[];
+  seen: TerminalSeenBody[];
+}
+/** The received messages `rows` of a terminal show, given the bodies its
+ *  earlier passes saw; refused past 500 rows or 20 bodies.
  *  `terminal_message_rows`. */
-export const terminalMessageRows = (rows: string[]) =>
-  invoke<TerminalMessageSpan[]>("terminal_message_rows", { rows });
+export const terminalMessageRows = (rows: string[], seen: TerminalSeenBody[]) =>
+  invoke<TerminalMessages>("terminal_message_rows", { rows, seen });
 /** Acts on the path a terminal pane printed as `text` (the word as seen,
  *  or a `file://` URI): Rust resolves it again, opens a folder, reveals a
  *  file in Finder/Explorer — never opens it — or, with `markdownClick` on

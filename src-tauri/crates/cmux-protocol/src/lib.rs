@@ -2900,6 +2900,22 @@ pub struct TerminalMessageSpan {
     pub end: usize,
 }
 
+/// The body of a message an earlier pass saw under its header, as the
+/// screen showed it: its rows whole, and whether the screen cut it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TerminalSeenBody {
+    pub rows: Vec<String>,
+    pub open: bool,
+}
+
+/// The received messages some rows of a terminal show, and the bodies
+/// to remember for its next pass.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TerminalMessages {
+    pub spans: Vec<TerminalMessageSpan>,
+    pub seen: Vec<TerminalSeenBody>,
+}
+
 /// A path in a terminal's output that exists on this computer: the first
 /// and last char of it (`last` included, maybe on a later row), the word
 /// as printed with its rows joined, and the path it names.

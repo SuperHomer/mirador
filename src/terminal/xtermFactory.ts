@@ -9,6 +9,7 @@ import {
   TerminalPathLink,
   TerminalRow,
   TerminalRowPos,
+  TerminalSeenBody,
   openTerminalPath,
   terminalMessageRows,
   terminalPathLinks,
@@ -294,13 +295,20 @@ type DrawnSpan = { marker: IMarker; x: number; width: number; text: string };
  * TUI re-wraps, indents and truncates a message, so the text sent is not
  * the text shown. Which rows are a message is decided in Rust
  * (`handoff::received`), where it is tested on real screens; this only
- * reads rows, maps the chars Rust answers in to cells, and draws.
+ * reads rows, maps the chars Rust answers in to cells, and draws. What
+ * it keeps between passes is what the screen showed: the bodies Rust saw
+ * under their header (`seen`), sent back with each pass, so a body whose
+ * header has scrolled off — as Claude Code's full-screen view does on
+ * every scroll, redrawing the alternate screen with no scrollback — is
+ * still found. Rust decides what to remember; this only holds it, for the
+ * terminal's life, across buffer switches and color changes.
  *
  * A pass runs at most `MESSAGE_PASS_MS` after output, a scroll or a
  * resize — not reset by each write, so a pane streaming output is not
  * starved of passes. It reads the screen and `MESSAGE_ROWS_ABOVE` rows
  * above it, and asks Rust only when a row holds `[message`, which every
- * header starts with, even one the TUI wrapped.
+ * header starts with, even one the TUI wrapped, or when it remembers a
+ * body.
  *
  * Each span keeps its own decoration from one pass to the next, and goes
  * only when xterm disposes its marker (a full repaint, `CSI J`, disposes
@@ -329,6 +337,8 @@ class ReceivedMessages implements ITerminalAddon {
   /** A marker follows its row as the buffer scrolls or trims, so its
    *  line is where the span is now; `text` is that row when placed. */
   private drawn: DrawnSpan[] = [];
+  /** The bodies Rust saw on earlier passes, given back to it. */
+  private seen: TerminalSeenBody[] = [];
   private subscriptions: IDisposable[] = [];
 
   activate(term: Terminal) {
@@ -358,6 +368,7 @@ class ReceivedMessages implements ITerminalAddon {
     this.pass++;
     this.subscriptions.forEach((s) => s.dispose());
     this.clear();
+    this.seen = [];
     this.term = null;
   }
 
@@ -395,16 +406,20 @@ class ReceivedMessages implements ITerminalAddon {
     const last = Math.min(buffer.length - 1, buffer.viewportY + term.rows - 1);
     const rows: string[] = [];
     for (let i = first; i <= last; i++) rows.push(buffer.getLine(i)?.translateToString(true) ?? "");
-    if (!rows.some((row) => row.includes("[message"))) return this.prune(buffer);
-    let spans;
+    if (!this.seen.length && !rows.some((row) => row.includes("[message"))) return this.prune(buffer);
+    let spans, seen;
     try {
-      spans = await terminalMessageRows(rows);
+      ({ spans, seen } = await terminalMessageRows(rows, this.seen));
     } catch (err) {
       console.warn("mirador: could not find received messages", err);
+      // Resent as it is, a memory refused once would be refused on every
+      // pass and nothing colored again; without it the next header starts over.
+      this.seen = [];
       return;
     }
     const color = this.color;
     if (pass !== this.pass || this.term !== term || !color || term.buffer.active !== buffer) return;
+    this.seen = seen;
     let moved = false;
     const placed = spans.flatMap(({ row, start, end }) => {
       const line = buffer.getLine(first + row);
