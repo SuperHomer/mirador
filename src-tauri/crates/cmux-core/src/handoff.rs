@@ -323,6 +323,15 @@ pub struct MessageSpan {
 /// thus colored only up to it — accepted, for a rule that needs nothing
 /// but the screen.
 ///
+/// The first row may also be a message on its own row: in its
+/// full-screen view Claude Code pins an earlier prompt at the screen's
+/// top, cut to one row — `❯ [message from <name>, via mira agent send]
+/// <text> …`. With a gutter glyph before it and text after the header,
+/// that row is colored by itself, and it is not the header of the rows
+/// under it: those belong to a later message, scrolled up into view.
+/// Only the first row: anywhere else, a header with text after it on
+/// its row is a mention, not a message.
+///
 /// The alternative, remembering the exact text sent to each pane and
 /// matching it, was not taken: the TUI re-wraps, indents and truncates
 /// what it shows, and it would be state kept per pane for little gain.
@@ -330,6 +339,10 @@ pub fn received(rows: &[&str]) -> Vec<MessageSpan> {
     let rows: Vec<Vec<char>> = rows.iter().map(|r| r.chars().collect()).collect();
     let mut spans = Vec::new();
     let mut i = 0;
+    if let Some(col) = rows.first().and_then(|top| pinned(top)) {
+        spans.push(span(0, &rows[0], col));
+        i = 1;
+    }
     while i < rows.len() {
         let Some(col) = text_column(&rows[i]) else {
             i += 1;
@@ -386,6 +399,19 @@ fn is_header(text: &str) -> bool {
     text.strip_prefix(HEADER_START)
         .and_then(|rest| rest.strip_suffix(HEADER_END))
         .is_some_and(|name| !name.is_empty() && !name.contains(['[', ']']))
+}
+
+/// Where the text of a pinned prompt starts: a gutter glyph, then a
+/// header with more text after it on the same row.
+fn pinned(row: &[char]) -> Option<usize> {
+    let col = text_column(row)?;
+    if !row.iter().take(col).any(|c| GUTTER.contains(c)) {
+        return None;
+    }
+    let text = text(row, col);
+    let end = text.find(HEADER_END)? + HEADER_END.len();
+    let rest = text[end..].strip_prefix(' ')?;
+    (is_header(&text[..end]) && !rest.is_empty()).then_some(col)
 }
 
 /// A row's span from its text at or after `col` to its last non-blank char.
@@ -2426,6 +2452,43 @@ ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path (off) · ctrl+r rena
         // Two rows that do not join into a header are none.
         assert_eq!(colored("❯ [message from planner, via mira\n  agent sent]\n  hi\n"), Vec::<String>::new());
         assert_eq!(colored("❯ [message from planner, via mira\n    agent send]\n"), Vec::<String>::new());
+    }
+
+    /// Claude Code's full-screen view scrolled up a step 7 message until
+    /// its header is off the top: the top row pins the earlier step 6
+    /// message, cut to one row, over step 7's body.
+    const CLAUDE_FULL_SCREEN_PINNED: &str = "\
+❯ [message from reviewer, via mira agent send] APPROVE step 6: all three changes are in …
+  ✓ fix the scroll position after a resize
+  ✓ keep the header colored while it shows
+  ✓ tests pin both
+
+⏺ Thanks. Committing step 7 now.
+";
+
+    #[test]
+    fn colors_the_prompt_claude_code_pins_on_its_top_row() {
+        let pinned = "[message from reviewer, via mira agent send] APPROVE step 6: all three changes are in …";
+        assert_eq!(colored(CLAUDE_FULL_SCREEN_PINNED), [pinned]);
+        assert_eq!(
+            received(&CLAUDE_FULL_SCREEN_PINNED.lines().collect::<Vec<_>>()),
+            [MessageSpan { row: 0, start: 2, end: 2 + pinned.chars().count() }]
+        );
+        // The person's own prompt right under it is theirs.
+        let own = format!("❯ {pinned}\n❯ fix the build please\n  and the tests\n");
+        assert_eq!(colored(&own), [pinned]);
+        // Below the top row, the same form is a row of history, no message.
+        let lower = format!("⏺ Done.\n\n  Ran 2 shell commands\n\n  ok\n{CLAUDE_FULL_SCREEN_PINNED}");
+        assert_eq!(colored(&lower), Vec::<String>::new());
+        // No gutter glyph, or nothing after the header: not pinned.
+        assert_eq!(colored(&format!("  {pinned}\n")), Vec::<String>::new());
+        assert_eq!(colored("❯ [message from reviewer, via mira agent send] \n"), ["[message from reviewer, via mira agent send]"]);
+        assert_eq!(colored("❯ [message from re]viewer, via mira agent send] hi\n"), Vec::<String>::new());
+        // A header alone on the top row is still the header of its body.
+        assert_eq!(
+            colored("❯ [message from reviewer, via mira agent send]\n  APPROVE step 6\n\n⏺ ok\n"),
+            ["[message from reviewer, via mira agent send]", "APPROVE step 6"]
+        );
     }
 
     #[test]
