@@ -474,10 +474,13 @@ fn quote_for_program(program: &str, arg: &str) -> String {
 /// Bash expand would run `calc`. A `remote` (SSH) pane's path is typed
 /// into the remote's shell, which is POSIX whatever runs here; a local
 /// one's into the shell [`quote_arg`] quotes for. Refused when that shell
-/// cannot take the path as typed text (see [`quote_path_for`]).
+/// cannot take the path as typed text (see [`quote_path_for`]), or when a
+/// shell started inside it might not.
 pub fn quote_path(path: &str, remote: bool) -> Result<String, String> {
     if remote {
-        return Ok(quote_for(Kind::Posix, path));
+        // Refused as a local POSIX shell's would be: `pwsh` runs on a
+        // remote as well.
+        return quote_path_for("sh", path);
     }
     let program = configured()
         .map(|(shell, _)| shell)
@@ -494,8 +497,22 @@ fn quote_path_for(program: &str, path: &str) -> Result<String, String> {
             "{path}: the configured shell, cmd, cannot take a path holding % or ! as typed text"
         ));
     }
+    // The path is quoted for the shell the pane started with, but a person
+    // may have started PowerShell inside it, which ends a single-quoted
+    // string on any curly single quote as well: `'a’$(calc)’.png'`, quoted
+    // for zsh, runs `calc` in a `pwsh` typed into that zsh. No quoting is
+    // safe in both, so outside PowerShell such a name is not typed at all.
+    if Kind::of(program) != Kind::PowerShell && path.contains(CURLY_SINGLE_QUOTES) {
+        return Err(format!(
+            "{path}: a path holding a curly single quote (\u{2018} \u{2019} \u{201A} \u{201B}) is not typed: \
+             PowerShell, if started in the pane, would end the quoting there and run what follows"
+        ));
+    }
     Ok(quote_for_program(program, path))
 }
+
+/// The quotes PowerShell ends a single-quoted string on, besides `'`.
+const CURLY_SINGLE_QUOTES: [char; 4] = ['\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'];
 
 /// What a line typed into a pane's shell — the one [`interactive`] would
 /// start now — starts with to print `text` before the rest runs. `text`
@@ -800,6 +817,55 @@ mod tests {
     #[test]
     fn a_remote_path_is_quoted_for_a_posix_shell() {
         assert_eq!(quote_path("/home/me/50%! it's.png", true).unwrap(), r"'/home/me/50%! it'\''s.png'");
+    }
+
+    /// A curly single quote ends PowerShell's quoting, and a person may
+    /// start `pwsh` inside any pane: outside PowerShell's own quoting, such
+    /// a path is refused, by name, rather than typed.
+    #[test]
+    fn a_path_holding_a_curly_single_quote_is_typed_only_for_powershell() {
+        for q in ['\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'] {
+            let path = format!("/tmp/a{q}$(calc){q}.png");
+            for shell in [BASH, ZSH, FISH, CMD] {
+                let err = quote_path_for(shell, &path).unwrap_err();
+                assert!(err.contains(&path), "{shell}: {err}");
+            }
+            let err = quote_path(&path, true).unwrap_err();
+            assert!(err.contains(&path), "remote: {err}");
+            assert_eq!(quote_path_for(PWSH, &path).unwrap(), format!("'/tmp/a{q}{q}$(calc){q}{q}.png'"));
+        }
+        for path in ["/tmp/it's.png", "/tmp/a b.png"] {
+            for shell in [BASH, ZSH, FISH, PWSH] {
+                assert!(quote_path_for(shell, path).is_ok(), "{shell}: {path}");
+            }
+            assert!(quote_path(path, true).is_ok(), "remote: {path}");
+        }
+    }
+
+    /// Why the refusal: what `pwsh` makes of a name quoted the POSIX way.
+    /// The curly quote ends the string and the command after it runs.
+    /// Skipped where `pwsh` is not installed.
+    #[cfg(unix)]
+    #[test]
+    fn powershell_runs_what_follows_a_curly_quote_in_posix_quoting() {
+        let pwsh = std::env::var_os("PATH")
+            .and_then(|paths| std::env::split_paths(&paths).map(|dir| dir.join("pwsh")).find(|p| p.is_file()));
+        let Some(pwsh) = pwsh else {
+            eprintln!("pwsh not found on PATH: skipped");
+            return;
+        };
+        let name = "a\u{2019}; Write-Output INJECTED; \u{2019}.png";
+        assert!(quote_path_for(BASH, name).is_err());
+        let script = format!(
+            "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); Write-Output {}",
+            quote_for(Kind::Posix, name)
+        );
+        let out = std::process::Command::new(&pwsh)
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+            .unwrap();
+        let printed = String::from_utf8(out.stdout).unwrap();
+        assert!(printed.lines().any(|l| l == "INJECTED"), "{printed}{}", String::from_utf8_lossy(&out.stderr));
     }
 
     /// What bash makes of a quoted path: the name comes back unchanged,
