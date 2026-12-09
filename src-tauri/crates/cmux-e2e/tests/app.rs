@@ -287,6 +287,78 @@ fn a_codex_reports_its_turn_through_notify_and_keeps_the_persons_own() {
     assert_eq!((payload["type"].as_str(), payload["thread-id"].as_str()), (Some("agent-turn-complete"), Some(thread.as_str())));
 }
 
+/// A Codex at work shows as working, read from the rollout it holds open
+/// — its notify tells only a turn's end — and idle once the turn ends.
+#[test]
+fn a_codex_at_work_is_working_until_its_turn_ends() {
+    e2e!();
+    let mut sb = Sandbox::new("codexworking");
+    sb.set_env("E2E_TURN_MS", "4000");
+    sb.launch();
+    let first = sb.first_pane();
+    let (code, out, err) = sb.mira(Some(&first), &["agent", "new", "--harness", "codex"]);
+    assert_eq!(code, 0, "{err}");
+    let pane = out.trim().to_string();
+    let started = sb.wait_for("the codex to start", LONG, || sb.events("start", &pane).into_iter().next());
+    let thread = format!("{:08x}-0000-4000-8000-{:012x}", started["pid"].as_u64().unwrap(), 1);
+    let status = || {
+        let agents = sb.call(Request::AgentList)["agents"].as_array().cloned().unwrap_or_default();
+        agents.iter().find(|a| a["paneId"] == pane.as_str()).map(|a| a["status"].clone())
+    };
+
+    let (code, _, err) = sb.mira(Some(&first), &["agent", "send", &pane, "hello"]);
+    assert_eq!(code, 0, "{err}");
+    sb.wait_for("it at work", LONG, || status().filter(|s| *s == "working"));
+    // The notify of a turn before this one, come late — as when a queued
+    // message's turn starts at once — leaves it at work.
+    let late = |turn: &str| Request::AgentSession {
+        pane_id: Some(pane.clone()),
+        tty: None,
+        agent: "codex".into(),
+        session_id: Some(thread.clone()),
+        job: None,
+        event: Some("stop".into()),
+        source: None,
+        transcript_path: None,
+        notification_type: None,
+        message: None,
+        model: None,
+        context_tokens: None,
+        context_window: None,
+        input_messages: Vec::new(),
+        turn_id: Some(turn.into()),
+    };
+    sb.call(late("turn-0"));
+    assert_eq!(status(), Some(Value::from("working")));
+    sb.wait_for("it idle", LONG, || status().filter(|s| *s == "idle"));
+}
+
+/// A Codex whose rollout nothing follows — as on Windows, which lists no
+/// process's files — shows as working from its screen's
+/// status line, and idle once its turn ends.
+#[test]
+fn a_codex_with_no_rollout_is_working_from_its_screen() {
+    e2e!();
+    let mut sb = Sandbox::new("codexscreen");
+    sb.set_env("E2E_CODEX_NO_ROLLOUT", "1");
+    sb.set_env("E2E_TURN_MS", "4000");
+    sb.launch();
+    let first = sb.first_pane();
+    let (code, out, err) = sb.mira(Some(&first), &["agent", "new", "--harness", "codex"]);
+    assert_eq!(code, 0, "{err}");
+    let pane = out.trim().to_string();
+    sb.wait_for("the codex to start", LONG, || sb.events("start", &pane).into_iter().next());
+    let status = || {
+        let agents = sb.call(Request::AgentList)["agents"].as_array().cloned().unwrap_or_default();
+        agents.iter().find(|a| a["paneId"] == pane.as_str()).map(|a| a["status"].clone())
+    };
+
+    let (code, _, err) = sb.mira(Some(&first), &["agent", "send", &pane, "hello"]);
+    assert_eq!(code, 0, "{err}");
+    sb.wait_for("it at work", LONG, || status().filter(|s| *s == "working"));
+    sb.wait_for("it idle", LONG, || status().filter(|s| *s == "idle"));
+}
+
 /// A role's Codex pane whose Codex is gone at launch comes back resuming
 /// its thread — recorded from the rollout it held open, Codex having no
 /// hooks — with the role's flags and Mirador's socket, as it started.

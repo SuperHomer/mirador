@@ -69,7 +69,7 @@
 //! esc to interrupt)`, over its input box. `/new` starts a new
 //! rollout in the same process, as Codex's does. With
 //! `E2E_CODEX_NO_ROLLOUT=1` it holds none, as no process table can show
-//! Mirador on Windows. Started with a `-c notify=[…]`, it runs that
+//! Mirador on Windows, and its turns last as long all the same. Started with a `-c notify=[…]`, it runs that
 //! program after each turn with Codex's JSON appended, the turn's thread
 //! in it, and its reply, `replied to: ` and the message's first line.
 //!
@@ -814,6 +814,8 @@ fn main() {
                 }
                 if let Some(file) = rollout.as_mut() {
                     rollout_turn(file, turns, &message, turn);
+                } else if kind == "codex" {
+                    std::thread::sleep(turn);
                 }
                 notify(&args, sessions, turns, &message);
                 print!("\r\n");

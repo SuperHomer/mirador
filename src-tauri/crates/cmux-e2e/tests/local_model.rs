@@ -33,6 +33,10 @@ use serde_json::Value;
 /// A small model at work, thinking aloud first.
 const REPLY: Duration = Duration::from_secs(240);
 const LONG: Duration = Duration::from_secs(45);
+/// A fresh Codex's first turn of filler on the CI runner, which reads a
+/// prompt at about 70 tokens a second: Codex's system prompt and the
+/// filler come to some 12k tokens, none of them cached yet.
+const LONG_TURN: Duration = Duration::from_secs(480);
 
 /// The model the tests run, from `MIRA_E2E_MODEL`.
 fn model() -> PathBuf {
@@ -1130,6 +1134,9 @@ fn handoff_to_a_working_codex_runs_as_its_own_turn() {
     let running = codex_turns(&sb).into_iter().find(long).unwrap();
     assert!(!running.ended, "the long turn was over before the send, so this tests nothing: {running:#?}");
 
+    // The long turn ends first, under its own bound: on a slow runner it
+    // alone can take most of REPLY.
+    sb.wait_for("the long turn to end", REPLY, || codex_turns(&sb).iter().any(|t| long(t) && t.ended).then_some(()));
     let beta = |t: &CodexTurn| t.prompts.iter().any(|p| p.contains("word BETA"));
     sb.wait_for("a turn on the message", REPLY, || codex_turns(&sb).iter().any(beta).then_some(()));
     let turns = codex_turns(&sb);
@@ -1154,6 +1161,50 @@ fn handoff_leaves_a_draft_in_codexs_box_alone() {
     assert!(!turns.iter().any(|t| t.prompts.iter().any(|p| p.contains("half typed draft"))), "the draft was sent: {turns:#?}");
     let screen = sb.screen(&coder).unwrap_or_default();
     assert!(input_box(&screen).contains("half typed draft"), "the draft is gone:\n{screen}");
+}
+
+/// A Codex reads working while a turn runs and idle once it ends (#357):
+/// its first turn, and again after the app quits, ending it, and comes
+/// back to resume its thread. The turns are long by filler to read, as in
+/// [`handoff_to_a_working_codex_runs_as_its_own_turn`].
+#[test]
+fn a_codex_reads_working_during_its_turn() {
+    let Some((mut sb, first, coder)) = codex_up_fresh("lmcodexwork") else { return };
+    working_then_idle(&sb, &first, &coder, "FIRST");
+    wait_thread(&sb);
+
+    sb.quit();
+    sb.launch();
+    let first = sb.first_pane();
+    ready(&sb, &coder, "Codex", codex_up);
+    working_then_idle(&sb, &first, &coder, "SECOND");
+}
+
+/// Sends `coder` a long turn asking for `word`, and waits for its status
+/// to read working, then idle, and for the turn ended in its rollout.
+fn working_then_idle(sb: &Sandbox, from: &str, coder: &str, word: &str) {
+    let started = Instant::now();
+    send(sb, from, coder, &format!("Reply with the word {word}. Notes, to ignore: {}", "lorem ipsum dolor ".repeat(1500)));
+    let status = |s: &str| (status_of(sb, coder) == Some(Value::from(s))).then_some(());
+    // Not `wait_for`: run out, it says what the status was instead, and
+    // what Codex showed then.
+    let deadline = Instant::now() + LONG;
+    while status("working").is_none() {
+        if Instant::now() >= deadline {
+            let screen = sb.screen(coder).unwrap_or_default();
+            sb.fail(&format!("{word}: not working in {LONG:?}; agent list has {}; its pane shows:\n{screen}", agent(sb, coder)));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let working = started.elapsed();
+    sb.wait_for(&format!("{word}: idle"), LONG_TURN, || status("idle"));
+    let ours = |t: &CodexTurn| t.prompts.iter().any(|p| p.contains(&format!("word {word}")));
+    // Idle can come from the notify or the screen a moment before Codex
+    // writes the turn's end.
+    sb.wait_for(&format!("{word}: its turn ended"), Duration::from_secs(5), || {
+        codex_turns(sb).iter().any(|t| ours(t) && t.ended).then_some(())
+    });
+    eprintln!("{word}: working after {working:?}, idle after {:?}", started.elapsed());
 }
 
 /// A Claude Code role, with no tools (its role denies them).
@@ -1195,5 +1246,8 @@ fn handoff_to_a_working_claude_code_is_not_called_stuck() {
     let (code, out, err) = sb.mira(Some(&first), &["agent", "send", &scout, "Reply with the word DELTA."]);
     let screen = sb.screen(&scout).unwrap_or_default();
     assert_eq!(code, 0, "{out}{err}\n{screen}");
+    // The first turn ends first, under its own bound: on a slow runner it
+    // alone can take most of REPLY.
+    wait_answer(&sb, "Claude Code's answer to the first", &scout, claude_conversations, "Count from 1 to 300");
     wait_answer(&sb, "Claude Code's answer to the second", &scout, claude_conversations, "word DELTA");
 }

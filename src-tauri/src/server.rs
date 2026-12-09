@@ -385,6 +385,13 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
             if harness == cmux_protocol::Harness::Codex && turn_ended {
                 crate::handoff::turn_ended(app, &pane, turn_id.as_deref(), Some(&input_messages), crate::runs::now_ms());
             }
+            // A Codex's notify can come after its rollout told the next
+            // turn's start, when a queued message ran at once: it is about
+            // the turn before, and must not make this one idle. A Codex
+            // with no rollout followed (remote, Windows) has only this.
+            let late = harness == cmux_protocol::Harness::Codex
+                && state.codex_tails.lock().unwrap().get(&pane).is_some_and(|t| !t.notify_is_current(turn_id.as_deref()));
+            let status = status.filter(|_| !late);
             let turn = {
                 let mut meta = state.meta.lock().unwrap();
                 if !hook_fits(harness, meta.get(&pane).and_then(|m| m.harness())) {
@@ -429,7 +436,11 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
                     entry.agent_session_started_ms = Some(crate::runs::now_ms());
                     entry.agent_background.clear();
                 }
+                // A Codex's turn end is recorded from its rollout
+                // (`intel::codex_turn_ends`), which may have made it
+                // Working: its notify's Idle would record the end twice.
                 cmux_core::tasks::status_event(&pane, before, entry.status())
+                    .filter(|_| harness != cmux_protocol::Harness::Codex)
             };
             // A permission prompt is about a tool call, which the transcript
             // has: read once, as the prompt comes, not on every poll, and

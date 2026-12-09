@@ -79,6 +79,12 @@ pub struct PaneMeta {
     pub agent_harness: Option<cmux_protocol::Harness>,
     /// The pid of the agent process the poller saw on the pane's terminal.
     pub agent_pid: Option<u32>,
+    /// When that process began, at the latest, by the file system's clock:
+    /// what it wrote is no older. When Mirador started it (its
+    /// `agent_started_at`, typed at a start or a restore), else when the
+    /// poller first saw it, up to a tick late (one typed by hand). Not
+    /// persisted, as the pid.
+    pub agent_began_at: Option<std::time::SystemTime>,
     /// The Claude Code session's name, from its session file (what
     /// `claude agents` lists): one given with `--name` or `/rename`, or
     /// one Claude Code made up.
@@ -270,6 +276,7 @@ impl PaneMeta {
         self.agent_harness = None;
         self.agent_transcript = None;
         self.agent_pid = None;
+        self.agent_began_at = None;
         self.agent_name = None;
         self.agent_session_status = None;
         self.agent_model = None;
@@ -332,6 +339,11 @@ impl PaneMeta {
         // agrees. Only for a process not seen before: one the same process
         // reported since (a Pi's or an OpenCode's model change) is newer than its command line.
         let started = self.agent_pid != Some(run.pid);
+        if started {
+            let now = std::time::SystemTime::now();
+            let typed = self.agent_started_at.and_then(|t| now.checked_sub(t.elapsed()));
+            self.agent_began_at = Some(typed.unwrap_or(now));
+        }
         self.agent_live = true;
         self.agent_started_at = None;
         self.agent_pid = Some(run.pid);
@@ -360,6 +372,50 @@ impl PaneMeta {
         self.agent_context_tokens = context_tokens.or(self.agent_context_tokens);
         self.agent_context_window = context_window.or(self.agent_context_window);
         before != (self.agent_model.clone(), self.agent_context_tokens, self.agent_context_window)
+    }
+
+    /// Takes a Codex turn starting (`working`) or ending, as its rollout
+    /// tells, and says whether the status changed. Codex has no hooks to
+    /// say it is at work: its notify reports only a turn's end. Nor can it
+    /// be NeedsYou — nothing of Codex reports a prompt — so a start never
+    /// has one to leave alone.
+    pub fn apply_codex_turn(&mut self, working: bool, now_ms: u64) -> bool {
+        use cmux_protocol::AgentStatus::{Idle, Working};
+        let status = if working { Working } else { Idle };
+        if self.agent_status == Some(status) {
+            return false;
+        }
+        self.agent_status = Some(status);
+        self.agent_since_ms = Some(now_ms);
+        self.agent_message = None;
+        self.agent_asking = None;
+        if working {
+            self.agent_background.clear();
+        }
+        true
+    }
+
+    /// Takes what a Codex's `screen` shows, for one whose rollout is not
+    /// followed (Windows, a local lookup that failed), and says whether
+    /// the status changed. Its status line (`• Working (2s • esc to
+    /// interrupt)`) makes it Working; its input box without that line
+    /// makes a Working one Idle. Anything else — a menu, a screen still
+    /// drawing — says nothing, and a NeedsYou is left alone. Its notify
+    /// still makes it Idle at a turn's end.
+    pub fn apply_codex_screen(&mut self, screen: &str, now_ms: u64) -> bool {
+        use crate::handoff::{at_work_on_screen, showing_in, Showing};
+        use cmux_protocol::AgentStatus::{NeedsYou, Working};
+        let codex = Some(cmux_protocol::Harness::Codex);
+        if self.agent_status == Some(NeedsYou) {
+            return false;
+        }
+        if at_work_on_screen(screen, codex) {
+            self.apply_codex_turn(true, now_ms)
+        } else if self.agent_status == Some(Working) && showing_in(screen, codex) == Showing::Composer {
+            self.apply_codex_turn(false, now_ms)
+        } else {
+            false
+        }
     }
 
     /// Takes the name and status from the Claude Code session file found
@@ -1368,16 +1424,87 @@ mod tests {
         assert!(!m.observe_agent(None, true));
         assert!(!m.is_agent());
 
+        let before = std::time::SystemTime::now();
         assert!(m.observe_agent(Some(&running(Harness::Codex, "codex -m gpt-5-codex")), true));
         assert!(m.is_agent());
         assert_eq!(m.harness(), Some(Harness::Codex));
         assert_eq!(m.agent_model.as_deref(), Some("gpt-5-codex"));
-        // Seen again: nothing new.
+        // Typed by hand: it began by when it was first seen, what its
+        // rollout holds from before not its own.
+        let began = m.agent_began_at.expect("began");
+        assert!(began >= before);
+        // Seen again: nothing new, nor a later beginning.
         assert!(!m.observe_agent(Some(&running(Harness::Codex, "codex -m gpt-5-codex")), true));
+        assert_eq!(m.agent_began_at, Some(began));
         // Exited: forgotten.
         assert!(m.observe_agent(None, true));
         assert!(!m.is_agent());
-        assert_eq!(m.agent_model, None);
+        assert_eq!((m.agent_model.as_deref(), m.agent_began_at), (None, None));
+
+        // Started by Mirador some seconds before it is first seen: it began
+        // by its start, which its first turn, begun with its task, may
+        // have written before that sight.
+        let ago = std::time::Duration::from_secs(5);
+        m.agent_started_at = std::time::Instant::now().checked_sub(ago);
+        let before = std::time::SystemTime::now();
+        m.observe_agent(Some(&running(Harness::Codex, "codex")), true);
+        let began = m.agent_began_at.expect("began");
+        // Within a second of the start, either side: `began` is the system
+        // clock less an `Instant`'s elapsed time, and the two differ in
+        // resolution (a CI runner's clock is in µs), so it can land a hair
+        // after `before - ago`. A stamp from the first sight would be
+        // some five seconds later.
+        let start = before - ago;
+        let off = began.duration_since(start).or_else(|_| start.duration_since(began)).expect("ordered");
+        assert!(off < std::time::Duration::from_secs(1), "{began:?} vs {before:?}");
+    }
+
+    #[test]
+    fn a_codex_turn_makes_it_working_until_it_ends() {
+        use cmux_protocol::AgentStatus::{Idle, Working};
+        let mut m = PaneMeta::default();
+        m.observe_agent(Some(&running(cmux_protocol::Harness::Codex, "codex")), true);
+        assert_eq!(m.status(), None);
+
+        assert!(m.apply_codex_turn(true, 100));
+        assert_eq!((m.status(), m.agent_since_ms), (Some(Working), Some(100)));
+        // Told again (a start read twice): no change, the same since.
+        assert!(!m.apply_codex_turn(true, 200));
+        assert_eq!(m.agent_since_ms, Some(100));
+
+        assert!(m.apply_codex_turn(false, 300));
+        assert_eq!((m.status(), m.agent_since_ms), (Some(Idle), Some(300)));
+        // Its notify already said so: nothing new.
+        assert!(!m.apply_codex_turn(false, 400));
+        assert_eq!(m.agent_since_ms, Some(300));
+    }
+
+    #[test]
+    fn a_codex_s_screen_makes_it_working_until_its_input_box_shows_alone() {
+        use cmux_protocol::AgentStatus::{Idle, NeedsYou, Working};
+        let working = "• I'll look at it.\n\n• Working (2s • esc to interrupt)\n\n\n› Ask Codex to do anything\n";
+        let idle = "• Done.\n\n  Worked for 50s • 12:53\n\n\n› Ask Codex to do anything\n";
+        let menu = "  Update available!\n› 1. Update now\n  2. Skip\n";
+        let mut m = PaneMeta::default();
+
+        // Idle on screen, and nothing said yet: nothing to change.
+        assert!(!m.apply_codex_screen(idle, 100));
+        assert_eq!(m.status(), None);
+        assert!(m.apply_codex_screen(working, 200));
+        assert_eq!((m.status(), m.agent_since_ms), (Some(Working), Some(200)));
+        assert!(!m.apply_codex_screen(working, 300));
+        // A menu, or a screen still drawing, says nothing.
+        assert!(!m.apply_codex_screen(menu, 400));
+        assert!(!m.apply_codex_screen("", 400));
+        assert_eq!((m.status(), m.agent_since_ms), (Some(Working), Some(200)));
+        assert!(m.apply_codex_screen(idle, 500));
+        assert_eq!((m.status(), m.agent_since_ms), (Some(Idle), Some(500)));
+
+        // Waiting on a person is not undone by its screen.
+        m.agent_status = Some(NeedsYou);
+        assert!(!m.apply_codex_screen(working, 600));
+        assert!(!m.apply_codex_screen(idle, 600));
+        assert_eq!(m.status(), Some(NeedsYou));
     }
 
     #[test]

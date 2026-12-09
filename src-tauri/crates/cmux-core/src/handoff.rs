@@ -652,10 +652,15 @@ pub fn showing_in(screen: &str, harness: Option<cmux_protocol::Harness>) -> Show
 /// Whether `screen` shows a Codex agent at work on a turn, which a
 /// message typed now would steer (#246): Codex keeps its input box up
 /// while it works, and Enter there goes into the running turn. What says
-/// it is at work is its status line, the last one above the box: `•
-/// Working (2s • esc to interrupt)`, its first words changing with what it
-/// does — the parenthesis, which a bullet of its answer saying the same
-/// words lacks. Any other harness: no. Claude Code takes a message typed
+/// it is at work is its status line, among the lines just above the box
+/// (the last of them not blank): `• Working (2s • esc to interrupt)`,
+/// its first words changing with what it does — the parenthesis, which a
+/// bullet of its answer saying the same words lacks. A blank line usually
+/// parts it from the transcript and a `└ Tip: …` may follow it, wrapped
+/// in a narrow pane, so it is looked for anywhere among them. Wrapped
+/// itself, its parenthesis opened and not closed, it is read on with its
+/// next line; wrapped before its parenthesis, it is missed. Any other
+/// harness: no. Claude Code takes a message typed
 /// mid-turn at its next tool call. agy keeps a message typed mid-turn and
 /// runs it after the turn (its `queuedMessages` setting, `queue` by
 /// default), so it needs no holding either.
@@ -664,11 +669,16 @@ pub fn at_work_on_screen(screen: &str, harness: Option<cmux_protocol::Harness>) 
         return false;
     }
     let Some(at) = selection_line(screen) else { return false };
-    screen[..at]
-        .lines()
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .is_some_and(|l| l.trim_start().starts_with('•') && l.contains("esc to interrupt)"))
+    let above: Vec<&str> = screen[..at].lines().collect();
+    let Some(last) = above.iter().rposition(|l| !l.trim().is_empty()) else { return false };
+    let first = above[..last].iter().rposition(|l| l.trim().is_empty()).map_or(0, |i| i + 1);
+    (first..=last).any(|i| {
+        let mut line = above[i].trim().to_string();
+        if i < last && line.contains('(') && !line.contains(')') {
+            line = format!("{line} {}", above[i + 1].trim());
+        }
+        line.starts_with('•') && line.contains("esc to interrupt)")
+    })
 }
 
 /// Pi (1.3.0) has no selection glyph on its input box: the box is what is
@@ -1659,6 +1669,25 @@ mod tests {
 › Ask Codex to do anything
 ";
 
+    /// Codex 0.173 thirty seconds into a turn, a tip drawn under its status
+    /// line: the bottom of a real screen, read by the local-model test on
+    /// a CI runner.
+    const CODEX_WORKING_WITH_A_TIP: &str = "\
+  ipsum dolor lorem ipsum dolor lorem ipsum dolor
+
+
+• Working (30s • esc to interrupt)
+  └ Tip: Press ⌃t to open the full transcript.
+
+
+› Ask Codex to do anything
+
+  qwen default · /private/var/folders/9d/
+  l02zfgrs7c16twd3wbpdmhkc0000gn/T/me2e-8039-
+  lmcodexwork/home/proj · Reply with the word…
+  ← for agents            ⚠ 1 warning · f2 to view
+";
+
     /// Claude Code mid-turn, a tool running: our team's real planner, its
     /// screen read through `mira read-screen` (the bottom of it). The input
     /// box stays up while it works.
@@ -2159,6 +2188,27 @@ ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path (off) · ctrl+r rena
     fn sees_codex_at_work_by_its_status_line() {
         use cmux_protocol::Harness::{Claude, Codex};
         assert!(at_work_on_screen(CODEX_WORKING, Some(Codex)));
+        assert!(at_work_on_screen(CODEX_WORKING_WITH_A_TIP, Some(Codex)), "a tip under its status line");
+        // A narrower pane: the tip wraps, its second line no `└` of its own.
+        let wrapped = CODEX_WORKING_WITH_A_TIP
+            .replace("  └ Tip: Press ⌃t to open the full transcript.", "  └ Tip: Press ⌃t to open the full\n    transcript.");
+        assert!(at_work_on_screen(&wrapped, Some(Codex)), "a wrapped tip");
+        // Narrower still: the status line wraps inside its parenthesis.
+        let split = CODEX_WORKING_WITH_A_TIP.replace("• Working (30s • esc to interrupt)", "• Working (30s • esc to\n  interrupt)");
+        assert!(at_work_on_screen(&split, Some(Codex)), "a wrapped status line");
+        // Flush under a line of transcript, no blank line between.
+        let flush = CODEX_WORKING_WITH_A_TIP.replace("dolor\n\n\n• Working", "dolor\n• Working");
+        assert_ne!(flush, CODEX_WORKING_WITH_A_TIP);
+        assert!(at_work_on_screen(&flush, Some(Codex)), "flush under the transcript");
+        // A bullet drawn under the status line.
+        let under = CODEX_WORKING.replace("• Working (2s • esc to interrupt)", "• Working (2s • esc to interrupt)\n• Ran ls");
+        assert!(at_work_on_screen(&under, Some(Codex)), "a bullet under it");
+        // An answer's last bullet wrapping onto the same words: no parenthesis.
+        let prose = CODEX_IDLE.replace("• ok", "• Press esc to\n  interrupt) it.");
+        assert!(!at_work_on_screen(&prose, Some(Codex)));
+        // A command's output under its bullet is no status line.
+        let ran = CODEX_IDLE.replace("• ok", "• Ran ls\n  └ esc to interrupt)");
+        assert!(!at_work_on_screen(&ran, Some(Codex)));
         // Its turn over, or never begun: the box alone.
         assert!(!at_work_on_screen(CODEX_AFTER_A_TURN, Some(Codex)));
         assert!(!at_work_on_screen(CODEX_IDLE, Some(Codex)));
