@@ -1130,6 +1130,9 @@ fn handoff_to_a_working_codex_runs_as_its_own_turn() {
     let running = codex_turns(&sb).into_iter().find(long).unwrap();
     assert!(!running.ended, "the long turn was over before the send, so this tests nothing: {running:#?}");
 
+    // The long turn ends first, under its own bound: on a slow runner it
+    // alone can take most of REPLY.
+    sb.wait_for("the long turn to end", REPLY, || codex_turns(&sb).iter().any(|t| long(t) && t.ended).then_some(()));
     let beta = |t: &CodexTurn| t.prompts.iter().any(|p| p.contains("word BETA"));
     sb.wait_for("a turn on the message", REPLY, || codex_turns(&sb).iter().any(beta).then_some(()));
     let turns = codex_turns(&sb);
@@ -1179,7 +1182,16 @@ fn working_then_idle(sb: &Sandbox, from: &str, coder: &str, word: &str) {
     let started = Instant::now();
     send(sb, from, coder, &format!("Reply with the word {word}. Notes, to ignore: {}", "lorem ipsum dolor ".repeat(3000)));
     let status = |s: &str| (status_of(sb, coder) == Some(Value::from(s))).then_some(());
-    sb.wait_for(&format!("{word}: working"), LONG, || status("working"));
+    // Not `wait_for`: run out, it says what the status was instead, and
+    // what Codex showed then.
+    let deadline = Instant::now() + LONG;
+    while status("working").is_none() {
+        if Instant::now() >= deadline {
+            let screen = sb.screen(coder).unwrap_or_default();
+            sb.fail(&format!("{word}: not working in {LONG:?}; agent list has {}; its pane shows:\n{screen}", agent(sb, coder)));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
     let working = started.elapsed();
     sb.wait_for(&format!("{word}: idle"), REPLY, || status("idle"));
     let ours = |t: &CodexTurn| t.prompts.iter().any(|p| p.contains(&format!("word {word}")));

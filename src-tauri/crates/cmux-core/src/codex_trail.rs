@@ -1315,6 +1315,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Looked up as a real Codex's first turn begins: the rollout holding
+    /// its `session_meta` alone, then a `task_started` half written. The
+    /// turn is not taken for one found open, and its prompt, written after,
+    /// still starts it.
+    #[test]
+    fn a_rollout_found_as_its_first_turn_begins_tells_that_turn() {
+        let dir = std::env::temp_dir().join(format!("mira-tail-first-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout-1.jsonl");
+        let append = |text: &str| {
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path).unwrap();
+            std::io::Write::write_all(&mut f, text.as_bytes()).unwrap();
+        };
+        append(&(line("00", "session_meta", r#"{"id":"t"}"#) + "\n"));
+        let mut tail = RolloutTail::at_end(path.clone());
+        assert!(!tail.open_turn_unconfirmed());
+        let start = started("A", "01") + "\n";
+        let (half, rest) = start.split_at(start.len() / 2);
+        append(half);
+        assert_eq!(tail.events(), []);
+        let mut late = RolloutTail::at_end(path.clone());
+        assert!(!late.open_turn_unconfirmed(), "a half line is no turn");
+        append(&(rest.to_string() + &said("A", "ALPHA", "02") + "\n"));
+        let told = [RolloutEvent::Started { prompt: "ALPHA".into(), turn: Some("A".into()) }];
+        assert_eq!(tail.events(), told);
+        assert_eq!(late.events(), told);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_turn_running_when_following_begins_is_told_without_its_prompt() {
         let dir = std::env::temp_dir().join(format!("mira-tail-running-{}", std::process::id()));

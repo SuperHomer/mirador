@@ -3,6 +3,7 @@
 //! (60s) or when a new (repo, branch) appears. Emits a fresh snapshot only
 //! when something actually changed.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use cmux_protocol::PrStatus;
@@ -14,6 +15,8 @@ pub fn spawn(handle: tauri::AppHandle) {
     std::thread::spawn(move || {
         let gh_available = which_gh();
         let mut tick: u64 = 0;
+        let mut unread_screens = HashSet::new();
+        let mut unfound_rollouts = HashSet::new();
         loop {
             std::thread::sleep(Duration::from_secs(2));
             tick += 1;
@@ -157,9 +160,9 @@ pub fn spawn(handle: tauri::AppHandle) {
                     turns.extend(cmux_core::tasks::status_event(pane, before, m.status()));
                 }
                 drop(meta);
-                let (ends, followed) = codex_turn_ends(&handle, &state);
+                let (ends, followed) = codex_turn_ends(&handle, &state, &mut unfound_rollouts);
                 turns.extend(ends);
-                codex_screens(&handle, &state, &followed);
+                codex_screens(&handle, &state, &followed, &mut unread_screens);
                 for turn in turns {
                     crate::tasks::record(&handle, turn);
                 }
@@ -305,10 +308,17 @@ fn fetch_pr(repo_root: &str, branch: &str) -> Option<PrStatus> {
 /// finish it (`handoff::turn_ended`); one handed to a Codex no longer
 /// running is dropped.
 ///
+/// A pane whose rollout is not found is told once, until it is
+/// (`unfound`), so a failed test's app log says which way it went.
+///
 /// Returns the turns ended, and the panes whose rollout says whether they
 /// work: not one with a turn found open and no line of it since
 /// (`RolloutTail::open_turn_unconfirmed`), which the screen decides.
-fn codex_turn_ends(app: &tauri::AppHandle, state: &AppState) -> (Vec<cmux_protocol::TaskEventKind>, Vec<String>) {
+fn codex_turn_ends(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    unfound: &mut HashSet<String>,
+) -> (Vec<cmux_protocol::TaskEventKind>, Vec<String>) {
     // Windows lists no processes, so there no Codex is ever seen live:
     // a Codex pane whose terminal runs is taken for a live one.
     let mut codex: Vec<String> = state
@@ -324,7 +334,19 @@ fn codex_turn_ends(app: &tauri::AppHandle, state: &AppState) -> (Vec<cmux_protoc
     let mut followed = Vec::new();
     let mut changed = false;
     for pane in &codex {
-        let Ok(crate::commands::TrailFile::Codex(known)) = crate::commands::trail_file(state, pane) else { continue };
+        let known = match crate::commands::trail_file(state, pane) {
+            Ok(crate::commands::TrailFile::Codex(known)) => {
+                unfound.remove(pane);
+                known
+            }
+            Ok(crate::commands::TrailFile::Claude(_)) => continue,
+            Err(e) => {
+                if unfound.insert(pane.clone()) {
+                    eprintln!("mirador: no rollout for {pane}'s Codex: {e}");
+                }
+                continue;
+            }
+        };
         if let Some(record) = cmux_core::agents::codex_record(&known.path) {
             let mut meta = state.meta.lock().unwrap();
             // Still that pane's Codex: the file was found with the lock let go.
@@ -343,6 +365,14 @@ fn codex_turn_ends(app: &tauri::AppHandle, state: &AppState) -> (Vec<cmux_protoc
             } else {
                 RolloutTail::at_end(known.path)
             };
+            // Which way a pane's status goes is decided here, unseen
+            // otherwise: the rollout's, or its screen's until the open turn
+            // goes on. Told once for each rollout, for a failed test's app log.
+            eprintln!(
+                "mirador: following {pane}'s Codex rollout {}: a turn open: {}",
+                tail.path.display(),
+                tail.open_turn_unconfirmed()
+            );
             tails.insert(pane.clone(), tail);
         }
         let tail = tails.get_mut(pane).expect("followed above");
@@ -380,8 +410,10 @@ fn codex_turn_ends(app: &tauri::AppHandle, state: &AppState) -> (Vec<cmux_protoc
 
 /// How long the poller waits for one Codex pane's screen: a webview round
 /// trip, a few milliseconds when the page is well, kept short so a stuck
-/// pane does not hold the tick for every other.
-const CODEX_SCREEN_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+/// pane does not hold the tick for every other. Not shorter: a runner
+/// busy with the local model's prompt may answer slowly, and a read that
+/// misses tells no status at all.
+const CODEX_SCREEN_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The status of each Codex pane whose rollout does not say it — none
 /// found yet (on Windows, before its first notify names its thread), a
@@ -390,8 +422,9 @@ const CODEX_SCREEN_WAIT: std::time::Duration = std::time::Duration::from_millis(
 /// its notify tells only a turn's end. No task event: as with the
 /// rollout's, the notify's end is not logged for a Codex, so none is
 /// doubled. The first read that fails ends the pass: a page that missed
-/// one will miss the rest, so a stuck page costs one wait a tick.
-fn codex_screens(app: &tauri::AppHandle, state: &AppState, followed: &[String]) {
+/// one will miss the rest, so a stuck page costs one wait a tick. A
+/// pane's failed read is told once, until one succeeds (`unread`).
+fn codex_screens(app: &tauri::AppHandle, state: &AppState, followed: &[String], unread: &mut HashSet<String>) {
     let panes: Vec<String> = state
         .meta
         .lock()
@@ -402,7 +435,19 @@ fn codex_screens(app: &tauri::AppHandle, state: &AppState, followed: &[String]) 
         .collect();
     let mut changed = false;
     for pane in panes.iter().filter(|pane| state.pty.is_running(pane)) {
-        let Ok(screen) = crate::server::read_screen(app, pane, None, CODEX_SCREEN_WAIT) else { break };
+        let asked = std::time::Instant::now();
+        let screen = match crate::server::read_screen(app, pane, None, CODEX_SCREEN_WAIT) {
+            Ok(screen) => {
+                unread.remove(pane);
+                screen
+            }
+            Err(e) => {
+                if unread.insert(pane.clone()) {
+                    eprintln!("mirador: no status from {pane}'s Codex screen: {e} after {:?}", asked.elapsed());
+                }
+                break;
+            }
+        };
         let mut meta = state.meta.lock().unwrap();
         // Still a Codex: the screen was read with the lock let go.
         if let Some(m) = meta.get_mut(pane).filter(|m| m.harness() == Some(cmux_protocol::Harness::Codex)) {
