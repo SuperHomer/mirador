@@ -456,6 +456,35 @@ pub fn quote_arg(arg: &str) -> String {
     quote_for(Kind::of(&program), arg)
 }
 
+/// `path` quoted to be typed into a pane, as a dropped or sent file's is,
+/// so that it reaches the shell as one literal word: a name is anyone's to
+/// choose, and `report$(calc).png` in the double quotes PowerShell and Git
+/// Bash expand would run `calc`. A `remote` (SSH) pane's path is typed
+/// into the remote's shell, which is POSIX whatever runs here; a local
+/// one's into the shell [`quote_arg`] quotes for. Refused when that shell
+/// cannot take the path as typed text (see [`quote_path_for`]).
+pub fn quote_path(path: &str, remote: bool) -> Result<String, String> {
+    if remote {
+        return Ok(quote_for(Kind::Posix, path));
+    }
+    let program = configured()
+        .map(|(shell, _)| shell)
+        .unwrap_or_else(platform_default);
+    quote_path_for(&program, path)
+}
+
+fn quote_path_for(program: &str, path: &str) -> Result<String, String> {
+    // cmd expands `%VAR%` inside double quotes, and `!VAR!` under delayed
+    // expansion, and has no plain escape for either there; a Windows name
+    // cannot hold `"`, so the double quotes are otherwise enough.
+    if Kind::of(program) == Kind::Cmd && path.contains(['%', '!']) {
+        return Err(format!(
+            "{path}: the configured shell, cmd, cannot take a path holding % or ! as typed text"
+        ));
+    }
+    Ok(quote_for(Kind::of(program), path))
+}
+
 /// What a line typed into a pane's shell — the one [`interactive`] would
 /// start now — starts with to print `text` before the rest runs. `text`
 /// must be plain words: cmd has no quoting `echo` honours, so it gets
@@ -711,6 +740,59 @@ mod tests {
         assert_eq!(say_first_for(Kind::Posix, text), "echo 'Not found, starting anew.'; ");
         assert_eq!(say_first_for(Kind::PowerShell, text), "echo 'Not found, starting anew.'; ");
         assert_eq!(say_first_for(Kind::Cmd, text), "echo Not found, starting anew. & ");
+    }
+
+    const BASH: &str = "/bin/bash";
+    const ZSH: &str = "/bin/zsh";
+    const PWSH: &str = r"C:\Program Files\PowerShell\7\pwsh.exe";
+    const CMD: &str = r"C:\Windows\System32\cmd.exe";
+
+    /// A file's name is anyone's to choose: whatever it holds, the path
+    /// typed is one word the shell reads literally, never code it runs.
+    #[test]
+    fn a_path_is_quoted_as_one_literal_word() {
+        for shell in [BASH, ZSH, PWSH] {
+            for path in ["/tmp/report$(calc).png", "/tmp/a`calc`.png", "/tmp/a b.png"] {
+                assert_eq!(quote_path_for(shell, path).unwrap(), format!("'{path}'"), "{shell}");
+            }
+        }
+        for shell in [BASH, ZSH] {
+            assert_eq!(quote_path_for(shell, "/tmp/it's.png").unwrap(), r"'/tmp/it'\''s.png'");
+        }
+        assert_eq!(quote_path_for(PWSH, "C:\\it\u{2019}s.png").unwrap(), "'C:\\it\u{2019}\u{2019}s.png'");
+        assert_eq!(quote_path_for(CMD, r"C:\My Files\a b.png").unwrap(), r#""C:\My Files\a b.png""#);
+    }
+
+    /// cmd expands `%VAR%` and `!VAR!` even inside double quotes, with no
+    /// plain escape there: such a path is refused, by name, not typed.
+    #[test]
+    fn cmd_refuses_a_path_it_would_expand() {
+        for path in [r"C:\tmp\50%.png", r"C:\tmp\wow!.png"] {
+            let err = quote_path_for(CMD, path).unwrap_err();
+            assert!(err.contains(path) && err.contains("cmd"), "{err}");
+        }
+    }
+
+    /// A remote pane's shell is POSIX, whatever shell this machine has.
+    #[test]
+    fn a_remote_path_is_quoted_for_a_posix_shell() {
+        assert_eq!(quote_path("/home/me/50%! it's.png", true).unwrap(), r"'/home/me/50%! it'\''s.png'");
+    }
+
+    /// What bash makes of a quoted path: the name comes back unchanged,
+    /// and nothing in it runs.
+    #[cfg(unix)]
+    #[test]
+    fn bash_reads_a_quoted_path_back_unchanged() {
+        let names = ["report$(echo INJECTED).png", "a`echo INJECTED`.png", "it's $HOME.png", "a  b.png"];
+        let script = names
+            .iter()
+            .map(|n| format!("printf '%s\\n' {}", quote_path_for(BASH, n).unwrap()))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let out = std::process::Command::new("/bin/bash").args(["--norc", "--noprofile", "-c", &script]).output().unwrap();
+        let printed = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(printed.lines().collect::<Vec<_>>(), names);
     }
 
     /// PowerShell ends a single-quoted string on the curly single quotes

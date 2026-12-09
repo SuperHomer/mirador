@@ -1106,8 +1106,9 @@ pub fn apply_layout(app: AppHandle, state: State<'_, AppState>, tab_id: String, 
     laid_out
 }
 
-/// Saves an image pasted into `pane` and answers the path to type there:
-/// on the pane's remote for an SSH pane (`send_files`). The bytes come as
+/// Saves an image pasted into `pane` and answers the text to type there:
+/// its path, on the pane's remote for an SSH pane, quoted for the shell
+/// the pane types into (`send_files`). The bytes come as
 /// the raw body, not a JSON array of numbers three times their size; a
 /// raw body carries nothing else, so the pane comes in the `mirador-pane`
 /// header.
@@ -1126,12 +1127,13 @@ pub fn paste_image(state: State<'_, AppState>, request: tauri::ipc::Request<'_>)
     crate::send_files::image(&state, pane, bytes)
 }
 
-/// The paths to type into `pane_id` for files dropped on it: their own in
-/// a local pane, copies sent to the remote in an SSH pane. Off the main
-/// thread (`async`): that may be an upload.
+/// The text to type into `pane_id` for files dropped on it: their own
+/// paths in a local pane, copies sent to the remote in an SSH pane, quoted
+/// for the shell the pane types into. Off the main thread (`async`): that
+/// may be an upload.
 #[tauri::command(async)]
-pub fn send_files(state: State<'_, AppState>, pane_id: String, paths: Vec<String>) -> Result<Vec<String>, String> {
-    crate::send_files::files(&state, &pane_id, paths)
+pub fn send_files(state: State<'_, AppState>, pane_id: String, paths: Vec<String>) -> Result<String, String> {
+    crate::send_files::files(&state, &pane_id, paths).map(|sent| sent.text)
 }
 
 #[tauri::command]
