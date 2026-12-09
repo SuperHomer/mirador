@@ -1156,6 +1156,41 @@ fn handoff_leaves_a_draft_in_codexs_box_alone() {
     assert!(input_box(&screen).contains("half typed draft"), "the draft is gone:\n{screen}");
 }
 
+/// A Codex reads working while a turn runs and idle once it ends (#357):
+/// its first turn, and again after the app quits, ending it, and comes
+/// back to resume its thread. The turns are long by filler to read, as in
+/// [`handoff_to_a_working_codex_runs_as_its_own_turn`].
+#[test]
+fn a_codex_reads_working_during_its_turn() {
+    let Some((mut sb, first, coder)) = codex_up_fresh("lmcodexwork") else { return };
+    working_then_idle(&sb, &first, &coder, "FIRST");
+    wait_thread(&sb);
+
+    sb.quit();
+    sb.launch();
+    let first = sb.first_pane();
+    ready(&sb, &coder, "Codex", codex_up);
+    working_then_idle(&sb, &first, &coder, "SECOND");
+}
+
+/// Sends `coder` a long turn asking for `word`, and waits for its status
+/// to read working, then idle, and for the turn ended in its rollout.
+fn working_then_idle(sb: &Sandbox, from: &str, coder: &str, word: &str) {
+    let started = Instant::now();
+    send(sb, from, coder, &format!("Reply with the word {word}. Notes, to ignore: {}", "lorem ipsum dolor ".repeat(3000)));
+    let status = |s: &str| (status_of(sb, coder) == Some(Value::from(s))).then_some(());
+    sb.wait_for(&format!("{word}: working"), LONG, || status("working"));
+    let working = started.elapsed();
+    sb.wait_for(&format!("{word}: idle"), REPLY, || status("idle"));
+    let ours = |t: &CodexTurn| t.prompts.iter().any(|p| p.contains(&format!("word {word}")));
+    // Idle can come from the notify or the screen a moment before Codex
+    // writes the turn's end.
+    sb.wait_for(&format!("{word}: its turn ended"), Duration::from_secs(5), || {
+        codex_turns(sb).iter().any(|t| ours(t) && t.ended).then_some(())
+    });
+    eprintln!("{word}: working after {working:?}, idle after {:?}", started.elapsed());
+}
+
 /// A Claude Code role, with no tools (its role denies them).
 fn claude_up_role(name: &str) -> Option<(Local, String, String)> {
     let mut sb = local(name, &["claude"])?;

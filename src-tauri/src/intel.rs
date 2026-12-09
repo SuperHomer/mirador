@@ -305,7 +305,9 @@ fn fetch_pr(repo_root: &str, branch: &str) -> Option<PrStatus> {
 /// finish it (`handoff::turn_ended`); one handed to a Codex no longer
 /// running is dropped.
 ///
-/// Returns the turns ended, and the panes whose rollout was followed.
+/// Returns the turns ended, and the panes whose rollout says whether they
+/// work: not one with a turn found open and no line of it since
+/// (`RolloutTail::open_turn_unconfirmed`), which the screen decides.
 fn codex_turn_ends(app: &tauri::AppHandle, state: &AppState) -> (Vec<cmux_protocol::TaskEventKind>, Vec<String>) {
     // Windows lists no processes, so there no Codex is ever seen live:
     // a Codex pane whose terminal runs is taken for a live one.
@@ -323,7 +325,6 @@ fn codex_turn_ends(app: &tauri::AppHandle, state: &AppState) -> (Vec<cmux_protoc
     let mut changed = false;
     for pane in &codex {
         let Ok(crate::commands::TrailFile::Codex(known)) = crate::commands::trail_file(state, pane) else { continue };
-        followed.push(pane.clone());
         if let Some(record) = cmux_core::agents::codex_record(&known.path) {
             let mut meta = state.meta.lock().unwrap();
             // Still that pane's Codex: the file was found with the lock let go.
@@ -344,7 +345,13 @@ fn codex_turn_ends(app: &tauri::AppHandle, state: &AppState) -> (Vec<cmux_protoc
             };
             tails.insert(pane.clone(), tail);
         }
-        let events = tails.get_mut(pane).expect("followed above").events();
+        let tail = tails.get_mut(pane).expect("followed above");
+        let events = tail.events();
+        // A turn found open says nothing until its end, so the screen
+        // decides meanwhile, as for a pane with no rollout.
+        if !tail.open_turn_unconfirmed() {
+            followed.push(pane.clone());
+        }
         drop(tails);
         for event in events {
             // Its status, which nothing else of Codex says is Working. No
@@ -376,9 +383,10 @@ fn codex_turn_ends(app: &tauri::AppHandle, state: &AppState) -> (Vec<cmux_protoc
 /// pane does not hold the tick for every other.
 const CODEX_SCREEN_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
 
-/// The status of each Codex pane whose rollout is not followed — every
-/// one on Windows, which lists no process's files, and a local one whose
-/// lookup failed — read from its screen (`PaneMeta::apply_codex_screen`):
+/// The status of each Codex pane whose rollout does not say it — none
+/// found yet (on Windows, before its first notify names its thread), a
+/// lookup that failed, or a turn found open that has written nothing since
+/// — read from its screen (`PaneMeta::apply_codex_screen`):
 /// its notify tells only a turn's end. No task event: as with the
 /// rollout's, the notify's end is not logged for a Codex, so none is
 /// doubled. The first read that fails ends the pass: a page that missed

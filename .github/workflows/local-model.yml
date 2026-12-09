@@ -21,11 +21,13 @@ on:
       - "src-tauri/src/handoff.rs"
       - "src-tauri/src/intel.rs"
       - "src-tauri/src/server.rs"
+      - "src-tauri/src/commands.rs"
       - "src-tauri/crates/cmux-core/src/ssh.rs"
       - "src-tauri/crates/cmux-cli/src/main.rs"
       - "src-tauri/crates/cmux-core/src/handoff.rs"
       - "src-tauri/crates/cmux-core/src/codex_*.rs"
       - "src-tauri/crates/cmux-core/src/agents.rs"
+      - "src-tauri/crates/cmux-core/src/state.rs"
       - "src-tauri/crates/cmux-e2e/tests/local_model.rs"
       - ".github/workflows/local-model.yml"
   schedule:
@@ -150,10 +152,11 @@ jobs:
           echo "codex=$(codex --version | tail -n 1)" >> "$GITHUB_OUTPUT"
           echo "claude=$(claude --version | tail -n 1)" >> "$GITHUB_OUTPUT"
 
-      # The Codex and Claude Code hand-over cases (`handoff_…`), and the
-      # Codex role's answer. Left out: `a_claude_code_role_answers_from_its_prompt`,
-      # which this model fails on its own (it says SPRITE or SPY for the
-      # codeword OSPREY), and the Pi and OpenCode tests, which no part of
+      # The Codex and Claude Code hand-over cases (`handoff_…`), the
+      # Codex role's answer, and its working status through a turn (#357).
+      # Left out: `a_claude_code_role_answers_from_its_prompt`, which this
+      # model fails on its own (it says SPRITE or SPY for the codeword
+      # OSPREY), and the Pi and OpenCode tests, which no part of
       # this hand-over touches. A test that cannot run says `skipped: …`
       # (on its own `test … ...` line, with --nocapture), which here is a
       # failure: a green run must have run.
@@ -165,7 +168,7 @@ jobs:
         run: |
           set +e
           cargo test -p cmux-e2e --test local_model -- --test-threads=1 --nocapture \
-            handoff_ a_codex_role_answers_a_message 2>&1 | tee "$RUNNER_TEMP/local-model.log"
+            handoff_ a_codex_role_answers_a_message a_codex_reads_working_during_its_turn 2>&1 | tee "$RUNNER_TEMP/local-model.log"
           status=${PIPESTATUS[0]}
           if grep -q 'skipped: ' "$RUNNER_TEMP/local-model.log"; then
             echo "::error::a test skipped instead of running"

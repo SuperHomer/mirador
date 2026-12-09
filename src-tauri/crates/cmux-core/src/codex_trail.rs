@@ -651,6 +651,15 @@ impl RolloutTail {
         }
     }
 
+    /// Whether a turn was open where following began and no line of it
+    /// has come since: running or dead, the rollout cannot tell yet. A
+    /// real Codex writes nothing between a turn's prompt and its answer,
+    /// so a turn found running says so only at its end; until then the
+    /// pane's screen says whether it works.
+    pub fn open_turn_unconfirmed(&self) -> bool {
+        self.open
+    }
+
     /// Whether a notify naming `turn` as ended is about the turn this
     /// tail last saw start: one naming an older turn comes late, after
     /// the next one started (a `codex queue` message runs at once), and
@@ -1329,12 +1338,14 @@ mod tests {
         append(&[started("C", "05"), said("C", "GAMMA", "06")]);
         let mut tail = RolloutTail::at_end(path.clone());
         assert_eq!(tail.events(), []);
+        assert!(tail.open_turn_unconfirmed(), "running or dead, the screen says");
         append(&[line("07", "response_item", r#"{"type":"message","role":"assistant"}"#), complete("C", "08")]);
         assert_eq!(
             tail.events(),
             [RolloutEvent::Running { turn: Some("C".into()) }, RolloutEvent::Ended { end: TurnEnd::Done, turn: Some("C".into()) }]
         );
         assert_eq!(tail.events(), []);
+        assert!(!tail.open_turn_unconfirmed());
 
         // Its Codex killed mid-turn: `codex resume` leaves the turn open,
         // and writes nothing for it, then the next turn. Never running.
@@ -1342,8 +1353,10 @@ mod tests {
         let mut tail = RolloutTail::at_end(path.clone());
         append(&[line("11", "event_msg", r#"{"type":"thread_settings_applied"}"#)]);
         assert_eq!(tail.events(), []);
+        assert!(tail.open_turn_unconfirmed());
         append(&[started("E", "12"), said("E", "EPSILON", "13")]);
         assert_eq!(tail.events(), [RolloutEvent::Started { prompt: "EPSILON".into(), turn: Some("E".into()) }]);
+        assert!(!tail.open_turn_unconfirmed(), "the next turn's start buries it");
 
         // Started, its prompt not yet written: the prompt still starts it
         // when it comes, so a message handed to it is delivered.
