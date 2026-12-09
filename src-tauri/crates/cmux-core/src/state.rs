@@ -79,6 +79,12 @@ pub struct PaneMeta {
     pub agent_harness: Option<cmux_protocol::Harness>,
     /// The pid of the agent process the poller saw on the pane's terminal.
     pub agent_pid: Option<u32>,
+    /// When that process began, at the latest, by the file system's clock:
+    /// what it wrote is no older. When Mirador started it (its
+    /// `agent_started_at`, typed at a start or a restore), else when the
+    /// poller first saw it, up to a tick late (one typed by hand). Not
+    /// persisted, as the pid.
+    pub agent_began_at: Option<std::time::SystemTime>,
     /// The Claude Code session's name, from its session file (what
     /// `claude agents` lists): one given with `--name` or `/rename`, or
     /// one Claude Code made up.
@@ -270,6 +276,7 @@ impl PaneMeta {
         self.agent_harness = None;
         self.agent_transcript = None;
         self.agent_pid = None;
+        self.agent_began_at = None;
         self.agent_name = None;
         self.agent_session_status = None;
         self.agent_model = None;
@@ -332,6 +339,11 @@ impl PaneMeta {
         // agrees. Only for a process not seen before: one the same process
         // reported since (a Pi's or an OpenCode's model change) is newer than its command line.
         let started = self.agent_pid != Some(run.pid);
+        if started {
+            let now = std::time::SystemTime::now();
+            let typed = self.agent_started_at.and_then(|t| now.checked_sub(t.elapsed()));
+            self.agent_began_at = Some(typed.unwrap_or(now));
+        }
         self.agent_live = true;
         self.agent_started_at = None;
         self.agent_pid = Some(run.pid);
@@ -1412,16 +1424,32 @@ mod tests {
         assert!(!m.observe_agent(None, true));
         assert!(!m.is_agent());
 
+        let before = std::time::SystemTime::now();
         assert!(m.observe_agent(Some(&running(Harness::Codex, "codex -m gpt-5-codex")), true));
         assert!(m.is_agent());
         assert_eq!(m.harness(), Some(Harness::Codex));
         assert_eq!(m.agent_model.as_deref(), Some("gpt-5-codex"));
-        // Seen again: nothing new.
+        // Typed by hand: it began by when it was first seen, what its
+        // rollout holds from before not its own.
+        let began = m.agent_began_at.expect("began");
+        assert!(began >= before);
+        // Seen again: nothing new, nor a later beginning.
         assert!(!m.observe_agent(Some(&running(Harness::Codex, "codex -m gpt-5-codex")), true));
+        assert_eq!(m.agent_began_at, Some(began));
         // Exited: forgotten.
         assert!(m.observe_agent(None, true));
         assert!(!m.is_agent());
-        assert_eq!(m.agent_model, None);
+        assert_eq!((m.agent_model.as_deref(), m.agent_began_at), (None, None));
+
+        // Started by Mirador some seconds before it is first seen: it began
+        // by its start, which its first turn, begun with its task, may
+        // have written before that sight.
+        let ago = std::time::Duration::from_secs(5);
+        m.agent_started_at = std::time::Instant::now().checked_sub(ago);
+        let before = std::time::SystemTime::now();
+        m.observe_agent(Some(&running(Harness::Codex, "codex")), true);
+        let began = m.agent_began_at.expect("began");
+        assert!(began <= before - ago && began > before - ago - std::time::Duration::from_secs(1), "{began:?} vs {before:?}");
     }
 
     #[test]

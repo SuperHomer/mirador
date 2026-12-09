@@ -517,6 +517,9 @@ pub struct RolloutTail {
     /// [`RolloutEvent::Running`] once a line of it is appended, since a
     /// Codex killed mid-turn leaves one open for good.
     open: bool,
+    /// The open turn is known to run ([`RolloutTail::running_if_written_since`]):
+    /// told as [`RolloutEvent::Running`] on the next read.
+    running: bool,
 }
 
 impl RolloutTail {
@@ -526,8 +529,10 @@ impl RolloutTail {
     /// a restored pane, or one first looked up mid-turn — or dead, its
     /// Codex killed mid-turn. `codex resume` does not close a dead one
     /// (0.173 writes nothing for it, then the next turn's `task_started`),
-    /// so it is told running only once a line of it is appended. That
-    /// takes reading the whole file, once per pane.
+    /// so it is told running only once a line of it is appended, or at
+    /// once if the file says when it was written
+    /// ([`RolloutTail::running_if_written_since`]). That takes reading the
+    /// whole file, once per pane.
     pub fn at_end(path: PathBuf) -> Self {
         let bytes = std::fs::read(&path).unwrap_or_default();
         let whole = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
@@ -554,7 +559,26 @@ impl RolloutTail {
     /// From the start of `path`: a session that began while its pane was
     /// followed, whose every turn is new work.
     pub fn from_start(path: PathBuf) -> Self {
-        Self { path, offset: 0, ended: HashSet::new(), started: HashSet::new(), current: None, open: false }
+        Self { path, offset: 0, ended: HashSet::new(), started: HashSet::new(), current: None, open: false, running: false }
+    }
+
+    /// Takes the open turn for a running one when the rollout was last
+    /// written at or after `since`, when its Codex process began.
+    /// A Codex writes nothing between a turn's prompt and its answer, so a
+    /// running turn found open gives no line to confirm it until its end;
+    /// but written since its process was there, it is that process's. A
+    /// dead turn was written by a Codex killed before this one started,
+    /// and `codex resume` writes nothing until the next turn (0.173: the
+    /// file's time stays that of the kill). Written before (a turn already
+    /// running when Mirador came back to a held Codex), or no `since`
+    /// (Windows, which sees no process), the open turn waits for a line of
+    /// it, as before.
+    pub fn running_if_written_since(mut self, since: Option<std::time::SystemTime>) -> Self {
+        let written = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+        if self.open && since.zip(written).is_some_and(|(since, written)| written >= since) {
+            (self.open, self.running) = (false, true);
+        }
+        self
     }
 
     /// The turns that ended in what was appended since the last read.
@@ -570,9 +594,20 @@ impl RolloutTail {
     }
 
     /// The turns that started or ended in what was appended since the last
-    /// read, in the order written. A file that shrank was rewritten: it is
-    /// followed from its new end.
+    /// read, in the order written, after an open turn taken for a running
+    /// one. A file that shrank was rewritten: it is followed from its new
+    /// end.
     pub fn events(&mut self) -> Vec<RolloutEvent> {
+        let mut events = Vec::new();
+        if std::mem::take(&mut self.running) {
+            events.push(RolloutEvent::Running { turn: self.current.clone() });
+        }
+        events.extend(self.appended());
+        events
+    }
+
+    /// [`RolloutTail::events`] in what was appended since the last read.
+    fn appended(&mut self) -> Vec<RolloutEvent> {
         let Ok(mut file) = std::fs::File::open(&self.path) else { return Vec::new() };
         let len = file.metadata().map_or(0, |m| m.len());
         if len <= self.offset {
@@ -1312,6 +1347,47 @@ mod tests {
         // `read` still tells only the ends.
         append(&[started("C", "07"), said("C", "GAMMA", "08"), complete("C", "09")]);
         assert_eq!(tail.read(), [TurnEnd::Done]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A turn found open, in the order a real Codex 0.173 writes its first
+    /// turn (its `task_started`, its prompt, then nothing until the answer),
+    /// is running if the rollout was written since its Codex started, and
+    /// told so at once. Written before, it is a dead turn's, left by a
+    /// Codex killed mid-turn: still told only on a line of it.
+    #[test]
+    fn an_open_turn_written_since_its_codex_started_is_running_at_once() {
+        let dir = std::env::temp_dir().join(format!("mira-tail-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout-1.jsonl");
+        let lines = [line("00", "session_meta", r#"{"id":"t"}"#), started("A", "01"), said("A", "ALPHA", "02")];
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let append = |text: String| {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            std::io::Write::write_all(&mut f, (text + "\n").as_bytes()).unwrap();
+        };
+        let written = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let hour = std::time::Duration::from_secs(3600);
+
+        // Written by the Codex running now.
+        let mut live = RolloutTail::at_end(path.clone()).running_if_written_since(Some(written - hour));
+        assert!(!live.open_turn_unconfirmed());
+        assert_eq!(live.events(), [RolloutEvent::Running { turn: Some("A".into()) }]);
+        assert_eq!(live.events(), [], "told once");
+
+        // Written before it started: the turn of a Codex killed mid-turn.
+        let mut dead = RolloutTail::at_end(path.clone()).running_if_written_since(Some(written + hour));
+        assert!(dead.open_turn_unconfirmed());
+        assert_eq!(dead.events(), []);
+        // No start known: as before, a line of it is waited for.
+        let mut unknown = RolloutTail::at_end(path.clone()).running_if_written_since(None);
+        assert!(unknown.open_turn_unconfirmed());
+
+        // It ends as any turn does; unconfirmed, the end confirms it.
+        append(complete("A", "03"));
+        assert_eq!(live.events(), [RolloutEvent::Ended { end: TurnEnd::Done, turn: Some("A".into()) }]);
+        assert_eq!(unknown.events(), [RolloutEvent::Running { turn: Some("A".into()) }, RolloutEvent::Ended { end: TurnEnd::Done, turn: Some("A".into()) }]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

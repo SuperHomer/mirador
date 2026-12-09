@@ -357,19 +357,22 @@ fn codex_turn_ends(
             }
         }
         use cmux_core::codex_trail::{follow_from_start, RolloutEvent, RolloutTail};
+        // An open turn written since this Codex began is its own, running.
+        let since = state.meta.lock().unwrap().get(pane).and_then(|m| m.agent_began_at);
         let mut tails = state.codex_tails.lock().unwrap();
         let before = tails.get(pane).map(|t| t.path.clone());
         if before.as_ref() != Some(&known.path) {
             let tail = if follow_from_start(before.as_deref(), &known.path) {
                 RolloutTail::from_start(known.path)
             } else {
-                RolloutTail::at_end(known.path)
+                RolloutTail::at_end(known.path).running_if_written_since(since)
             };
             // Which way a pane's status goes is decided here, unseen
-            // otherwise: the rollout's, or its screen's until the open turn
-            // goes on. Told once for each rollout, for a failed test's app log.
+            // otherwise: the rollout's, or its screen's until an open turn
+            // it cannot tell running goes on. Told once for each rollout,
+            // for a failed test's app log.
             eprintln!(
-                "mirador: following {pane}'s Codex rollout {}: a turn open: {}",
+                "mirador: following {pane}'s Codex rollout {}: a turn open, not known running: {}",
                 tail.path.display(),
                 tail.open_turn_unconfirmed()
             );

@@ -1242,5 +1242,8 @@ fn handoff_to_a_working_claude_code_is_not_called_stuck() {
     let (code, out, err) = sb.mira(Some(&first), &["agent", "send", &scout, "Reply with the word DELTA."]);
     let screen = sb.screen(&scout).unwrap_or_default();
     assert_eq!(code, 0, "{out}{err}\n{screen}");
+    // The first turn ends first, under its own bound: on a slow runner it
+    // alone can take most of REPLY.
+    wait_answer(&sb, "Claude Code's answer to the first", &scout, claude_conversations, "Count from 1 to 300");
     wait_answer(&sb, "Claude Code's answer to the second", &scout, claude_conversations, "word DELTA");
 }
