@@ -33,6 +33,10 @@ use serde_json::Value;
 /// A small model at work, thinking aloud first.
 const REPLY: Duration = Duration::from_secs(240);
 const LONG: Duration = Duration::from_secs(45);
+/// A fresh Codex's first turn of filler on the CI runner, which reads a
+/// prompt at about 70 tokens a second: Codex's system prompt and the
+/// filler come to some 12k tokens, none of them cached yet.
+const LONG_TURN: Duration = Duration::from_secs(480);
 
 /// The model the tests run, from `MIRA_E2E_MODEL`.
 fn model() -> PathBuf {
@@ -1180,7 +1184,7 @@ fn a_codex_reads_working_during_its_turn() {
 /// to read working, then idle, and for the turn ended in its rollout.
 fn working_then_idle(sb: &Sandbox, from: &str, coder: &str, word: &str) {
     let started = Instant::now();
-    send(sb, from, coder, &format!("Reply with the word {word}. Notes, to ignore: {}", "lorem ipsum dolor ".repeat(3000)));
+    send(sb, from, coder, &format!("Reply with the word {word}. Notes, to ignore: {}", "lorem ipsum dolor ".repeat(1500)));
     let status = |s: &str| (status_of(sb, coder) == Some(Value::from(s))).then_some(());
     // Not `wait_for`: run out, it says what the status was instead, and
     // what Codex showed then.
@@ -1193,7 +1197,7 @@ fn working_then_idle(sb: &Sandbox, from: &str, coder: &str, word: &str) {
         std::thread::sleep(Duration::from_millis(200));
     }
     let working = started.elapsed();
-    sb.wait_for(&format!("{word}: idle"), REPLY, || status("idle"));
+    sb.wait_for(&format!("{word}: idle"), LONG_TURN, || status("idle"));
     let ours = |t: &CodexTurn| t.prompts.iter().any(|p| p.contains(&format!("word {word}")));
     // Idle can come from the notify or the screen a moment before Codex
     // writes the turn's end.
