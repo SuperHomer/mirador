@@ -1449,7 +1449,14 @@ mod tests {
         let before = std::time::SystemTime::now();
         m.observe_agent(Some(&running(Harness::Codex, "codex")), true);
         let began = m.agent_began_at.expect("began");
-        assert!(began <= before - ago && began > before - ago - std::time::Duration::from_secs(1), "{began:?} vs {before:?}");
+        // Within a second of the start, either side: `began` is the system
+        // clock less an `Instant`'s elapsed time, and the two differ in
+        // resolution (a CI runner's clock is in µs), so it can land a hair
+        // after `before - ago`. A stamp from the first sight would be
+        // some five seconds later.
+        let start = before - ago;
+        let off = began.duration_since(start).or_else(|_| start.duration_since(began)).expect("ordered");
+        assert!(off < std::time::Duration::from_secs(1), "{began:?} vs {before:?}");
     }
 
     #[test]
