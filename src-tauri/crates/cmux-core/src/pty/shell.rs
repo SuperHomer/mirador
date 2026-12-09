@@ -508,6 +508,26 @@ fn quote_path_for(program: &str, path: &str) -> Result<String, String> {
              PowerShell, if started in the pane, would end the quoting there and run what follows"
         ));
     }
+    // And the other way round: fish started inside a PowerShell pane reads
+    // `\'` inside single quotes as an escaped quote, so in PowerShell's
+    // doubled `'C:\x\''$(calc)''.png'` the string goes on past the quote
+    // fish should have ended it on, and fish runs `$(calc)`. Refused on
+    // every quote PowerShell doubles, though fish escapes only `'`. A path
+    // ending in a backslash is the same case, the quote after it being the
+    // closing one: `'C:\'` is unterminated to fish, and the next path's
+    // quoting turns inside out. So a dropped drive root is refused too.
+    if Kind::of(program) == Kind::PowerShell
+        && (path.ends_with('\\')
+            || path
+                .chars()
+                .zip(path.chars().skip(1))
+                .any(|(a, b)| a == '\\' && (b == '\'' || CURLY_SINGLE_QUOTES.contains(&b))))
+    {
+        return Err(format!(
+            "{path}: a path holding a backslash before a single quote, or ending in one, is not typed: \
+             fish, if started in the pane, would read it as escaping the quote and run what follows"
+        ));
+    }
     Ok(quote_for_program(program, path))
 }
 
@@ -839,6 +859,28 @@ mod tests {
                 assert!(quote_path_for(shell, path).is_ok(), "{shell}: {path}");
             }
             assert!(quote_path(path, true).is_ok(), "remote: {path}");
+        }
+    }
+
+    /// fish reads `\'` inside single quotes as an escaped quote, and a
+    /// person may start fish inside a PowerShell pane: PowerShell's quoting
+    /// of a backslash before a quote, or at the end before the closing
+    /// one, is refused there, by name.
+    #[test]
+    fn powershell_refuses_a_backslash_before_a_single_quote() {
+        for q in ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'] {
+            let path = format!(r"C:\x\{q}$(calc){q}.png");
+            let err = quote_path_for(PWSH, &path).unwrap_err();
+            assert!(err.contains(&path), "{err}");
+        }
+        let err = quote_path_for(PWSH, r"C:\").unwrap_err();
+        assert!(err.contains(r"C:\"), "{err}");
+        assert_eq!(quote_path_for(BASH, r"C:\").unwrap(), r"'C:\'");
+        let path = r"C:\x\'$(calc)'.png";
+        assert_eq!(quote_path_for(BASH, path).unwrap(), r"'C:\x\'\''$(calc)'\''.png'");
+        assert_eq!(quote_path_for(FISH, path).unwrap(), r"'C:\\x\\\'$(calc)\'.png'");
+        for path in ["it's.png", r"C:\x\it's.png", r"C:\My Files\a b.png"] {
+            assert!(quote_path_for(PWSH, path).is_ok(), "{path}");
         }
     }
 
