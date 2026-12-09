@@ -3451,14 +3451,21 @@ fn own_job() -> Option<String> {
 /// a failure to read, parse or save is silent, and the user's command
 /// runs whatever happened. No socket, no network: one file write, to the
 /// snapshot of the account Claude Code runs on: the `CLAUDE_CONFIG_DIR` it
-/// runs us with, as its child.
+/// runs us with, as its child — and only when the session drawing is on
+/// the account that directory is signed in to now.
 fn claude_statusline(run: Option<&str>) -> ! {
     use std::io::Read;
     let mut input = Vec::new();
     let _ = std::io::stdin().read_to_end(&mut input);
     let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(std::path::PathBuf::from);
-    let snapshot = cmux_core::usage::claude_limits_path_for(config_dir.as_deref());
-    let _ = cmux_core::usage::save_claude_limits(&snapshot, &input, now_ms());
+    let dir = config_dir.as_deref();
+    let _ = cmux_core::usage::save_statusline_limits(
+        &cmux_core::usage::claude_limits_path_for(dir),
+        &cmux_core::usage::claude_json_for(dir),
+        &cmux_core::usage::claude_sessions_dir_for(dir),
+        &input,
+        now_ms(),
+    );
     std::process::exit(run.map_or(0, |command| run_statusline(command, &input)))
 }
 
@@ -3488,6 +3495,19 @@ fn claude_hook(event: &str) -> Result<(), String> {
     let tty = own_tty();
     let pane = own_pane();
     let job = own_job();
+
+    if event == "session-start" {
+        // Which account the session runs on, for its status line: a file
+        // of its own, as `claude_statusline` finds it.
+        let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(std::path::PathBuf::from);
+        let dir = config_dir.as_deref();
+        let _ = cmux_core::usage::tie_started_session(
+            &cmux_core::usage::claude_json_for(dir),
+            &cmux_core::usage::claude_sessions_dir_for(dir),
+            input.as_bytes(),
+            now_ms(),
+        );
+    }
 
     if let Some(session_id) = payload["session_id"].as_str() {
         let _ = send_request(Request::AgentSession {

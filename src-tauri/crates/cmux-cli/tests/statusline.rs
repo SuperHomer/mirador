@@ -28,6 +28,7 @@ fn statusline_in(home: &Path, config_dir: Option<&Path>, args: &[&str], input: &
         .arg("claude-statusline")
         .args(args)
         .env("HOME", home)
+        .env("USERPROFILE", home)
         .env("XDG_DATA_HOME", home.join("data"))
         .env("APPDATA", home.join("data"))
         .env("PATH", path_with_sh())
@@ -150,4 +151,86 @@ fn each_account_keeps_its_own_snapshot() {
     let names: Vec<String> = snapshots(&home).into_iter().map(|(n, _)| n).collect();
     assert_eq!(names.len(), 3);
     assert!(names.contains(&"claude-limits.json".to_string()));
+}
+
+/// A status line drawn by `session`, its five hours `used` per cent, its
+/// transcript under `home` as Claude Code names it.
+fn drawn_by(home: &Path, session: &str, used: u32) -> String {
+    let transcript = home.join(".claude").join("projects").join("-repo").join(format!("{session}.jsonl"));
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    std::fs::OpenOptions::new().create(true).append(true).open(&transcript).unwrap();
+    serde_json::json!({
+        "session_id": session,
+        "transcript_path": transcript,
+        "rate_limits": { "five_hour": { "used_percentage": used, "resets_at": 1795590902 } },
+    })
+    .to_string()
+}
+
+fn sign_in(home: &Path, user: &str) {
+    let json = format!(r#"{{"oauthAccount":{{"accountUuid":"{user}","organizationUuid":"org"}}}}"#);
+    std::fs::write(home.join(".claude.json"), json).unwrap();
+}
+
+#[test]
+fn a_session_left_on_the_old_account_does_not_overwrite_the_new_ones_limits() {
+    let home = temp_home("switch");
+    sign_in(&home, "a");
+    statusline(&home, &[], &drawn_by(&home, "s-old", 10));
+    let saved = || cmux_core::usage::read_claude_limits(&snapshot(&home).expect("a snapshot")).unwrap();
+    let first = saved();
+    assert_eq!((first.account.as_deref(), first.windows[0].used_percent), (Some("a/org"), 10.0));
+
+    // Another session runs /login to B; s-old goes on drawing A's.
+    sign_in(&home, "b");
+    statusline(&home, &[], &drawn_by(&home, "s-old", 90));
+    assert_eq!(saved(), first, "unchanged");
+    statusline(&home, &[], &drawn_by(&home, "s-new", 30));
+    let now = saved();
+    assert_eq!((now.account.as_deref(), now.windows[0].used_percent), (Some("b/org"), 30.0));
+}
+
+/// Runs the real `mira claude-hook <event>` with `input` on its stdin, as
+/// Claude Code runs it on the default account in `home`, with no app to
+/// reach: its exit code, once it is done.
+fn claude_hook(home: &Path, event: &str, input: &str) -> i32 {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mira"))
+        .args(["claude-hook", event])
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("MIRA_SOCKET")
+        .env_remove("MIRA_PANE")
+        .env_remove("CLAUDE_JOB_DIR")
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("APPDATA", home.join("data"))
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_RUNTIME_DIR", home.join("run"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    child.wait_with_output().unwrap().status.code().unwrap()
+}
+
+#[test]
+fn a_session_resumed_after_a_login_elsewhere_draws_the_new_accounts_limits() {
+    let home = temp_home("resume");
+    sign_in(&home, "a");
+    statusline(&home, &[], &drawn_by(&home, "s-old", 10));
+    let saved = || cmux_core::usage::read_claude_limits(&snapshot(&home).expect("a snapshot")).unwrap();
+    sign_in(&home, "b");
+    statusline(&home, &[], &drawn_by(&home, "s-old", 20));
+    assert_eq!(saved().windows[0].used_percent, 10.0, "refused while it runs on A");
+
+    let transcript = home.join(".claude").join("projects").join("-repo").join("s-old.jsonl");
+    let start = serde_json::json!({ "session_id": "s-old", "source": "resume", "transcript_path": transcript });
+    let began = std::time::Instant::now();
+    assert_eq!(claude_hook(&home, "session-start", &start.to_string()), 0, "no app is no error");
+    assert!(began.elapsed() < std::time::Duration::from_secs(5), "and no wait for one");
+    statusline(&home, &[], &drawn_by(&home, "s-old", 30));
+    let now = saved();
+    assert_eq!((now.account.as_deref(), now.windows[0].used_percent), (Some("b/org"), 30.0));
 }
