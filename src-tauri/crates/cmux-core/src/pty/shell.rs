@@ -453,7 +453,19 @@ pub fn quote_arg(arg: &str) -> String {
     let program = configured()
         .map(|(shell, _)| shell)
         .unwrap_or_else(platform_default);
-    quote_for(Kind::of(&program), arg)
+    quote_for_program(&program, arg)
+}
+
+/// `arg` as one word for `program`. fish is POSIX enough for
+/// [`Kind::Posix`] in everything but this: inside single quotes it reads
+/// `\'` and `\\` as escapes, so in POSIX's quoting a `\` before a `'`
+/// would end the string somewhere else and run what follows. fish's own
+/// way is those two escaped and nothing else.
+fn quote_for_program(program: &str, arg: &str) -> String {
+    if stem(program) == "fish" {
+        return format!("'{}'", arg.replace('\\', r"\\").replace('\'', r"\'"));
+    }
+    quote_for(Kind::of(program), arg)
 }
 
 /// `path` quoted to be typed into a pane, as a dropped or sent file's is,
@@ -482,7 +494,7 @@ fn quote_path_for(program: &str, path: &str) -> Result<String, String> {
             "{path}: the configured shell, cmd, cannot take a path holding % or ! as typed text"
         ));
     }
-    Ok(quote_for(Kind::of(program), path))
+    Ok(quote_for_program(program, path))
 }
 
 /// What a line typed into a pane's shell — the one [`interactive`] would
@@ -524,9 +536,8 @@ fn substitutes(program: &str) -> bool {
 pub(crate) fn quote_for(kind: Kind, arg: &str) -> String {
     match kind {
         // Inside single quotes nothing is special but the quote itself,
-        // which closes, is escaped bare, and reopens. fish reads `\'`
-        // outside quotes the same way; it does also unescape `\\` inside
-        // them, so there a doubled backslash arrives as one.
+        // which closes, is escaped bare, and reopens. Not fish's way: it
+        // reads escapes inside them (`quote_for_program`).
         Kind::Posix => format!("'{}'", arg.replace('\'', r"'\''")),
         // PowerShell's single-quoted strings are verbatim, but it ends one
         // on any of `'` ‘ ’ ‚ ‛, not on `'` alone: doubling only `'` let a
@@ -744,6 +755,7 @@ mod tests {
 
     const BASH: &str = "/bin/bash";
     const ZSH: &str = "/bin/zsh";
+    const FISH: &str = "/opt/homebrew/bin/fish";
     const PWSH: &str = r"C:\Program Files\PowerShell\7\pwsh.exe";
     const CMD: &str = r"C:\Windows\System32\cmd.exe";
 
@@ -751,7 +763,7 @@ mod tests {
     /// typed is one word the shell reads literally, never code it runs.
     #[test]
     fn a_path_is_quoted_as_one_literal_word() {
-        for shell in [BASH, ZSH, PWSH] {
+        for shell in [BASH, ZSH, FISH, PWSH] {
             for path in ["/tmp/report$(calc).png", "/tmp/a`calc`.png", "/tmp/a b.png"] {
                 assert_eq!(quote_path_for(shell, path).unwrap(), format!("'{path}'"), "{shell}");
             }
@@ -761,6 +773,17 @@ mod tests {
         }
         assert_eq!(quote_path_for(PWSH, "C:\\it\u{2019}s.png").unwrap(), "'C:\\it\u{2019}\u{2019}s.png'");
         assert_eq!(quote_path_for(CMD, r"C:\My Files\a b.png").unwrap(), r#""C:\My Files\a b.png""#);
+    }
+
+    /// fish reads `\'` and `\\` inside single quotes: POSIX's quoting of
+    /// `a\'; touch pwned; #` would end the string at `\'\''` and run
+    /// `touch`. Escaped fish's way, both stand for themselves.
+    #[test]
+    fn fish_escapes_its_quote_and_backslash_inside_single_quotes() {
+        assert_eq!(quote_for_program(FISH, r"a\'; touch pwned; #"), r"'a\\\'; touch pwned; #'");
+        assert_eq!(quote_for_program(FISH, r"C:\x\$(calc).png"), r"'C:\\x\\$(calc).png'");
+        assert_eq!(quote_for_program(FISH, "it's"), r"'it\'s'");
+        assert_eq!(quote_path_for(FISH, r"a\'; touch pwned; #").unwrap(), r"'a\\\'; touch pwned; #'");
     }
 
     /// cmd expands `%VAR%` and `!VAR!` even inside double quotes, with no
