@@ -2603,7 +2603,10 @@ pub fn start_places(
 /// a remote are not done and offering one would only fail after the
 /// choice (`reach_remote`). A mirador.json that does not parse lists no
 /// computers and says why, rather than blocking a start that does not
-/// need the file; the pane's remote is then named by its host.
+/// need the file; the pane's remote is then named by its host. The
+/// person's `defaultCwd` comes with every answer, Windows included, for
+/// Path to offer first on this computer when it is another folder than
+/// `here` ([`cmux_core::teams::default_folder`]).
 pub(crate) fn start_places_from(
     state: &AppState,
     pane_id: Option<String>,
@@ -2614,8 +2617,11 @@ pub(crate) fn start_places_from(
     // Where it runs here unless another folder is picked, as the start
     // reads it: offered whatever else is.
     let here = crate::teams::cwd_of(state, pane_id.as_deref());
+    // The person's own default, offered first: the active pane is often
+    // unrelated to the work about to start.
+    let default_dir = cmux_core::teams::default_folder(cmux_core::config::default_cwd(), here.as_deref());
     if cfg!(windows) {
-        return Ok(cmux_protocol::StartPlaces { here, ..Default::default() });
+        return Ok(cmux_protocol::StartPlaces { here, default_dir, ..Default::default() });
     }
     // The pane given, as the start will read it (`remote_of_source`):
     // never the focused one in its place.
@@ -2623,7 +2629,7 @@ pub(crate) fn start_places_from(
     let role = role.filter(|r| !r.trim().is_empty());
     if let (Some(role), Some(source)) = (role.as_deref(), source.as_deref()) {
         if joins_team(state, role, source, false) {
-            return Ok(cmux_protocol::StartPlaces { here, ..Default::default() });
+            return Ok(cmux_protocol::StartPlaces { here, default_dir, ..Default::default() });
         }
     }
     let catalog = || cmux_core::roles::catalog(crate::teams::cwd_of(state, source.as_deref()).as_deref().map(std::path::Path::new));
@@ -2641,7 +2647,8 @@ pub(crate) fn start_places_from(
         cmux_core::agents::refuse_plain_on_remote(cmux_core::agents::plain_harness(harness)?).err()
     };
     let pane_remote = source.and_then(|s| state.meta.lock().unwrap().get(&s).and_then(cmux_core::state::PaneMeta::start_remote));
-    Ok(cmux_core::teams::start_places(crate::settings::saved_config(), pane_remote, here, unavailable))
+    let places = cmux_core::teams::start_places(crate::settings::saved_config(), pane_remote, here, unavailable);
+    Ok(cmux_protocol::StartPlaces { default_dir, ..places })
 }
 
 /// The directories on the remote `place` stands for that complete what
