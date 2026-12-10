@@ -171,6 +171,16 @@ fn installed_mira_in(claude: &Path) -> Option<PathBuf> {
         .find(|exe| runnable(exe))
 }
 
+/// Whether a Claude Code session that starts under `config_dir` (its
+/// `CLAUDE_CONFIG_DIR`, None for `~/.claude`) read hooks this run had
+/// already brought up to date, `SessionEnd` included: `~/.claude`'s are
+/// repaired at launch, another directory's once it is in `repaired`.
+/// A directory first heard of at this start is repaired after Claude read
+/// its hooks, so this session's exit is not reported; the next one's is.
+pub fn hooks_were_ready(config_dir: Option<&str>, repaired: &std::collections::HashSet<String>) -> bool {
+    config_dir.is_none_or(|dir| repaired.contains(dir))
+}
+
 /// Brings Mirador's hooks in the Claude Code config directory `claude` —
 /// one a Claude ran under with `CLAUDE_CONFIG_DIR`, which reads its hooks
 /// from there — up to this version, as the app does `~/.claude`'s. Only
@@ -681,6 +691,23 @@ pub fn should_offer(status: &Status, answered: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A session that starts in a config directory this run has not yet
+    /// repaired read hooks without `SessionEnd`: its exit is not taken as
+    /// reported. Once the directory is repaired, the next start's is.
+    #[test]
+    fn a_session_starting_before_its_directorys_hooks_are_repaired_is_not_marked() {
+        let dir = std::env::temp_dir().join(".claude-miro").to_string_lossy().into_owned();
+        let mut repaired = std::collections::HashSet::new();
+        let mut m = crate::state::PaneMeta::default();
+        m.take_claude_session("claude-fg:s1".into(), hooks_were_ready(Some(&dir), &repaired));
+        assert!(!m.agent_ends_reported);
+        repaired.insert(dir.clone());
+        m.take_claude_session("claude-fg:s2".into(), hooks_were_ready(Some(&dir), &repaired));
+        assert!(m.agent_ends_reported);
+        // `~/.claude`'s are repaired at launch.
+        assert!(hooks_were_ready(None, &Default::default()));
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("mira-claude-{}-{name}", std::process::id()));

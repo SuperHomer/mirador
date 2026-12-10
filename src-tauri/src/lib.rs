@@ -357,6 +357,11 @@ pub fn run() {
     // directory a resume goes back to has `SessionEnd` before anything is
     // typed: without it, exiting that conversation is never reported. Not
     // a remote pane's, which is a path on the remote.
+    // `~/.claude`'s too, here rather than on a thread: a thread could
+    // still be at it when a restored pane's shell runs its resume, and that
+    // Claude would read hooks with no `SessionEnd`, though the session
+    // starting is taken to report its exit (`agent_ends_reported`).
+    commands::repair_claude_hooks();
     let repaired_claude_dirs: HashSet<String> =
         meta.values().filter_map(|m| m.local_config_dir().map(String::from)).collect();
     for dir in &repaired_claude_dirs {
@@ -526,8 +531,6 @@ pub fn run() {
             server::spawn(app.handle().clone());
             update::spawn_check_loop(app.handle().clone());
             whatsnew::announce_on_launch(app.handle().clone());
-            // Off the startup path: it reads (and may write) ~/.claude.
-            std::thread::spawn(commands::repair_claude_hooks);
             // Pastes are for the moment they are pasted in; a day later
             // they are clutter, and maybe private clutter.
             std::thread::spawn(|| {

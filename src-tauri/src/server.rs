@@ -446,6 +446,10 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
             let late = harness == cmux_protocol::Harness::Codex
                 && state.codex_tails.lock().unwrap().get(&pane).is_some_and(|t| !t.notify_is_current(turn_id.as_deref()));
             let status = status.filter(|_| !late);
+            // A start marks its session's exit as reported only if the hooks
+            // it read had `SessionEnd`: not those of a config directory first
+            // heard of now, which are repaired below, after Claude read them.
+            let marks = starts && cmux_core::claude_integration::hooks_were_ready(config_dir.as_deref(), &state.repaired_claude_dirs.lock().unwrap());
             let turn = {
                 let mut meta = state.meta.lock().unwrap();
                 if !hook_fits(harness, meta.get(&pane).and_then(|m| m.harness())) {
@@ -455,7 +459,7 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
                 let before = entry.status();
                 if let Some(record) = record {
                     if harness == cmux_protocol::Harness::Claude {
-                        entry.take_claude_session(record, starts);
+                        entry.take_claude_session(record, marks);
                     } else {
                         entry.agent_session = Some(record);
                     }
