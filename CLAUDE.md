@@ -190,6 +190,7 @@ leaves a shell in the background on `!bg <description>`, ended by
 `!bgdone`, and sends the after-compacting `session-start` on `!compact`.
 As either, it draws an input box when ready for a message (`❯ `, `› `),
 which a send waits for; `!menu` draws a numbered menu no hook reports;
+`!deaf` ignores Enter from then on, leaving what is typed in its box;
 and `E2E_WELCOME=1` starts it on a welcome screen with no input box. As
 `agy` it runs the handlers in the sandbox's `~/.gemini/config/hooks.json`
 through `sh`, as agy does, so a test exercises what `mira hooks setup`
@@ -284,6 +285,16 @@ right that is easy to get wrong:
 - **Antigravity** (`agy`) is not covered either: it speaks only Google's
   API (a custom model is a `gemini-api://` URL with `GEMINI_API_KEY`),
   which `llama-server` does not serve.
+
+CI runs the Codex and Claude Code hand-over cases (`handoff_…`) and the
+Codex role's answer: `.github/workflows/local-model.yml`, on pull
+requests that touch delivery, pinned to the harness versions they last
+passed on, and daily against npm's latest, which opens an issue when it
+fails. A bump is the `CODEX_VERSION` or `CLAUDE_CODE_VERSION` line at its
+top, after the tests pass on it here. Give the 0.8B model no tool to
+keep a turn busy: handed a `sleep`, Codex's model goes on calling
+`write_stdin` on sessions that never existed and the turn never ends.
+Filler to read makes a long turn instead.
 
 `tests/live.rs` stays on the real models. Its handoff needs a lead that
 runs `mira agent send` itself, and its draft tests check exact sums, and

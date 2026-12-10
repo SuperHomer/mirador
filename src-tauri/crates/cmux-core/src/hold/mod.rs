@@ -227,3 +227,118 @@ fn end_these(endpoints: &[PathBuf], patience: std::time::Duration) -> Vec<PathBu
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
+
+/// Windows: a holder that dies takes its pane's processes with it.
+///
+/// A holder that dies abruptly (killed, or the test process hosting one
+/// exiting with it still running) leaves its ConPTY host and the shell
+/// under it behind. A healthy host exits once its pipes break, and the
+/// shell with it; but some of WezTerm's OpenConsole hosts spin from the
+/// moment they start and never notice, each holding a core for good.
+/// Mirador cannot make those hosts behave; it can make sure nothing
+/// outlives a holder that died. So the holder's process goes into a job
+/// that kills every process in it once its last handle closes, which the
+/// kernel does when the process ends; its PTY host, its shell and what
+/// they start are created after, and inherit the job.
+///
+/// Only a holder that died: one that ends normally lifts the kill first,
+/// so what its shell left running (a `Start-Process` server) outlives it,
+/// as before. A process that asks to break away from the job may, as a
+/// holder started from a pane does ([`spawn_detached`]).
+///
+/// All of it is best effort: a call that fails is said on stderr, as
+/// `pty::conpty` does (only a run from a console shows it, a holder's
+/// stderr being null), and the holder goes on. Without a job, or with the
+/// kill not set, it runs as it did before there was one.
+#[cfg(windows)]
+mod job {
+    use std::sync::{Mutex, OnceLock};
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    /// Holders running in this process: one in `mira __hold`, any number in
+    /// the tests, which run them in threads.
+    static RUNNING: Mutex<usize> = Mutex::new(0);
+
+    /// From now until [`disarm`], this process dying ends every process it
+    /// starts. Call before the PTY is opened, so its host is in the job.
+    pub fn arm() {
+        let Some(job) = job() else { return };
+        let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        if *running == 0 {
+            kill_on_close(job, true);
+        }
+        *running += 1;
+    }
+
+    /// A holder ended normally: once none is running here, this process
+    /// ending kills nothing.
+    pub fn disarm() {
+        let Some(job) = job() else { return };
+        let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        *running = running.saturating_sub(1);
+        if *running == 0 {
+            kill_on_close(job, false);
+        }
+    }
+
+    /// This process's job, made and joined once. Its handle is never
+    /// closed: the kernel closes it when the process ends, which is the
+    /// point. None when it cannot be had, say an outer job that allows no
+    /// nesting: the holder then runs as it did without one.
+    fn job() -> Option<isize> {
+        static JOB: OnceLock<Option<isize>> = OnceLock::new();
+        *JOB.get_or_init(|| {
+            // SAFETY: plain calls on handles this function owns; the job is
+            // closed again only when joining it failed.
+            unsafe {
+                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if job.is_null() {
+                    let e = std::io::Error::last_os_error();
+                    eprintln!("mirador: no job for this holder, so its pane's processes can outlive it: {e}");
+                    return None;
+                }
+                if AssignProcessToJobObject(job, GetCurrentProcess()) == 0 {
+                    let e = std::io::Error::last_os_error();
+                    CloseHandle(job);
+                    eprintln!("mirador: this holder could not join its job, so its pane's processes can outlive it: {e}");
+                    return None;
+                }
+                Some(job as isize)
+            }
+        })
+    }
+
+    /// Sets the kill on close, or lifts it. Should the call fail, the job
+    /// keeps the limit it had. A failed arm leaves the kill off, as before
+    /// there was a job: a holder that dies can leave its processes behind.
+    /// A failed disarm leaves it on: this process ending, even normally,
+    /// then ends what its shell left running. Either is said on stderr.
+    fn kill_on_close(job: isize, kill: bool) {
+        // SAFETY: a zeroed struct is a valid "no limits"; the call reads it.
+        let set = unsafe {
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            limits.BasicLimitInformation.LimitFlags =
+                JOB_OBJECT_LIMIT_BREAKAWAY_OK | if kill { JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE } else { 0 };
+            SetInformationJobObject(
+                job as HANDLE,
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if set == 0 {
+            let e = std::io::Error::last_os_error();
+            if kill {
+                eprintln!("mirador: could not set this holder's job to end its pane's processes with it: {e}");
+            } else {
+                eprintln!("mirador: could not lift this holder's job's kill, so what its shell left running ends with it: {e}");
+            }
+        }
+    }
+}

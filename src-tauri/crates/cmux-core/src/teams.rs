@@ -572,7 +572,28 @@ pub fn start_places(
             None => remote = Some(place(crate::ssh::display_host(&host), &host, dir)),
         }
     }
-    cmux_protocol::StartPlaces { here, computers, pane_remote: remote, unavailable, config_problem }
+    cmux_protocol::StartPlaces { here, computers, pane_remote: remote, unavailable, config_problem, ..Default::default() }
+}
+
+/// The person's `defaultCwd` folder (`default`), offered first in a
+/// start's Path step: when `start_folder` would take it, so that choosing
+/// it starts, and it is not `here`, the directory the start runs in
+/// anyway, which Path offers as "Current path".
+pub fn default_folder(default: Option<String>, here: Option<&str>) -> Option<String> {
+    default.filter(|d| start_folder(d).is_ok() && !here.is_some_and(|h| same_dir(d, h, cfg!(windows))))
+}
+
+/// Whether `a` and `b` name the same folder, a trailing separator aside,
+/// and on Windows (`windows`) whatever their case. A parameter, so both
+/// are tested everywhere.
+fn same_dir(a: &str, b: &str, windows: bool) -> bool {
+    let trim = |p: &str| p.trim_end_matches(|c| c == '/' || (windows && c == '\\')).to_string();
+    let (a, b) = (trim(a), trim(b));
+    if windows {
+        a.to_lowercase() == b.to_lowercase()
+    } else {
+        a == b
+    }
 }
 
 /// Whether a notification from `pane` reaches the person, in a tab running
@@ -727,6 +748,40 @@ mod tests {
         assert_eq!(p.computers, []);
         assert_eq!(p.config_problem.as_deref(), Some("mirador.json: expected value"));
         assert_eq!(p.pane_remote, Some(at("lab", "lab", "/srv")));
+    }
+
+    /// The default folder is offered when it is configured, there, and
+    /// another folder than the one the start runs in anyway, however
+    /// that one is written.
+    #[test]
+    fn the_default_folder_is_offered_only_when_it_is_another_folder_that_is_there() {
+        let base = std::env::temp_dir().join(format!("mira-default-folder-{}", std::process::id()));
+        let (default, pane) = (base.join("default"), base.join("pane"));
+        std::fs::create_dir_all(&default).unwrap();
+        std::fs::create_dir_all(&pane).unwrap();
+        let (d, p) = (default.to_str().unwrap().to_string(), pane.to_str().unwrap().to_string());
+        assert_eq!(default_folder(Some(d.clone()), Some(&p)), Some(d.clone()));
+        // Not configured, not there, or relative: `start_folder` would
+        // refuse it, though "." is a folder wherever the app runs.
+        assert_eq!(default_folder(None, Some(&p)), None);
+        assert_eq!(default_folder(Some(base.join("gone").to_str().unwrap().into()), Some(&p)), None);
+        assert_eq!(default_folder(Some(".".into()), Some(&p)), None);
+        // The pane's own folder: "Current path" is it already.
+        assert_eq!(default_folder(Some(d.clone()), Some(&d)), None);
+        assert_eq!(default_folder(Some(d.clone()), Some(&format!("{d}{}", std::path::MAIN_SEPARATOR))), None);
+        if cfg!(windows) {
+            assert_eq!(default_folder(Some(d.clone()), Some(&d.to_uppercase())), None);
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn the_same_folder_is_told_by_its_case_only_on_windows() {
+        assert!(same_dir(r"C:\Work\App", r"c:\work\app\", true));
+        assert!(same_dir("C:/Work/App/", "C:/Work/App", true));
+        assert!(!same_dir(r"C:\Work\App", r"C:\Work\Apps", true));
+        assert!(same_dir("/home/me/app/", "/home/me/app", false));
+        assert!(!same_dir("/home/me/App", "/home/me/app", false));
     }
 
     #[test]

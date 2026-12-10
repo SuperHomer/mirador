@@ -8,6 +8,10 @@ and A2A were read from their docs only. Windows and ssh remotes were not
 tried. No product code changed for this issue, so there is no interim
 fix and no `tests/live.rs` case.
 
+**Codex follow-up: built in #356** (2026-12-08). A running Codex with a
+thread gets messages through `codex queue`, local or remote; see
+*Follow-up issue* below for what was built and where it differs.
+
 ## The problem
 
 `mira agent send` hands a message to an agent by typing it into the
@@ -127,9 +131,12 @@ joins the running turn. What it does not cover:
 - **Experimental API.** The `thread/queue/*` methods are experimental and
   may change. The `queue` subcommand is not marked so, but sits on them. If
   Mirador detects a failure (a non-zero exit, a missing subcommand on an
-  older Codex), it can fall back to typing. **Not tested:** which Codex
-  version added `codex queue`. GitHub's releases API timed out when
-  checked.
+  older Codex), it can fall back to typing. The first version with it
+  is **0.149.0** (#356): openai/codex#39092 ("Add a command to queue
+  messages for existing sessions", merged 2026-08-17) is in rust-v0.149.0
+  and not in rust-v0.148.0, and installed from npm, 0.149.0 answers `codex
+  queue --help` while 0.148.0 refuses `--thread` (`unexpected argument`,
+  exit 2), which Mirador reads as "no queue" and types.
 - **The right `CODEX_HOME`.** The queue lives in `$CODEX_HOME`, so `codex
   queue` has to run with the pane's `CODEX_HOME`. That is not
   necessarily the app's, since a `.zshrc` can set it. A wrong one fails
@@ -141,8 +148,15 @@ joins the running turn. What it does not cover:
   the restored agent then acts on its own, which today's in-memory
   queue never does (it dies with the app). Mirador should only queue to
   a running Codex.
-- **Interrupt.** **Not tested:** what Esc does to messages queued during
-  the turn it interrupts.
+- **Interrupt.** Probed in #356 (codex 0.173.0, the local model): Esc
+  ends the turn (`turn_aborted`, "interrupted"), and a message queued
+  during it stays in `queue_1.sqlite`, unrun. Waiting (60 s, and 300 s)
+  releases nothing, nor does queueing a second one (both wait, in
+  order). The person's next prompt runs first, as a turn of its own, and
+  the queued message runs right after it as another, once. The TUI shows
+  nothing pending meanwhile. Codex 0.165.0's notes say why: "Prevented
+  queued agent messages from restarting work after an interrupt"
+  (openai/codex#56330).
 - **An approval prompt mid-turn.** **Not tested** directly. Going by the
   mid-turn case, the message should wait for the turn to end.
 - **Notify order.** Turns ending within the same second can have their
@@ -573,6 +587,40 @@ an OpenCode experiment. Pi stays on typing.
 > after it, not inside it; a draft in the box is still there afterwards.
 > Where possible, show it failing against today's typing path first (the
 > draft and mid-turn cases).
+
+**Built in #356**, as planned except where noted:
+
+- `send` and the queue's deliverer hand a message to a running Codex with
+  a recorded thread through `codex queue`, with the Codex process's
+  `CODEX_HOME` and PATH, killed after 5 s; a remote pane's over ssh,
+  under the login shell's environment there (its Codex's process is not
+  seen from here). Every fallback above types as before, and so does
+  `--now`, which asks for a steer.
+- The count is kept until the turn carrying the message starts, read
+  from the rollout. **Differs:** the rollout's turn start is not seen for
+  a remote Codex, so the notify's `input-messages` at the turn's end is
+  a second report of it, which also catches a start missed here.
+- `send --wait` waits for the end of the turn carrying the message.
+  **Differs:** matched by Codex's turn id once its start is seen, else by
+  the exact text, one message an input, with ended turns remembered so a
+  start read late or an end told twice takes nothing, not by the
+  notify's content alone. A `mira` older than the notify's inputs (on a
+  remote kept across an app update) gets the oldest handed message.
+- **Added:** a typed message, Codex's fallbacks included, is checked
+  after its Enter and fails the send ("typed but not submitted") when it
+  is still in the box, with the pane's attention ring; the next messages
+  wait behind it.
+- Tests: the `handoff_` cases of `local_model.rs` on the real Codex
+  0.173.0 and Claude Code 2.1.339, which CI runs (`local-model.yml`) on
+  pull requests and daily against their latest releases. The typing path
+  fails the draft case (the message waits behind the draft for good); the
+  mid-turn case passes there too, by its screen-read hold.
+- Esc: as under *Interrupt* above. Left as it is: nothing is lost or run
+  twice, and the count and `--wait` say the message is still waiting.
+- **Still unverified:** Windows (where Mirador sees no process, so it
+  never hands over and always types), and a real ssh remote: the remote
+  script is tested under a local `sh`, not over ssh against a remote
+  Codex.
 
 The Claude Code inbox (record the socket at `SessionStart`, post between
 turns) gets an issue of its own.
