@@ -984,18 +984,19 @@ pub fn hook_record(harness: Harness, id: &str, job: Option<&str>) -> Option<Stri
 }
 
 /// Whether a hook's session `id` may become its pane's record. Any
-/// harness's may, but a Codex's only once Codex has saved its thread, a
-/// rollout under `codex_sessions` ([`crate::codex_trail::thread_saved`]):
-/// a `notify` also comes for threads Codex never saves, and a pane that
-/// recorded one came back typing a `codex resume` Codex answered with "No
-/// saved session found". Without a `sessions` to look in, none may. A
-/// thread that may not leaves the pane's record as it was.
+/// harness's may, and a Codex's too unless the Codex home it can be
+/// looked for in, `codex_home`, is known to lack it
+/// ([`crate::codex_trail::thread_gone`]): a `notify` also comes for
+/// threads Codex never saves, and a pane that recorded one came back
+/// typing a `codex resume` Codex answered with "No saved session found".
+/// A thread that may not leaves the pane's record as it was.
 ///
-/// So a notify that comes before Codex has written the thread's rollout
-/// records nothing, and a session that had only that one turn is never
-/// recorded.
-pub fn records_session(harness: Harness, id: &str, codex_sessions: Option<&std::path::Path>) -> bool {
-    harness != Harness::Codex || codex_sessions.is_some_and(|sessions| crate::codex_trail::thread_saved(sessions, id))
+/// Only a known absence refuses. A home with no `sessions` may not be the
+/// one the pane's Codex uses, and `None` — no home here to look in, the
+/// pane's Codex running on a remote, whose rollouts are on the remote —
+/// tells nothing either: both record, as every thread did before.
+pub fn records_session(harness: Harness, id: &str, codex_home: Option<&std::path::Path>) -> bool {
+    harness != Harness::Codex || codex_home.is_none_or(|home| !crate::codex_trail::thread_gone(home, id))
 }
 
 /// Whether a hook of `harness` may write into a pane running `running`.
@@ -1414,29 +1415,38 @@ mod tests {
         assert_eq!(harness("pip install aider"), None);
     }
 
-    /// A Codex notify's thread becomes the pane's record only once Codex
-    /// has saved it; a thread it never saved leaves the record as it was
-    /// (the socket replaces a record only with one this allows). Other
+    /// A Codex notify's thread becomes the pane's record unless the Codex
+    /// home it would be saved in has no rollout of it; a thread it never
+    /// saved leaves the record as it was (the socket replaces a record only
+    /// with one this allows). With no home to look in (a remote pane) or a
+    /// home with no `sessions`, nothing is known, and it is recorded. Other
     /// harnesses' sessions are recorded as before, with nothing looked up.
     #[test]
-    fn a_codex_thread_is_recorded_only_once_saved() {
-        let sessions = std::env::temp_dir().join(format!("mira-records-{}", std::process::id())).join("sessions");
-        let _ = std::fs::remove_dir_all(sessions.parent().unwrap());
+    fn a_codex_thread_is_recorded_unless_known_unsaved() {
+        let root = std::env::temp_dir().join(format!("mira-records-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("codex");
         let saved = "01a230aa-2cc5-7ce1-8596-f1d59df7d66c";
+        let resaved = "01a23111-0000-7000-8000-000000000001";
         let unsaved = "01a2320b-55dc-7813-8ab9-8e9653bade75";
-        let day = sessions.join("2026/12/01");
+        let day = home.join("sessions/2026/12/01");
         std::fs::create_dir_all(&day).unwrap();
         std::fs::write(day.join(format!("rollout-2026-12-01T09-13-08-{saved}.jsonl")), "").unwrap();
+        std::fs::write(day.join(format!("rollout-2026-12-01T10-00-00-{resaved}_01a23122-0000-7000-8000-000000000002.jsonl")), "").unwrap();
 
-        assert!(records_session(Harness::Codex, saved, Some(&sessions)));
-        assert!(!records_session(Harness::Codex, unsaved, Some(&sessions)));
-        assert!(!records_session(Harness::Codex, saved, None), "nowhere to look: not recorded");
+        assert!(records_session(Harness::Codex, saved, Some(&home)));
+        assert!(records_session(Harness::Codex, resaved, Some(&home)), "one of several rollouts of a thread");
+        assert!(!records_session(Harness::Codex, unsaved, Some(&home)));
+        assert!(records_session(Harness::Codex, unsaved, None), "on a remote: nothing to look in here");
+        let bare = root.join("bare");
+        std::fs::create_dir_all(&bare).unwrap();
+        assert!(records_session(Harness::Codex, unsaved, Some(&bare)), "no sessions: maybe not its home");
 
         // What the pane keeps, as the socket applies it: an unsaved
         // thread's report leaves the saved one; a saved one replaces it.
         let mut record = Some(format!("codex:{saved}"));
-        for (id, expected) in [(unsaved, saved), (saved, saved)] {
-            let report = hook_record(Harness::Codex, id, None).filter(|_| records_session(Harness::Codex, id, Some(&sessions)));
+        for (id, expected) in [(unsaved, saved), (resaved, resaved)] {
+            let report = hook_record(Harness::Codex, id, None).filter(|_| records_session(Harness::Codex, id, Some(&home)));
             if report.is_some() {
                 record = report;
             }
@@ -1444,9 +1454,10 @@ mod tests {
         }
 
         for harness in [Harness::Claude, Harness::Pi, Harness::OpenCode] {
+            assert!(records_session(harness, "abc-1", Some(&home)), "{harness:?}");
             assert!(records_session(harness, "abc-1", None), "{harness:?}");
         }
-        let _ = std::fs::remove_dir_all(sessions.parent().unwrap());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A rollout Codex names after its thread and one of several rollouts
