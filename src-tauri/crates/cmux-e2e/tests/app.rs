@@ -192,11 +192,16 @@ fn a_role_pane_comes_back_resumed_with_its_model_and_limits() {
     assert_eq!(cmux_e2e::flag(&args, "--append-system-prompt-file"), None, "{args:?}");
 }
 
+/// The session file, once there is one.
+fn session_file(sb: &Sandbox) -> Option<String> {
+    ["Library/Application Support/Mirador", ".local/share/mirador"]
+        .iter()
+        .find_map(|d| std::fs::read_to_string(sb.home.join(d).join("session.json")).ok())
+}
+
 /// The Codex thread the session file holds for a pane, once it is saved.
 fn saved_codex_thread(sb: &Sandbox) -> Option<String> {
-    let file = ["Library/Application Support/Mirador", ".local/share/mirador"]
-        .iter()
-        .find_map(|d| std::fs::read_to_string(sb.home.join(d).join("session.json")).ok())?;
+    let file = session_file(sb)?;
     let at = file.find("\"codex:")? + "\"codex:".len();
     Some(file[at..at + 36].to_string())
 }
@@ -206,7 +211,9 @@ fn saved_codex_thread(sb: &Sandbox) -> Option<String> {
 /// records its thread after a turn. It also reports the turn's end, as
 /// Claude Code's `stop` hook does: the pane idle, and its notification.
 /// The person's own notify, from their Codex config, still runs, with the
-/// same JSON.
+/// same JSON. Its first turn's thread is recorded: the one-turn session,
+/// saved before its notify. A notify of a thread Codex never saved leaves
+/// the record alone.
 #[test]
 fn a_codex_reports_its_turn_through_notify_and_keeps_the_persons_own() {
     e2e!();
@@ -260,6 +267,31 @@ fn a_codex_reports_its_turn_through_notify_and_keeps_the_persons_own() {
     let (code, _, err) = sb.mira(Some(&first), &["agent", "send", &pane, "--wait", "--timeout", "20", "again"]);
     assert_eq!(code, 0, "the second turn's end: {err}");
 
+    // A thread Codex never saved, under a home whose `sessions` it knows:
+    // the pane keeps its own. A tab opened after it is in the session
+    // file only from a save made after the report.
+    let unsaved = format!("{:08x}-0000-4000-8000-{:012x}", started["pid"].as_u64().unwrap(), 99);
+    sb.call(Request::AgentSession {
+        pane_id: Some(pane.clone()),
+        tty: None,
+        agent: "codex".into(),
+        session_id: Some(unsaved.clone()),
+        job: None,
+        event: Some("stop".into()),
+        source: None,
+        transcript_path: None,
+        notification_type: None,
+        message: None,
+        model: None,
+        context_tokens: None,
+        context_window: None,
+        input_messages: Vec::new(),
+        turn_id: None,
+    });
+    let tab = sb.call(Request::NewTab { command: None })["tabId"].as_str().unwrap().to_string();
+    sb.wait_for("a save after the report", LONG, || session_file(&sb).filter(|f| f.contains(&tab)));
+    assert_eq!(saved_codex_thread(&sb), Some(thread.clone()), "an unsaved thread is not recorded");
+
     // A Codex's report never lands in a pane that runs none: its record
     // there would type `codex resume` into a shell on the next launch.
     let refused = sb.request(Request::AgentSession {
@@ -285,6 +317,35 @@ fn a_codex_reports_its_turn_through_notify_and_keeps_the_persons_own() {
     let theirs = sb.wait_for("the person's own notify", LONG, || std::fs::read_to_string(&marker).ok().filter(|t| !t.is_empty()));
     let payload: Value = serde_json::from_str(&theirs).unwrap();
     assert_eq!((payload["type"].as_str(), payload["thread-id"].as_str()), (Some("agent-turn-complete"), Some(thread.as_str())));
+}
+
+/// A Codex whose `CODEX_HOME` only its shell's `.zshrc` sets — the app,
+/// opened from the Finder, never sees it — has its thread recorded: its
+/// home is read from its own process, not taken to be the app's
+/// `~/.codex`, whose `sessions` has no rollout of it.
+#[test]
+fn a_codex_thread_is_recorded_from_the_codex_home_its_shell_sets() {
+    e2e!();
+    let mut sb = Sandbox::new("codexhome");
+    sb.set_env("E2E_CODEX_NO_ROLLOUT", "1");
+    let theirs = sb.root.join("codex-home");
+    std::fs::write(sb.home.join(".zshrc"), format!("export CODEX_HOME='{}'\n", theirs.display())).unwrap();
+    std::fs::create_dir_all(sb.home.join(".codex/sessions")).unwrap();
+    sb.launch();
+    let first = sb.first_pane();
+    let (code, out, err) = sb.mira(Some(&first), &["agent", "new", "--harness", "codex"]);
+    assert_eq!(code, 0, "{err}");
+    let pane = out.trim().to_string();
+    let started = sb.wait_for("the codex to start", LONG, || sb.events("start", &pane).into_iter().next());
+    let thread = format!("{:08x}-0000-4000-8000-{:012x}", started["pid"].as_u64().unwrap(), 1);
+
+    // A send waits for the poller to have seen the Codex's process, so
+    // its notify finds the pid the home is read from.
+    let (code, _, err) = sb.mira(Some(&first), &["agent", "send", &pane, "--wait", "--timeout", "20", "hello"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(files_under(&theirs.join("sessions")).iter().any(|f| f.to_string_lossy().contains(&thread)), "saved in its own home");
+    let saved = sb.wait_for("the thread in the session file", LONG, || saved_codex_thread(&sb));
+    assert_eq!(saved, thread);
 }
 
 /// A Codex at work shows as working, read from the rollout it holds open
