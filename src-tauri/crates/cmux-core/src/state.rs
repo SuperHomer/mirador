@@ -38,6 +38,20 @@ pub struct PaneMeta {
     /// hooks), "codex:<thread>" for a Codex (from the rollout it holds
     /// open, found by the poller).
     pub agent_session: Option<String>,
+    /// The `CLAUDE_CONFIG_DIR` a Claude Code session ran under, as its
+    /// hooks report it with `agent_session`: where that session is kept,
+    /// so its resume sets it again. None for the default `~/.claude`.
+    pub agent_config_dir: Option<String>,
+    /// True when `agent_session` is a Claude Code session whose exit is
+    /// taken to be reported: its `SessionStart` hook came to this app,
+    /// which sets up the `SessionEnd` hook. Not proof: a Claude that
+    /// outlived an update in its holder read its hooks before there was a
+    /// `SessionEnd`, and a `/clear`, `/compact` or `/resume` in it still
+    /// marks it — it then comes back by itself once, and runs under the
+    /// hook from then on. A session recorded before Mirador heard
+    /// `SessionEnd` may have exited long ago, unseen where no process
+    /// table shows it (Windows), so it is not resumed by itself there.
+    pub agent_ends_reported: bool,
     /// True once the poller has seen that session's process in the pane
     /// this run. When it then disappears the session was exited, and is
     /// forgotten so a restart does not bring back a conversation you left.
@@ -274,6 +288,8 @@ impl PaneMeta {
         self.agent_live = false;
         self.agent_started_at = None;
         self.agent_session = None;
+        self.agent_config_dir = None;
+        self.agent_ends_reported = false;
         self.agent_role = None;
         self.agent_settings = None;
         self.agent_prompt = None;
@@ -295,6 +311,44 @@ impl PaneMeta {
         self.agent_session_started_ms = None;
         self.agent_since_ms = None;
         self.agent_needs_you_ms = None;
+    }
+
+    /// Takes the session a Claude Code hook reported, `record` (as
+    /// `agents::session_record` writes it), with whether the hook was its
+    /// `SessionStart`. A session that starts is one whose end will be
+    /// reported ([`Self::agent_ends_reported`]); any other hook naming a
+    /// new session says nothing of it, and the mark belongs to the record
+    /// it came with.
+    pub fn take_claude_session(&mut self, record: String, starts: bool) {
+        if starts {
+            self.agent_ends_reported = true;
+        } else if self.agent_session.as_deref() != Some(record.as_str()) {
+            self.agent_ends_reported = false;
+        }
+        self.agent_session = Some(record);
+    }
+
+    /// Takes a SessionEnd hook's report that the session `record` (as
+    /// `agents::session_record` writes it) ended for `reason`, and says
+    /// whether that forgot the agent, as the poller forgets one it sees go.
+    /// Only when Claude exited ([`crate::agents::session_end_exits`]), and
+    /// from the session the pane has: on `/clear` or `/resume` it goes on
+    /// in another, and with no reason — an older `mira`, which reports
+    /// every end — it may have. Another session is newer, its hook first
+    /// to arrive; none leaves nothing to forget.
+    pub fn end_session(&mut self, record: &str, reason: Option<&str>) -> bool {
+        if !crate::agents::session_end_exits(reason) || self.agent_session.as_deref() != Some(record) {
+            return false;
+        }
+        self.clear_agent();
+        true
+    }
+
+    /// The Claude Code config directory whose hooks this computer may
+    /// repair for the pane: its `agent_config_dir`, unless the pane is
+    /// remote, where that is a path on the other computer.
+    pub fn local_config_dir(&self) -> Option<&str> {
+        self.agent_config_dir.as_deref().filter(|_| self.remote_host.is_none())
     }
 
     /// Applies what the process table shows on the pane's terminal now —
@@ -1756,11 +1810,83 @@ mod tests {
         assert_eq!(seen.harness(), Some(Harness::Codex));
     }
 
+    /// Claude exiting forgets its session, and everything that made the
+    /// pane its agent — only an exit, and only from the session the pane
+    /// has: a newer one's hook may have come first.
+    #[test]
+    fn an_ended_session_is_forgotten_only_if_claude_exited_from_the_panes() {
+        let agent = || PaneMeta {
+            agent_session: Some("claude-fg:s2".into()),
+            agent_config_dir: Some("/home/me/.claude-miro".into()),
+            agent_role: Some("reviewer".into()),
+            agent_settings: Some("/data/prompts/reviewer-1.settings.json".into()),
+            agent_status: Some(cmux_protocol::AgentStatus::Idle),
+            ..Default::default()
+        };
+        let mut m = agent();
+        assert!(m.end_session("claude-fg:s2", Some("prompt_input_exit")));
+        assert!(!m.is_agent());
+        assert_eq!(m.status(), None);
+        assert_eq!((m.agent_session, m.agent_config_dir, m.agent_role, m.agent_settings), (None, None, None, None));
+
+        // Going on in another session, or an older `mira` that does not
+        // say why: the record stays, role and all.
+        for reason in [Some("clear"), Some("resume"), None] {
+            let mut m = agent();
+            assert!(!m.end_session("claude-fg:s2", reason), "{reason:?}");
+            assert_eq!(m.agent_session.as_deref(), Some("claude-fg:s2"), "{reason:?}");
+            assert_eq!(m.agent_role.as_deref(), Some("reviewer"), "{reason:?}");
+        }
+
+        let mut m = agent();
+        assert!(!m.end_session("claude-fg:s1", Some("prompt_input_exit")), "an older session's end");
+        assert_eq!(m.agent_session.as_deref(), Some("claude-fg:s2"));
+        assert_eq!(m.agent_role.as_deref(), Some("reviewer"));
+
+        let mut shell = PaneMeta { cwd: Some("/tmp".into()), ..Default::default() };
+        assert!(!shell.end_session("claude-fg:s2", Some("prompt_input_exit")));
+        assert_eq!(shell.cwd.as_deref(), Some("/tmp"));
+    }
+
+    /// A Claude Code session's exit is known to be reported once its
+    /// `SessionStart` came here; another hook naming a new session carries
+    /// no such news, and the mark goes with the session it came with.
+    #[test]
+    fn a_claude_session_is_marked_as_reporting_its_exit_by_its_start() {
+        let mut m = PaneMeta::default();
+        m.take_claude_session("claude-fg:s1".into(), false);
+        assert!(!m.agent_ends_reported, "first heard of mid-session");
+        m.take_claude_session("claude-fg:s1".into(), true);
+        assert!(m.agent_ends_reported);
+        m.take_claude_session("claude-fg:s1".into(), false);
+        assert!(m.agent_ends_reported, "the same session's other hooks keep it");
+        m.take_claude_session("claude-fg:s2".into(), false);
+        assert_eq!((m.agent_session.as_deref(), m.agent_ends_reported), (Some("claude-fg:s2"), false));
+        m.take_claude_session("claude-fg:s3".into(), true);
+        assert_eq!((m.agent_session.as_deref(), m.agent_ends_reported), (Some("claude-fg:s3"), true));
+        m.clear_agent();
+        assert!(!m.agent_ends_reported);
+    }
+
+    /// A remote pane's config directory is a path on the remote: this
+    /// computer never repairs hooks there.
+    #[test]
+    fn only_a_local_panes_config_dir_is_repaired_here() {
+        let dir = std::env::temp_dir().join(".claude-miro").to_string_lossy().into_owned();
+        let local = PaneMeta { agent_config_dir: Some(dir.clone()), ..Default::default() };
+        assert_eq!(local.local_config_dir(), Some(dir.as_str()));
+        let remote = PaneMeta { remote_host: Some("devbox".into()), ..local.clone() };
+        assert_eq!(remote.local_config_dir(), None);
+        assert_eq!(remote.agent_config_dir.as_deref(), Some(dir.as_str()), "still recorded");
+        assert_eq!(PaneMeta::default().local_config_dir(), None);
+    }
+
     #[test]
     fn another_harness_replaces_the_claude_session() {
         use cmux_protocol::Harness;
         let mut m = PaneMeta {
             agent_session: Some("claude-fg:s1".into()),
+            agent_config_dir: Some("/home/me/.claude-miro".into()),
             agent_role: Some("reviewer".into()),
             agent_model: Some("opus".into()),
             agent_effort: Some("high".into()),
@@ -1771,6 +1897,7 @@ mod tests {
         assert_eq!(m.harness(), Some(Harness::OpenCode));
         // Nothing of the Claude agent is left to resume or show.
         assert_eq!(m.agent_session, None);
+        assert_eq!(m.agent_config_dir, None);
         assert_eq!(m.agent_role, None);
         assert_eq!(m.agent_model, None);
         assert_eq!(m.agent_effort, None);

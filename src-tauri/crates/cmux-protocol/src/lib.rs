@@ -637,6 +637,16 @@ pub enum Request {
         context_tokens: Option<u64>,
         #[serde(default)]
         context_window: Option<u64>,
+        /// The `CLAUDE_CONFIG_DIR` the session runs under, when one is set:
+        /// its conversations are kept there, so a resume must set it again.
+        /// Absent for the default (`~/.claude`) and from older CLIs.
+        #[serde(default)]
+        config_dir: Option<String>,
+        /// A SessionEnd hook's `reason` ("prompt_input_exit", "clear", …):
+        /// only an exit forgets the session. Absent from older CLIs, whose
+        /// session ends then forget nothing.
+        #[serde(default)]
+        reason: Option<String>,
         /// The user messages of the turn a stop ends, from a harness that
         /// says (a Codex's notify `input-messages`): how a message handed
         /// to it with `codex queue` is known to have run. Absent from

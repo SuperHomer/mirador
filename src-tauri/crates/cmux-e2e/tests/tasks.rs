@@ -101,6 +101,8 @@ fn tasks_are_logged_as_agents_work() {
         model: None,
         context_tokens: None,
         context_window: None,
+        config_dir: None,
+        reason: None,
         input_messages: Vec::new(),
         turn_id: None,
     });
