@@ -14,7 +14,7 @@ fn pane_of(sb: &Sandbox, name: &str) -> String {
 }
 
 fn send(sb: &Sandbox, from: &str, to: &str, message: &str) -> Result<serde_json::Value, String> {
-    sb.request(Request::AgentSend { title: None,
+    sb.request(Request::AgentSend { now: false, title: None,
         to: to.into(),
         message: message.into(),
         pane_id: Some(from.into()),
@@ -59,7 +59,11 @@ fn agents_hand_each_other_work() {
         Some("[message from reviewer-1, via mira agent send]\nReview done.\n1. tests\n2. naming"),
         "one message, every line, headed with who sent it"
     );
-    assert_eq!(sb.events("turn-done", &planner).len(), 1, "the wait ended on the turn's stop");
+    // Ended on the turn's stop: told already, and the fake logs its turn
+    // done once that hook has returned.
+    let planner_now = sb.member("planner").map(|m| m["status"].clone());
+    assert_eq!(planner_now, Some(serde_json::json!("idle")), "the wait ended before the turn's stop");
+    sb.wait_for("the turn logged done", LONG, || (sb.events("turn-done", &planner).len() == 1).then_some(()));
 
     // What must never be typed into.
     let ambiguous = send(&sb, &r1, "reviewer", "hi").unwrap_err();
@@ -88,7 +92,7 @@ fn agents_hand_each_other_work() {
     assert_eq!(code, Some(2), "a wait ends with 2 on a permission prompt");
     let refused = send(&sb, &r1, "reviewer-2", "are you there?").unwrap_err();
     assert!(refused.contains("waiting on a person"), "{refused}");
-    sb.request(Request::AgentSend { title: None,
+    sb.request(Request::AgentSend { now: false, title: None,
         to: "reviewer-2".into(),
         message: "yes, go ahead".into(),
         pane_id: Some(r1.clone()),
@@ -297,7 +301,7 @@ fn an_agent_showing_a_menu_is_not_typed_into() {
     assert!(refused.contains("showing a choice") && refused.contains("`❯ 1. Yes`"), "{refused}");
 
     // Forced, each goes through — and is all the agent ever got.
-    sb.request(Request::AgentSend {
+    sb.request(Request::AgentSend { now: false,
         title: None,
         to: pane.clone(),
         message: "yes, go ahead".into(),
@@ -364,7 +368,7 @@ fn an_agent_with_no_input_box_is_not_typed_into() {
     assert_eq!(sb.events("message", &pane).len(), 0, "nothing reached it");
 
     // Forced, it goes through — and, as a key would, dismisses the welcome.
-    sb.request(Request::AgentSend {
+    sb.request(Request::AgentSend { now: false,
         title: None,
         to: pane.clone(),
         message: "hello anyway".into(),
@@ -423,6 +427,71 @@ fn pi_and_opencode_members_send_to_each_other_and_clear() {
     ok(&helper, &["agent", "clear", "builder"]);
     sb.wait_for("each cleared", LONG, || (got(&helper).len() == 2 && got(&builder).len() == 2).then_some(()));
     assert_eq!((got(&helper)[1].as_str(), got(&builder)[1].as_str()), ("/new", "/new"));
+}
+
+/// An agy member and a Pi member hand each other work; `wait` ends when
+/// agy's hooks say its turn did; and a clear (`/clear`) moves agy to a new
+/// conversation, whose start its hook records.
+#[test]
+fn an_agy_member_sends_waits_and_clears() {
+    e2e!();
+    let mut sb = Sandbox::new("agysend");
+    sb.set_env("E2E_TURN_MS", "1500");
+    sb.write(".mirador/roles/scout.md", "---\nharness: antigravity\n---\nYou scout.\n");
+    sb.write(".mirador/roles/builder.md", "---\nharness: pi\n---\nYou build.\n");
+    sb.write(
+        ".mirador/teams/duo.md",
+        "---\nmembers:\n  - role: scout\n    lead: true\n  - role: builder\n---\nShip small.\n",
+    );
+    let (code, out, err) = sb.mira(None, &["hooks", "setup"]);
+    assert_eq!(code, 0, "{out}{err}");
+    sb.launch();
+    let first = sb.first_pane();
+    sb.call(Request::TeamStart { title: None, team: "duo".into(), task: None, pane_id: Some(first), host: None, dir: None, on: None, cwd: None });
+    let scout = sb.wait_for("the scout", LONG, || sb.member("scout").and_then(|m| m["pane"].as_str().map(String::from)));
+    let builder = sb.wait_for("the builder", LONG, || sb.member("builder").and_then(|m| m["pane"].as_str().map(String::from)));
+    sb.nth_start(&scout, 1);
+    sb.nth_start(&builder, 1);
+    let first_id = sb.wait_for("the scout's conversation", LONG, || sb.events("agy-session", &scout).into_iter().next())
+        ["conversation"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ok = |from: &str, args: &[&str]| {
+        let (code, out, err) = sb.mira(Some(from), args);
+        assert_eq!(code, 0, "{args:?}: {out}{err}");
+    };
+
+    ok(&scout, &["agent", "send", "builder", "check the build"]);
+    sb.wait_for("the builder's echo", LONG, || sb.screen(&builder).filter(|s| s.contains("got: [message from scout")));
+    ok(&builder, &["agent", "send", "scout", "it is green"]);
+    ok(&builder, &["agent", "wait", "scout"]);
+    // Its Stop hook reported the turn's end; the fake logs it once that
+    // hook's `mira` has exited, a moment after.
+    sb.wait_for("the scout's turn done", LONG, || (sb.events("turn-done", &scout).len() == 1).then_some(()));
+    let got = &sb.events("message", &scout)[0];
+    assert_eq!(got["text"], "[message from builder, via mira agent send]\nit is green");
+
+    ok(&builder, &["agent", "clear", "scout"]);
+    let next = sb.wait_for("the scout's new conversation", LONG, || sb.events("agy-session", &scout).into_iter().nth(1))
+        ["conversation"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(next, first_id);
+    assert_eq!(sb.events("message", &scout)[1]["text"], "/clear");
+    sb.wait_for("the new conversation recorded", LONG, || {
+        let file = ["Library/Application Support/Mirador", ".local/share/mirador"]
+            .iter()
+            .find_map(|d| std::fs::read_to_string(sb.home.join(d).join("session.json")).ok())?;
+        file.contains(&format!("\"antigravity:{next}\"")).then_some(())
+    });
+    // Its next message goes into the new conversation's box.
+    ok(&builder, &["agent", "send", "scout", "again"]);
+    ok(&builder, &["agent", "wait", "scout"]);
+    // Read at once: the wait did not end before the turn began.
+    assert_eq!(sb.events("message", &scout)[2]["text"], "[message from builder, via mira agent send]\nagain");
+    sb.wait_for("the scout's second turn done", LONG, || (sb.events("turn-done", &scout).len() == 2).then_some(()));
 }
 
 /// A message for an agent whose input box holds the person's draft waits
@@ -498,7 +567,7 @@ fn a_message_waits_for_the_persons_draft() {
     sb.wait_for("its turn to end", LONG, || (sb.events("turn-done", &pane).len() == 4).then_some(()));
     sb.type_into(&pane, "pa");
     sb.wait_for_screen(&pane, "the draft", LONG, |s| s.lines().last().is_some_and(|l| l.contains("❯ pa")));
-    sb.request(Request::AgentSend {
+    sb.request(Request::AgentSend { now: false,
         title: None,
         to: pane.clone(),
         message: "forced".into(),
@@ -535,6 +604,77 @@ fn a_message_waits_for_the_persons_draft() {
     sb.wait_for("the message", LONG, || {
         sb.events("message", &other).into_iter().find(|m| m["text"] == "hello anyway")
     });
+}
+
+/// The person pushes in what Mirador holds: `send-queued` types the
+/// messages queued behind their draft now, oldest first, the first into the
+/// draft as `--force` would, the next into the turn that one starts, with
+/// Claude Code's send-now after it; with nothing queued it is refused.
+#[test]
+fn queued_messages_go_in_when_the_person_says() {
+    e2e!();
+    let mut sb = Sandbox::new("sendqueued");
+    sb.set_env("E2E_TURN_MS", "4000");
+    sb.launch();
+    let first = sb.first_pane();
+    let pane = sb.call(Request::AgentNew {
+        role: None,
+        harness: None,
+        title: None,
+        task: None,
+        target: None,
+        pane_id: Some(first.clone()),
+        host: None,
+        dir: None,
+        on: None,
+    })["paneId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    sb.wait_for("its session", LONG, || sb.events("hooked", &pane).into_iter().next());
+    sb.wait_for_screen(&pane, "its placeholder", LONG, |s| s.contains("❯ Try \"fake\""));
+    let texts = || -> Vec<String> {
+        sb.events("message", &pane).iter().map(|m| m["text"].as_str().unwrap_or_default().to_string()).collect()
+    };
+    let push = || sb.request(Request::AgentSendQueued { to: pane.clone(), pane_id: Some(first.clone()) });
+    let sent_first = |t: &[String]| t.iter().any(|t| t == "pahello queued").then_some(());
+
+    sb.type_into(&pane, "pa");
+    sb.wait_for_screen(&pane, "the draft", LONG, |s| s.contains("❯ pa"));
+    let held = send(&sb, &first, &pane, "hello queued").unwrap();
+    assert!(held["queued"]["why"].as_str().unwrap_or_default().starts_with("the person has a draft"), "{held}");
+    let second = send(&sb, &first, &pane, "hello second").unwrap()["queued"]["id"].as_u64().unwrap();
+    assert!(texts().is_empty(), "nothing was sent: {:?}", texts());
+
+    let pushed = push().unwrap();
+    assert_eq!((pushed["paneId"].as_str(), pushed["pushed"].as_u64()), (Some(pane.as_str()), Some(2)), "{pushed}");
+    // Into the draft the person left, at once; the next into the turn that
+    // starts, typed before that turn ends.
+    sb.wait_for("the first message", LONG, || sent_first(&texts()));
+    sb.wait_for("the second typed in", LONG, || {
+        sb.call(Request::AgentQueued { message_id: second })["deliveredMs"].as_u64()
+    });
+    assert!(sb.events("turn-done", &pane).is_empty(), "the second waited for the first's turn to end");
+    let got = sb.wait_for("both messages", LONG, || Some(texts()).filter(|t| t.len() >= 2));
+    assert_eq!(got, ["pahello queued", "hello second"]);
+    // Send-now after the second alone: the first went to an idle agent.
+    let keys = || -> Vec<u64> { sb.events("key", &pane).iter().filter_map(|k| k["byte"].as_u64()).collect() };
+    sb.wait_for("its send-now chord", LONG, || Some(keys()).filter(|k| k.len() >= 2));
+    let order: Vec<String> = sb
+        .agent_events()
+        .into_iter()
+        .filter(|e| e["pane"] == pane.as_str() && (e["event"] == "message" || e["event"] == "key"))
+        .map(|e| e["text"].as_str().map_or_else(|| format!("key {}", e["byte"]), str::to_string))
+        .collect();
+    assert_eq!(order, ["pahello queued", "hello second", "key 24", "key 19"]);
+    let waiting = || {
+        let snapshot = sb.snapshot();
+        snapshot["agents"].as_array()?.iter().find(|a| a["paneId"] == pane.as_str())?["queued"].as_u64()
+    };
+    sb.wait_for("none waiting", LONG, || (waiting() == Some(0)).then_some(()));
+
+    let none = push().unwrap_err();
+    assert!(none.contains("has no messages queued"), "{none}");
 }
 
 /// A draft whose cursor was moved back to its start parks the cursor where
@@ -641,8 +781,9 @@ fn a_message_waits_for_codexs_turn_to_end() {
             let got = sb.wait_for("the job, then the message", LONG, || Some(texts()).filter(|t| t.len() >= 2));
             assert_eq!(got.len(), 2, "{got:?}");
             assert!(got[1].ends_with("after your job"), "{got:?}");
-            // Typed once the turn was over, by the queue.
-            assert!(sb.call(Request::AgentQueued { message_id: id })["deliveredMs"].as_u64().is_some());
+            // Typed once the turn was over, by the queue: delivered once
+            // seen to go in, just after the fake has it.
+            sb.wait_for("it delivered", LONG, || sb.call(Request::AgentQueued { message_id: id })["deliveredMs"].as_u64());
         } else {
             // Typed at once: the fake reads it once its turn is over.
             assert!(sent.get("queued").is_none(), "Claude Code at work: {sent}");
@@ -652,7 +793,7 @@ fn a_message_waits_for_codexs_turn_to_end() {
         // Forced, at work: typed now, as before.
         sb.wait_for("the agent at work again", LONG, || at_work().then_some(()));
         let forced = sb
-            .request(Request::AgentSend {
+            .request(Request::AgentSend { now: false,
                 title: None,
                 to: pane.clone(),
                 message: "forced in".into(),
@@ -664,6 +805,194 @@ fn a_message_waits_for_codexs_turn_to_end() {
         assert!(forced.get("queued").is_none(), "{harness:?}: {forced}");
         sb.wait_for("the forced message", LONG, || texts().iter().any(|t| t.ends_with("forced in")).then_some(()));
     }
+}
+
+/// A message typed and left in the input box is never reported sent: an
+/// agent that ignores Enter (`!deaf`) gets it, Enter, and Enter once more,
+/// and the send fails saying so, the pane's attention ring up. The send
+/// that made it deaf went in as any other.
+#[test]
+fn a_message_left_in_the_input_box_is_not_reported_sent() {
+    e2e!();
+    let mut sb = Sandbox::new("unsent");
+    sb.launch();
+    let first = sb.first_pane();
+    for harness in [cmux_protocol::Harness::Claude, cmux_protocol::Harness::Codex] {
+        let pane = sb.call(Request::AgentNew {
+            role: None,
+            harness: Some(harness),
+            title: None,
+            task: None,
+            target: None,
+            pane_id: Some(first.clone()),
+            host: None,
+            dir: None,
+            on: None,
+        })["paneId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        sb.wait_for_screen(&pane, "its input box", LONG, |s| s.lines().last().is_some_and(|l| l.starts_with('›') || l.starts_with('❯')));
+        let texts = || -> Vec<String> {
+            sb.events("message", &pane).iter().map(|m| m["text"].as_str().unwrap_or_default().to_string()).collect()
+        };
+        let (code, _, err) = sb.mira(Some(&first), &["agent", "send", &pane, "!deaf"]);
+        assert_eq!(code, 0, "{harness:?}: {err}");
+        sb.wait_for("the agent deaf", LONG, || texts().iter().any(|t| t == "!deaf").then_some(()));
+        // Focus away from it, so its ring is not read at once.
+        sb.call(Request::FocusPane { pane_id: first.clone() });
+
+        let (code, _, err) = sb.mira(Some(&first), &["agent", "send", &pane, "are you there"]);
+        assert_ne!(code, 0, "{harness:?}: reported sent");
+        assert!(err.contains("typed but not submitted: the message is still in its input box"), "{harness:?}: {err}");
+        assert!(sb.screen(&pane).is_some_and(|s| s.contains("are you there")), "{harness:?}: in its box");
+        assert!(!texts().iter().any(|t| t.contains("are you there")), "{harness:?}: it took it in");
+        sb.wait_for("its attention ring", LONG, || {
+            sb.snapshot()["unreadPanes"].as_array().is_some_and(|p| p.iter().any(|p| p == pane.as_str())).then_some(())
+        });
+    }
+}
+
+/// A message left stuck in the input box holds the next ones back, as a
+/// person's draft does: never pasted into it with the stuck one (#244).
+/// Three queued behind a turn of Codex's: the first makes it deaf, the
+/// second sticks, and the third stays queued, counted, out of the box.
+#[test]
+fn a_message_stuck_in_the_box_holds_the_queue() {
+    e2e!();
+    let mut sb = Sandbox::new("stuckqueue");
+    sb.set_env("E2E_TURN_MS", "4000");
+    sb.launch();
+    let first = sb.first_pane();
+    let pane = sb.call(Request::AgentNew {
+        role: None,
+        harness: Some(cmux_protocol::Harness::Codex),
+        title: None,
+        task: None,
+        target: None,
+        pane_id: Some(first.clone()),
+        host: None,
+        dir: None,
+        on: None,
+    })["paneId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    sb.wait_for_screen(&pane, "its input box", LONG, |s| s.lines().last().is_some_and(|l| l.starts_with('›')));
+    send(&sb, &first, &pane, "a long job").unwrap();
+    sb.wait_for_screen(&pane, "it at work", LONG, |s| s.contains("esc to interrupt"));
+    let queued = |text: &str| send(&sb, &first, &pane, text).unwrap()["queued"]["id"].as_u64().expect(text);
+    let (deaf, stuck, held) = (queued("!deaf"), queued("stuck one"), queued("held one"));
+
+    let state = |id: u64| sb.call(Request::AgentQueued { message_id: id });
+    sb.wait_for("the deaf one in", LONG, || state(deaf)["deliveredMs"].as_u64());
+    sb.wait_for("the stuck one failed", LONG, || state(stuck)["failed"].as_str().map(String::from));
+    // Long enough for the deliverer to look several times (every 500 ms).
+    std::thread::sleep(Duration::from_secs(3));
+    let screen = sb.screen(&pane).unwrap_or_default();
+    assert!(screen.contains("stuck one") && !screen.contains("held one"), "pasted into the stuck box:\n{screen}");
+    let now = state(held);
+    assert_eq!((now["ahead"].as_u64(), now["deliveredMs"].as_u64()), (Some(0), None), "{now}");
+    let agents = sb.call(Request::AgentList)["agents"].as_array().cloned().unwrap_or_default();
+    let counted = agents.iter().find(|a| a["paneId"] == pane.as_str()).map(|a| a["queued"].clone());
+    assert_eq!(counted, Some(serde_json::json!(1)), "{agents:?}");
+}
+
+/// `send --now` goes into a turn at work: a working Claude Code is pressed
+/// its send-now chord after the message, Ctrl+X Ctrl+S, and a plain send
+/// presses nothing; a working Codex is typed into at once, as a steer,
+/// rather than queued. A harness with no send-now is refused, and nothing
+/// is typed.
+#[test]
+fn a_message_sent_now_goes_into_the_turn() {
+    e2e!();
+    let mut sb = Sandbox::new("sendnow");
+    sb.set_env("E2E_TURN_MS", "4000");
+    sb.launch();
+    let first = sb.first_pane();
+    let open = |harness| {
+        let pane = sb.call(Request::AgentNew {
+            role: None,
+            harness: Some(harness),
+            title: None,
+            task: None,
+            // A tab each: three splits of one would leave Codex too narrow
+            // for its status line to read whole.
+            target: Some("tab".into()),
+            pane_id: Some(first.clone()),
+            host: None,
+            dir: None,
+            on: None,
+        })["paneId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        sb.nth_start(&pane, 1);
+        pane
+    };
+    let texts = |pane: &str| -> Vec<String> {
+        sb.events("message", pane).iter().map(|m| m["text"].as_str().unwrap_or_default().to_string()).collect()
+    };
+    let sent = |pane: &str, text: &str| texts(pane).iter().any(|t| t.ends_with(text)).then_some(());
+
+    // Claude Code, at work by its hooks.
+    let claude = open(cmux_protocol::Harness::Claude);
+    sb.wait_for_screen(&claude, "its input box", LONG, |s| s.lines().last().is_some_and(|l| l.starts_with('❯')));
+    let working = || {
+        let agents = sb.call(Request::AgentList)["agents"].as_array().cloned().unwrap_or_default();
+        agents.iter().any(|a| a["paneId"] == claude.as_str() && a["status"] == "working").then_some(())
+    };
+    let keys = || -> Vec<u64> { sb.events("key", &claude).iter().filter_map(|k| k["byte"].as_u64()).collect() };
+    send(&sb, &first, &claude, "a long job").unwrap();
+    sb.wait_for("Claude Code at work", LONG, working);
+    send(&sb, &first, &claude, "after your job").unwrap();
+    sb.wait_for("the plain message", LONG, || sent(&claude, "after your job"));
+    // Its own turn begun, then a message sent now.
+    sb.wait_for("Claude Code at work on it", LONG, working);
+    let (code, out, err) = sb.mira(Some(&first), &["agent", "send", &claude, "--now", "push it in"]);
+    assert_eq!(code, 0, "send --now: {out}{err}");
+    assert!(!out.contains("queued"), "{out}");
+    sb.wait_for("the message sent now", LONG, || sent(&claude, "push it in"));
+    let pressed = sb.wait_for("its send-now chord", LONG, || Some(keys()).filter(|k| k.len() >= 2));
+    assert_eq!(pressed, [0x18, 0x13], "Ctrl+X Ctrl+S, once");
+    // Logged after the message, as typed: the plain send pressed nothing.
+    let order: Vec<String> = sb
+        .agent_events()
+        .into_iter()
+        .filter(|e| e["pane"] == claude.as_str() && (e["event"] == "message" || e["event"] == "key"))
+        .map(|e| e["text"].as_str().map_or_else(|| format!("key {}", e["byte"]), |t| t.rsplit('\n').next().unwrap().to_string()))
+        .collect();
+    assert_eq!(order, ["a long job", "after your job", "push it in", "key 24", "key 19"]);
+
+    // Codex at work: typed now, not queued.
+    let codex = open(cmux_protocol::Harness::Codex);
+    sb.wait_for_screen(&codex, "its input box", LONG, |s| s.lines().last().is_some_and(|l| l.starts_with('›')));
+    send(&sb, &first, &codex, "a long job").unwrap();
+    sb.wait_for("Codex at work", LONG, || sb.screen(&codex).filter(|s| s.contains("esc to interrupt")));
+    let steer = sb
+        .request(Request::AgentSend {
+            now: true,
+            title: None,
+            to: codex.clone(),
+            message: "steer it".into(),
+            pane_id: Some(first.clone()),
+            force: false,
+            card: None,
+        })
+        .unwrap();
+    assert!(steer.get("queued").is_none(), "Codex at work, sent now: {steer}");
+    sb.wait_for("the steer", LONG, || sent(&codex, "steer it"));
+    assert!(sb.events("key", &codex).is_empty(), "nothing pressed after Codex's steer");
+
+    // Pi has no send-now: refused, and nothing typed.
+    let pi = open(cmux_protocol::Harness::Pi);
+    let (code, _, err) = sb.mira(Some(&first), &["agent", "send", &pi, "--now", "hi"]);
+    assert_ne!(code, 0);
+    assert!(err.contains("runs Pi, which has no send-now: send without --now"), "{err}");
+    let (code, out, err) = sb.mira(Some(&first), &["agent", "send", &pi, "hi again"]);
+    assert_eq!(code, 0, "{out}{err}");
+    sb.wait_for("the plain message", LONG, || sent(&pi, "hi again"));
+    assert_eq!(texts(&pi), ["hi again"], "the refused one was never typed");
 }
 
 /// `send --wait` on a queued message waits for it to go in, then for the

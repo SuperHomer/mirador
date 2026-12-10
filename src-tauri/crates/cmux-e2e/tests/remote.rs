@@ -416,7 +416,7 @@ fn a_plain_agent_runs_on_the_remote() {
     let listed = agents.iter().find(|a| a["paneId"] == pane.as_str()).unwrap_or_else(|| sb.fail("not in agent list"));
     assert_eq!((listed["harness"].as_str(), listed["remoteHost"].as_str()), (Some("claude"), Some("box")), "{listed}");
 
-    sb.call(Request::AgentSend {
+    sb.call(Request::AgentSend { now: false,
         to: pane.clone(),
         message: "hello from here".into(),
         pane_id: Some(first.clone()),
@@ -509,6 +509,53 @@ fn an_agent_runs_on_a_saved_computer_named_by_on() {
     assert_eq!(listed["remoteHost"], "box", "{listed}");
 }
 
+/// The palette's *Where* lists the saved computers even for a start no
+/// remote can run, and says why, rather than dropping them unexplained:
+/// the omakase team, whose reviewer runs Codex, and a plain Codex. A
+/// plain Claude Code has nothing to explain. A mirador.json that does not
+/// parse lists no computers, and says so.
+#[test]
+fn where_a_start_could_run_says_why_a_remote_cannot() {
+    e2e!();
+    let mut sb = Sandbox::new("rwhy");
+    let path = sb.config.join("mirador/mirador.json");
+    let mut cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    cfg["computers"] = serde_json::json!([{ "name": "devbox", "host": "box", "dir": "~/work" }]);
+    std::fs::write(&path, cfg.to_string()).unwrap();
+    sb.launch();
+    let first = sb.first_pane();
+    let places = |role: Option<&str>, harness: Option<cmux_protocol::Harness>, team: Option<&str>| {
+        sb.call(Request::StartPlaces {
+            pane_id: Some(first.clone()),
+            role: role.map(String::from),
+            harness,
+            team: team.map(String::from),
+        })
+    };
+    let labels = |p: &serde_json::Value| -> Vec<String> {
+        p["computers"].as_array().unwrap().iter().map(|c| c["label"].as_str().unwrap().to_string()).collect()
+    };
+
+    let team = places(None, None, Some("omakase"));
+    assert_eq!(labels(&team), ["devbox"], "{team}");
+    let why = team["unavailable"].as_str().unwrap_or_else(|| sb.fail(&format!("no reason: {team}")));
+    assert!(why.contains("reviewer (omakase-reviewer) runs Codex"), "{why}");
+
+    let codex = places(None, Some(cmux_protocol::Harness::Codex), None);
+    assert_eq!(labels(&codex), ["devbox"], "{codex}");
+    assert!(codex["unavailable"].as_str().is_some_and(|w| w.contains("Codex on a remote is not done yet")), "{codex}");
+
+    let claude = places(None, None, None);
+    assert_eq!(labels(&claude), ["devbox"], "{claude}");
+    assert_eq!(claude["unavailable"], serde_json::Value::Null, "{claude}");
+    assert_eq!(claude["configProblem"], serde_json::Value::Null, "{claude}");
+
+    std::fs::write(&path, r#"{ "computers": [ }"#).unwrap();
+    let broken = places(None, None, None);
+    assert!(broken["configProblem"].as_str().is_some_and(|p| p.contains("mirador.json")), "{broken}");
+    assert_eq!(labels(&broken), Vec::<String>::new(), "{broken}");
+}
+
 /// `--dir` beside `--on` moves the agent off the computer's own
 /// directory and keeps its host: the agent runs on the remote in the
 /// directory given, a `~` there being the remote's home, as ever.
@@ -591,7 +638,7 @@ fn a_remote_agent_outlives_its_connection() {
         None => s.contains("❯"),
     });
     sb.wait_for("the app's socket forwarded again", LONG, || std::os::unix::net::UnixStream::connect(&socket).ok());
-    sb.call(Request::AgentSend {
+    sb.call(Request::AgentSend { now: false,
         to: pane.clone(),
         message: "hello after the drop".into(),
         pane_id: Some(first.clone()),
@@ -725,8 +772,10 @@ fn a_role_runs_on_the_remote_and_reports_through_its_hooks() {
         agents.into_iter().find(|a| a["paneId"] == pane.as_str() && !a["status"].is_null())
     });
     assert_eq!((listed["role"].as_str(), listed["remoteHost"].as_str()), (Some("reviewer"), Some("box")), "{listed}");
-    let hooked = sb.events("hooked", &pane);
-    assert_eq!(hooked.first().map(|h| h["ok"].clone()), Some(serde_json::json!(true)), "{hooked:?}");
+    // The status is set while the hook is still running; the fake logs
+    // `hooked` only once it has returned.
+    let hooked = sb.wait_for("the session hook to return", LONG, || sb.events("hooked", &pane).into_iter().next());
+    assert_eq!(hooked["ok"], true, "{hooked}");
 }
 
 /// `team start --host box --dir <dir>`: every member on the remote, the
@@ -789,7 +838,7 @@ fn a_team_runs_on_the_remote() {
         (reporting(&planner) && reporting(&reviewer)).then_some(())
     });
 
-    sb.call(Request::AgentSend {
+    sb.call(Request::AgentSend { now: false,
         to: reviewer.clone(),
         message: "hello from here".into(),
         pane_id: Some(first.clone()),
@@ -823,7 +872,7 @@ fn a_team_runs_on_the_remote() {
     assert!(!sb.snapshot()["tabs"].to_string().contains(&reviewer), "the old pane is closed");
     let start = sb.wait_for("the restarted reviewer's start", LONG, || sb.events("start", &reopened).into_iter().next());
     assert_eq!(start["cwd"], dir.as_str(), "{start}");
-    sb.call(Request::AgentSend {
+    sb.call(Request::AgentSend { now: false,
         to: "reviewer".into(),
         message: "welcome back".into(),
         pane_id: Some(planner.clone()),
@@ -860,7 +909,7 @@ fn a_team_runs_on_the_remote() {
     // waiting for nothing: the agent is started over ssh first, and its
     // pane attaches to it only after. The send waits for the attach
     // rather than being refused.
-    sb.call(Request::AgentSend {
+    sb.call(Request::AgentSend { now: false,
         to: name.clone(),
         message: "hello, new one".into(),
         pane_id: Some(planner.clone()),

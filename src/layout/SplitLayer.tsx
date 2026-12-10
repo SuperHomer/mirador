@@ -664,7 +664,7 @@ function CardHeader({
     >
       {status && <span className="card-dot" />}
       <span className="card-title">{agent?.name ?? card.title}</span>
-      {agent && <QueuedLabel count={agent.queued} />}
+      {agent && <QueuedLabel paneId={card.paneId} count={agent.queued} />}
       <button
         className="card-close"
         title="Close this pane"

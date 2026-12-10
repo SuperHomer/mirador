@@ -1,4 +1,5 @@
-import { AgentActivity, AgentInfo, HARNESS_LABEL } from "../bindings";
+import { AgentActivity, AgentInfo, HARNESS_LABEL, sendQueuedNow } from "../bindings";
+import { reportFailure } from "../state/uiStore";
 import { useClaudeStore } from "../state/claudeStore";
 import { duration, modelName, tokens } from "./ActivityPanel";
 import { SPENT_MEANS, spentLabel, spentOf } from "./teamWeight";
@@ -59,7 +60,7 @@ export function AgentStatusBar({
   const pct = window ? Math.min(100, Math.round((used / window) * 100)) : null;
   const end = agent.status === "working" ? now : (session?.lastMs ?? null);
   const subagents = agent.harness === "claude" && agent.hasActivity;
-  const waiting = <QueuedLabel count={agent.queued} />;
+  const waiting = <QueuedLabel paneId={agent.paneId} count={agent.queued} />;
   const pill = subagents && (
     <button
       className={`agent-bar-subagents${sheetOpen ? " open" : ""}`}
@@ -89,6 +90,12 @@ export function AgentStatusBar({
     <div className="agent-bar">
       <span className="agent-bar-chips">
         <span className="agent-bar-chip">{HARNESS_LABEL[agent.harness]}</span>
+        {/* Only off the default account: the one it is on goes unsaid. */}
+        {agent.claudeConfigDir && agent.account && (
+          <span className="agent-bar-chip outline" title={agent.claudeConfigDir}>
+            {agent.account}
+          </span>
+        )}
         {model && <span className="agent-bar-chip">{model}</span>}
         {agent.effort && (
           <span className="agent-bar-chip outline">effort {agent.effort}</span>
@@ -146,14 +153,17 @@ export function AgentStatusBar({
  * Messages `mira agent send` holds back from an agent while the person has
  * a draft in its input box: nothing while none wait.
  */
-export function QueuedLabel({ count }: { count: number }) {
+export function QueuedLabel({ paneId, count }: { paneId: string; count: number }) {
   if (count <= 0) return null;
   return (
-    <span
+    <button
       className="queued-label"
-      title="Messages from agents, typed in one at a time once the input box is empty and the agent is free (for Codex, once its turn ends)"
+      title="Messages from agents, typed in one at a time once the input box is empty and the agent is free (for Codex, once its turn ends). Click to send them now, into your draft and the agent's turn."
+      // On a card's header, which drags the card: a click is not a drag.
+      onPointerDown={(e) => e.stopPropagation()}
+      onClick={() => void sendQueuedNow(paneId).catch((e) => reportFailure("Send queued messages", e))}
     >
       {count === 1 ? "1 message waiting" : `${count} messages waiting`}
-    </span>
+    </button>
   );
 }

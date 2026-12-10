@@ -124,6 +124,8 @@ export interface AgentTeam {
   source: RoleSource;
   path: string;
   problem: string | null;
+  /** Why it can only run on this computer: a member a remote cannot run yet. */
+  remote: string | null;
 }
 
 export interface AgentPane {
@@ -300,6 +302,15 @@ export interface Asking {
   summary: string;
 }
 
+/** A shell an agent left running in the background
+ *  (`cmux_protocol::BackgroundTask`): its id, what it runs in a line, and
+ *  when the call that started it was made. */
+export interface BackgroundTask {
+  id: string;
+  summary: string;
+  startedMs: number | null;
+}
+
 /** The agent program a pane runs (`cmux_protocol::Harness`). */
 export type Harness =
   | "claude"
@@ -314,7 +325,8 @@ export type Harness =
   | "goose"
   | "qwen"
   | "crush"
-  | "droid";
+  | "droid"
+  | "antigravity";
 
 /** The name people know each harness by (`Harness::label`). */
 export const HARNESS_LABEL: Record<Harness, string> = {
@@ -331,6 +343,7 @@ export const HARNESS_LABEL: Record<Harness, string> = {
   qwen: "Qwen Code",
   crush: "Crush",
   droid: "Droid",
+  antigravity: "Antigravity",
 };
 
 /** What to call an agent: its name in its team, its session's name, its
@@ -366,8 +379,9 @@ export interface AgentInfo {
   /** A Claude Code agent with a known transcript, or a Codex one with a
    *  known rollout: `getAgentActivity` has something to read. */
   hasActivity: boolean;
-  /** A Pi or OpenCode agent here with no activity because the extension
-   *  or plugin that reports it is not installed: the setup fixes it. */
+  /** A Pi, OpenCode or Antigravity agent here with no activity because
+   *  the extension, plugin or hooks that report it are not installed: the
+   *  setup fixes it. */
   integrationMissing: boolean;
   /** The Claude Code session's name, as `claude agents` lists it. */
   name: string | null;
@@ -379,6 +393,9 @@ export interface AgentInfo {
   message: string | null;
   /** The tool call a Claude Code agent waits on a permission for. */
   asking: Asking | null;
+  /** The shells a Claude Code agent left running in the background and
+   *  has not heard the end of; empty unless it is idle. */
+  background: BackgroundTask[];
   /** What its own terminal title says it is on, when that adds to the role. */
   topic: string | null;
   sinceMs: number | null;
@@ -388,6 +405,11 @@ export interface AgentInfo {
   remoteHost: string | null;
   /** Messages `mira agent send` queued for it behind the person's draft. */
   queued: number;
+  /** The Claude Code account it runs on, as its usage row is labelled. */
+  account: string | null;
+  /** That account's config directory (`CLAUDE_CONFIG_DIR`); null on the
+   *  default account. */
+  claudeConfigDir: string | null;
 }
 
 /** How far an agent is through its task list (`cmux_protocol::TaskProgress`). */
@@ -459,6 +481,12 @@ export interface AccountUsage {
   /** As the harness names it: `claude_max`, `plus`. */
   plan: string | null;
   email: string | null;
+  /** What tells two accounts of one harness apart: a Claude Code
+   *  account's configured name, organization, email domain or directory
+   *  name, never the whole email. */
+  label: string | null;
+  /** Claude Code's config directory for this account. */
+  configDir: string | null;
   /** What else the login says: "API key in env, declined". */
   note: string | null;
   /** Where it sends when not to its maker's own API: the provider's name
@@ -491,6 +519,8 @@ export interface GpuProcess {
 export interface Gpu {
   index: number;
   name: string;
+  /** "GPU" when this computer has one, else "GPU <index>", as `mira gpu` shows. */
+  label: string;
   utilizationPercent: number | null;
   memoryUsedBytes: number | null;
   /** Null on Apple silicon: its memory is the system's. */
@@ -674,10 +704,14 @@ export interface AgentRole {
   plugins: string[] | null;
   skills: string[] | null;
   tools: { allow: string[]; deny: string[] } | null;
+  /** Whether Mirador's default `mira` allow rules apply; null is yes. */
+  mira: boolean | null;
   source: RoleSource;
   path: string | null;
   /** Why it cannot start, when it cannot. */
   problem: string | null;
+  /** Why it can only run on this computer, when a remote cannot run it. */
+  remote: string | null;
 }
 
 export interface AgentWay {
@@ -809,6 +843,9 @@ export interface UiColors {
   tintInfo: string;
   tintWarn: string;
   tintErrorRow: string;
+  /** A find match's background in a terminal, and the current match's. */
+  findMatch: string;
+  findActiveMatch: string;
   /** Ink on a needs-you fill. */
   onNeedsYou: string;
   /** Eight distinct hues for the graph's lanes and subagent types. */
@@ -818,6 +855,9 @@ export interface UiColors {
 export interface ResolvedConfig {
   fontFamily: string;
   fontSize: number;
+  /** The size of the whole window, 1 being the standard size: the host
+   *  webview's zoom. A logical pixel is `uiScale` of its CSS pixels. */
+  uiScale: number;
   scrollback: number;
   macOptionIsMeta: boolean;
   colors: ResolvedColors;
@@ -834,6 +874,10 @@ export interface ResolvedConfig {
   editorOpensIn: OpensIn;
   diffOpensIn: OpensIn;
   graphOpensIn: OpensIn;
+  /** What a click on a Markdown file's path in a terminal does, and where
+   *  its Markdown pane opens when that is to view it. */
+  markdownClick: MarkdownClick;
+  markdownOpensIn: OpensIn;
   /** The command that opens a pane's directory in the person's editor:
    *  mirador.json's `externalEditor`, else "code". */
   externalEditor: string;
@@ -846,6 +890,10 @@ export interface ResolvedConfig {
    *  a third of the wall. */
   focusRailWidth: number | null;
   focusRailPosition: RailPosition;
+  /** The color of messages agents send each other with `mira agent send`,
+   *  in the receiving agent's pane, as `#rrggbb`; null to leave them as
+   *  the agent draws them. */
+  agentMessageColor: string | null;
 }
 
 /** Where Focus shows the wall's other agents and tools: the rail on the
@@ -855,6 +903,10 @@ export type RailPosition = "right" | "top" | "bottom";
 
 /** A sidebar agent's click: its tab's wall on it, or its pane alone. */
 export type AgentClick = "wall" | "pane";
+
+/** A click on a Markdown file's path in a terminal: reveal it in Finder or
+ *  Explorer, or open it in a Markdown pane (`cmux_protocol::MarkdownClick`). */
+export type MarkdownClick = "reveal" | "view";
 
 /** A pane the app opens: in a tab of its own, or split beside the
  *  focused one (`cmux_protocol::OpensIn`). */
@@ -1011,15 +1063,19 @@ export const whatsNew = (version: string, since: string | null) =>
 export const releaseImage = (url: string) =>
   invoke<ArrayBuffer>("release_image", { url });
 /**
- * Saves a pasted image for `paneId` and answers the path to type: on the
- * pane's remote for an SSH pane. The bytes go raw, not as a JSON array of
- * numbers; a raw body carries nothing else, so the pane goes in a header.
+ * Saves a pasted image for `paneId` and answers the text to type: its
+ * path, on the pane's remote for an SSH pane, quoted for the pane's shell.
+ * The bytes go raw, not as a JSON array of numbers; a raw body carries
+ * nothing else, so the pane goes in a header.
  */
 export const pasteImage = (paneId: string, bytes: ArrayBuffer) =>
   invoke<string>("paste_image", bytes, { headers: { "mirador-pane": paneId } });
-/** The paths to type for files dropped on `paneId`: theirs, or on an SSH pane, the copies sent to its remote. */
+/**
+ * The text to type for files dropped on `paneId`: their paths, or on an
+ * SSH pane the copies sent to its remote, quoted for the pane's shell.
+ */
 export const sendFiles = (paneId: string, paths: string[]) =>
-  invoke<string[]>("send_files", { paneId, paths });
+  invoke<string>("send_files", { paneId, paths });
 /** Omit `version` for the running build; pass one to preview an update's. */
 export const openWhatsNew = (
   version: string | null = null,
@@ -1056,6 +1112,9 @@ export const openTreeFileInEditor = (paneId: string, path: string) =>
  *  `diffOpensIn` says. */
 export const openTreeFileDiff = (paneId: string, path: string) =>
   invoke<string>("open_tree_file_diff", { paneId, path });
+/** What a role or team that a remote cannot run says beside its name;
+ *  why is its `remote`. */
+export const LOCAL_ONLY = "this computer only";
 /** What a role's menu entry says beside its name. */
 export const roleHint = (r: AgentRole): string =>
   r.problem
@@ -1067,6 +1126,7 @@ export const roleHint = (r: AgentRole): string =>
         r.profile ? `profile: ${r.profile}` : null,
         r.way ? `way: ${r.way}` : null,
         r.mcp || r.plugins || r.skills || r.tools ? "limited" : null,
+        r.remote ? LOCAL_ONLY : null,
         r.source === "repo"
           ? "repo"
           : r.source === "builtin"
@@ -1207,12 +1267,16 @@ export type SettingKind =
   | { kind: "choice"; options: ChoiceOption[] }
   | { kind: "bool" }
   | { kind: "number"; min: number; max: number }
+  /** A number set by dragging, between the words `low` and `high`. */
+  | { kind: "slider"; min: number; max: number; step: number; low: string; high: string }
   | { kind: "text" }
   | { kind: "readOnly" };
 
 /** A mirador.json key, and what the file sets it to (`SettingRow`). */
 export interface SettingRow {
   key: string;
+  /** The key as words ("Font size"). */
+  label: string;
   group: string;
   kind: SettingKind;
   /** The value in effect when the file does not set it, for a person. */
@@ -1229,11 +1293,17 @@ export interface SettingRow {
 /** Shows the settings pane, or opens one beside `paneId` or in a tab. */
 export const openSettings = (paneId: string | null, tab: boolean) =>
   invoke<string>("open_settings", { paneId, tab });
-/** Every setting, or why mirador.json cannot be read. */
-export const settingsView = () => invoke<SettingRow[]>("settings_view");
+/** Every setting `query` matches (all without one), or why mirador.json
+ *  cannot be read. */
+export const settingsView = (query?: string) =>
+  invoke<SettingRow[]>("settings_view", { query: query ?? null });
 /** Sets `key` in mirador.json, or removes it with null. */
 export const setConfigValue = (key: string, value: unknown) =>
   invoke<void>("set_config_value", { key, value });
+/** Sets `key` to what `text` reads as for its kind, or removes it when
+ *  `text` is blank; refused with the reason the pane shows. */
+export const setConfigText = (key: string, text: string) =>
+  invoke<void>("set_config_text", { key, text });
 /** Zooms every terminal `steps` whole points, or back to the default with
  *  0 (`fontSize`). Resolves to the new size. */
 export const zoomTerminals = (steps: number) => invoke<number>("zoom_terminals", { steps });
@@ -1395,6 +1465,8 @@ export interface RoleGrant {
   profile: string | null;
   toolsAllow: string[];
   toolsDeny: string[];
+  /** false when it turns off Mirador's default `mira` rules. */
+  mira: boolean | null;
   mcp: string[] | null;
   plugins: string[] | null;
   skills: string[] | null;
@@ -1451,8 +1523,14 @@ export interface StartWhere {
  *  saved computer is it. */
 export interface StartPlaces {
   here: string | null;
+  /** The person's `defaultCwd` folder, offered first here, when it is not `here`. */
+  defaultDir: string | null;
   computers: StartWhere[];
   paneRemote: StartWhere | null;
+  /** Why no remote can run this start: the places are listed, not picked. */
+  unavailable: string | null;
+  /** Why mirador.json cannot be read: no computers are listed then. */
+  configProblem: string | null;
 }
 /** Where the person chose that a start runs (`StartPlace`). Never a host:
  *  Rust reads the pane's remote from the pane, a computer from the config.
@@ -1482,6 +1560,49 @@ export const zoomPane = (paneId: string, zoom: boolean | null = null) =>
 /** Opens the pane's directory in `externalEditor`; refused for a pane on
  *  a remote computer, or whose directory is not known yet. */
 export const openInEditor = (paneId: string) => invoke<void>("open_in_editor", { paneId });
+/** A row of a terminal's buffer: its text with trailing blanks trimmed,
+ *  whether xterm wrapped the row before onto it, and the blank cells
+ *  between its text and the right edge. */
+export interface TerminalRow {
+  text: string;
+  wrapped: boolean;
+  gap: number;
+}
+/** A char of one of the rows sent: `col` counts chars (code points). */
+export interface TerminalRowPos {
+  row: number;
+  col: number;
+}
+/** A path in a terminal's output that exists on this computer, from
+ *  `start` to `last` included, maybe over several rows; `text` is the
+ *  word as printed, its rows joined. */
+export interface TerminalPathLink {
+  start: TerminalRowPos;
+  last: TerminalRowPos;
+  text: string;
+  path: string;
+}
+/** The paths in `rows` of a terminal pane's output that exist; none for a
+ *  pane on a remote computer, refused past 64 rows. `terminal_path_links`. */
+export const terminalPathLinks = (paneId: string, rows: TerminalRow[]) =>
+  invoke<TerminalPathLink[]>("terminal_path_links", { paneId, rows });
+/** Part of a message an agent received through `mira agent send`: chars
+ *  (code points) `start..end` of row `row` of the rows sent. */
+export interface TerminalMessageSpan {
+  row: number;
+  start: number;
+  end: number;
+}
+/** The received messages `rows` of a terminal show, refused past 500 rows.
+ *  `terminal_message_rows`. */
+export const terminalMessageRows = (rows: string[]) =>
+  invoke<TerminalMessageSpan[]>("terminal_message_rows", { rows });
+/** Acts on the path a terminal pane printed as `text` (the word as seen,
+ *  or a `file://` URI): Rust resolves it again, opens a folder, reveals a
+ *  file in Finder/Explorer — never opens it — or, with `markdownClick` on
+ *  view, shows a Markdown file in a Markdown pane. `open_terminal_path`. */
+export const openTerminalPath = (paneId: string, text: string) =>
+  invoke<void>("open_terminal_path", { paneId, text });
 /** One entry of the palette's actions, as the menu bar lists it. */
 export interface MenuAction {
   id: string;
@@ -1500,6 +1621,11 @@ export function editorName(command: string | undefined): string {
 }
 export const markPaneRead = (paneId: string) =>
   invoke<void>("mark_pane_read", { paneId });
+/** Types the messages queued for the agent in `paneId` now, past the
+ *  person's draft and the agent's turn, never past a question asked of
+ *  the person (`mira agent send-queued`). How many there were. */
+export const sendQueuedNow = (paneId: string) =>
+  invoke<number>("send_queued_now", { paneId });
 /** The wall for the tab of `paneId` (the focused pane when null). */
 export const toggleAgentWall = (paneId: string | null) =>
   invoke<boolean>("toggle_agent_wall", { paneId });

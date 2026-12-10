@@ -248,7 +248,7 @@ enum Command {
         #[arg(long)]
         split: bool,
     },
-    /// Agents: start Claude Code, Codex, Pi or OpenCode, with a role or
+    /// Agents: start Claude Code, Codex, Pi, OpenCode or Antigravity, with a role or
     /// plain; list and watch every agent, Gemini CLI and the rest included.
     Agent {
         #[command(subcommand)]
@@ -310,12 +310,12 @@ enum Command {
     /// the hook payload from stdin.
     #[command(hide = true)]
     ClaudeHook { event: String },
-    /// A hook handler for Codex, Pi and OpenCode (wired up by `mira hooks
-    /// setup`): reports an event, in `claude-hook`'s words
+    /// A hook handler for Codex, Pi, OpenCode and Antigravity (wired up by
+    /// `mira hooks setup`): reports an event, in `claude-hook`'s words
     /// (`session-start`, `prompt-submit`, `stop`, `notification`).
     #[command(hide = true)]
     AgentHook {
-        /// `codex`, `pi` or `opencode`.
+        /// `codex`, `pi`, `opencode` or `agy`.
         agent: String,
         event: String,
         /// Its session (a Codex's thread), when the harness says.
@@ -331,6 +331,11 @@ enum Command {
         #[arg(long)]
         context_window: Option<u64>,
     },
+    /// Antigravity hook handler (wired up by `mira hooks setup`): reads
+    /// agy's hook payload from stdin, reports it as `agent-hook` does, and
+    /// always answers `{}`, the empty result agy requires.
+    #[command(hide = true)]
+    AgyHook,
     /// Codex notify handler (given to every Codex Mirador starts): reports
     /// the turn's end for the pane, its thread with it, after starting the
     /// user's own notify, given after `--`, with the same JSON.
@@ -352,11 +357,12 @@ enum Command {
     /// up Mirador tabs, the `/mira-diff` slash command, a `mira` skill that
     /// teaches Claude this CLI, and a wrapper in front of your status line
     /// that keeps your plan's limits, your own status line still shown.
-    /// And for each of Codex, Pi and OpenCode that is installed, what
-    /// lights its tab when a turn ends: Codex, a notify in
+    /// And for each of Codex, Pi, OpenCode and Antigravity that is
+    /// installed, what lights its tab when a turn ends: Codex, a notify in
     /// ~/.codex/config.toml (your own still runs); Pi, an extension at
     /// ~/.pi/agent/extensions/mira.ts; OpenCode, a plugin in
-    /// ~/.config/opencode/plugins/mira/. `remove` puts each back.
+    /// ~/.config/opencode/plugins/mira/; Antigravity, a hook named `mira`
+    /// in ~/.gemini/config/hooks.json. `remove` puts each back.
     Hooks {
         /// "setup" or "remove"
         action: String,
@@ -585,9 +591,9 @@ enum AgentAction {
         /// A role this directory sees (`mira agent roles` lists them).
         #[arg(short, long)]
         role: Option<String>,
-        /// Without a role: start Codex, Pi or OpenCode instead of Claude
-        /// Code. Only Claude Code runs on a remote.
-        #[arg(long, value_parser = ["claude", "codex", "pi", "opencode"], conflicts_with = "role")]
+        /// Without a role: start Codex, Pi, OpenCode or Antigravity (`agy`)
+        /// instead of Claude Code. Only Claude Code runs on a remote.
+        #[arg(long, value_parser = ["claude", "codex", "pi", "opencode", "agy", "antigravity"], conflicts_with = "role")]
         harness: Option<String>,
         /// Open a new tab instead of splitting this pane.
         #[arg(long)]
@@ -597,7 +603,7 @@ enum AgentAction {
         title: Option<String>,
         /// Run it on a computer you reach by ssh (an alias from
         /// ~/.ssh/config, or a destination): Claude Code, plain or as a role
-        /// of this computer's; not Codex, Pi or OpenCode yet.
+        /// of this computer's; not Codex, Pi, OpenCode or Antigravity yet.
         #[arg(long, requires = "dir")]
         host: Option<String>,
         /// With --host: the directory there it works in. With --on: a
@@ -638,6 +644,13 @@ enum AgentAction {
         /// turn rather than queue it.
         #[arg(long)]
         force: bool,
+        /// Into the agent's turn at work, not after it: for Claude Code,
+        /// press its send-now key after the message, so it goes in at once
+        /// rather than after the current step; for Codex, type it into the
+        /// running turn as a steer rather than queue it. Refused for other
+        /// harnesses. Never answers a permission prompt, as --force does.
+        #[arg(long)]
+        now: bool,
         /// The card the message is for, written with `task add` (its id,
         /// or the start of it): logged on that card, not on a new one.
         #[arg(long)]
@@ -652,9 +665,16 @@ enum AgentAction {
         #[arg(long, default_value_t = 1800)]
         timeout: u64,
     },
+    /// Type the messages `agent send` queued for an agent now, rather than
+    /// once its input box is empty and it is free: past the person's draft
+    /// and the agent's turn — a working Claude Code is pressed its send-now
+    /// after each — but never answering a permission prompt. NAME as
+    /// `agent send` takes it. Refused when none are queued.
+    #[command(name = "send-queued")]
+    SendQueued { name: String },
     /// Start an agent on a new conversation, as typing /clear into it does
-    /// (/new for Codex, Pi and OpenCode): NAME as `agent send` takes it,
-    /// else this pane's agent. Its role's prompt is kept. A working agent
+    /// (/new for Codex, Pi and OpenCode, /clear for Antigravity): NAME as
+    /// `agent send` takes it, else this pane's agent. Its role's prompt is kept. A working agent
     /// starts over once its turn ends; one waiting on a person is refused
     /// unless --force.
     Clear {
@@ -1267,6 +1287,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     "codex" => cmux_protocol::Harness::Codex,
                     "pi" => cmux_protocol::Harness::Pi,
                     "opencode" => cmux_protocol::Harness::OpenCode,
+                    "agy" | "antigravity" => cmux_protocol::Harness::Antigravity,
                     _ => cmux_protocol::Harness::Claude,
                 }),
                 task: (!task.is_empty()).then(|| task.join(" ")),
@@ -1282,13 +1303,14 @@ fn run(cli: Cli) -> Result<(), String> {
                 pane_id: own_pane(),
                 target: tab.then(|| "tab".to_string()),
             },
-            AgentAction::Send { to, message, force, card, title, wait, timeout } => {
+            AgentAction::Send { to, message, force, now, card, title, wait, timeout } => {
                 let started = now_ms();
                 let resp = send_request(Request::AgentSend {
                     to: to.clone(),
                     message: message.join(" "),
                     pane_id: own_pane(),
                     force,
+                    now,
                     card,
                     title,
                 })?;
@@ -1306,13 +1328,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 let Some(id) = queued.and_then(|q| q["id"].as_u64()) else {
                     return agent_wait(&to, &pane, started, timeout);
                 };
-                // Its turn is the one it starts once typed, not the one the
-                // person's own prompt starts meanwhile.
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
-                let delivered = wait_delivered(&to, id, deadline, timeout)?;
-                let left = deadline.saturating_duration_since(std::time::Instant::now()).as_secs();
-                return agent_wait(&to, &pane, delivered, left);
+                return wait_queued(&to, &pane, id, started, timeout);
             }
+            AgentAction::SendQueued { name } => Request::AgentSendQueued { to: name, pane_id: own_pane() },
             AgentAction::Clear { name, pane, force } => Request::AgentClear {
                 name: name.or(pane),
                 pane_id: own_pane(),
@@ -1719,6 +1737,10 @@ fn run(cli: Cli) -> Result<(), String> {
             codex_notify(&args);
             return Ok(());
         }
+        Command::AgyHook => {
+            agy_hook();
+            return Ok(());
+        }
         Command::ClaudeStatusline { run } => claude_statusline(run.as_deref()),
         Command::Hooks { action } => return hooks(&action),
         Command::Install => return install(),
@@ -1944,7 +1966,11 @@ fn render(resp: ResponseEnvelope, raw_json: bool, quiet: bool, empty_note: Optio
             } else if let Some(accounts) = map.get("accounts") {
                 let accounts: Vec<cmux_protocol::AccountUsage> =
                     serde_json::from_value(accounts.clone()).map_err(|e| format!("bad response: {e}"))?;
-                for line in accounts.iter().flat_map(|a| usage_lines(a, now_ms() / 1000)) {
+                // Two accounts of one harness are told apart by their labels.
+                let labelled = |a: &cmux_protocol::AccountUsage| {
+                    accounts.iter().filter(|b| b.harness == a.harness).count() > 1
+                };
+                for line in accounts.iter().flat_map(|a| usage_lines(a, labelled(a), now_ms() / 1000)) {
                     println!("{line}");
                 }
             } else if map.contains_key("gpus") && map.contains_key("source") {
@@ -2255,16 +2281,52 @@ fn now_ms() -> u64 {
 /// Polls `pane`'s agent until it has worked and stopped since `started`,
 /// then exits with what happened: 0 idle, 2 needs a person, 3 exited, 124
 /// timed out.
-/// Waits for a message `agent send` queued for `name` to be typed, and
-/// says when (ms since the epoch). Exits as `agent_wait` does: 3 when it
-/// was dropped with its pane's queue — the pane closed, or its agent
-/// gone — and 124, saying it is still queued, at `deadline`.
-fn wait_delivered(name: &str, id: u64, deadline: std::time::Instant, timeout: u64) -> Result<u64, String> {
+/// Waits for a message `agent send` queued for `name` (`pane`), sent at
+/// `sent_ms`, to be worked on, as long as `timeout` seconds in all. Typed,
+/// its turn is the one it starts, not one the person's own prompt starts
+/// meanwhile: once typed, as `agent_wait` from then. Handed to Codex, its
+/// turn is the one that carried it, which the app matches by turn and
+/// content: done when that turn ended, whatever other turns do
+/// (`handoff::handed_wait`). Which it is can be known only once the
+/// message's turn in the queue comes, so each look asks again. Exits as
+/// `agent_wait` does: 3 when the message was dropped — the pane closed, or
+/// its agent gone — and 124 at the timeout.
+fn wait_queued(name: &str, pane: &str, id: u64, sent_ms: u64, timeout: u64) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
     loop {
         let resp = send_request(Request::AgentQueued { message_id: id })?;
         let data = resp.data.unwrap_or_default();
+        if let Some(failed) = data["failed"].as_str() {
+            eprintln!("{name}: {failed}");
+            std::process::exit(1);
+        }
+        if data["handed"].as_bool() == Some(true) {
+            let (status, since) = agent_status(pane)?;
+            let end = cmux_core::handoff::handed_wait(
+                data["finishedMs"].is_u64(),
+                data["dropped"].as_bool() == Some(true),
+                status,
+                since,
+                sent_ms,
+            );
+            let (code, what) = match end {
+                Some(cmux_core::handoff::WaitEnd::Idle) => (0, "finished".to_string()),
+                Some(cmux_core::handoff::WaitEnd::NeedsYou) => (2, "is waiting on a person".to_string()),
+                Some(cmux_core::handoff::WaitEnd::Exited) => (3, "stopped: Codex exited before it finished the message".to_string()),
+                None if std::time::Instant::now() >= deadline => {
+                    (124, format!("still not done with the message after {timeout}s"))
+                }
+                None => {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    continue;
+                }
+            };
+            eprintln!("{name} {what}");
+            std::process::exit(code);
+        }
         if let Some(at) = data["deliveredMs"].as_u64() {
-            return Ok(at);
+            let left = deadline.saturating_duration_since(std::time::Instant::now()).as_secs();
+            return agent_wait(name, pane, at, left);
         }
         if data["ahead"].is_null() {
             eprintln!("{name} is gone: the message was dropped before it went in");
@@ -2276,6 +2338,15 @@ fn wait_delivered(name: &str, id: u64, deadline: std::time::Instant, timeout: u6
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
+}
+
+/// `pane`'s agent's status, and since when (ms since the epoch); none
+/// when it runs no agent.
+fn agent_status(pane: &str) -> Result<(Option<cmux_protocol::AgentStatus>, Option<u64>), String> {
+    let resp = send_request(Request::AgentList)?;
+    let agents = resp.data.as_ref().and_then(|d| d["agents"].as_array().cloned()).unwrap_or_default();
+    let me = agents.iter().find(|a| a["paneId"].as_str() == Some(pane));
+    Ok((me.and_then(|a| serde_json::from_value(a["status"].clone()).ok()), me.and_then(|a| a["sinceMs"].as_u64())))
 }
 
 fn agent_wait(name: &str, pane: &str, started: u64, timeout: u64) -> Result<(), String> {
@@ -2371,6 +2442,9 @@ fn import_plan_lines(plan: &cmux_protocol::TeamImportPlan) -> Vec<String> {
         }
         if !g.tools_deny.is_empty() {
             parts.push(format!("denies {}", g.tools_deny.join(", ")));
+        }
+        if g.mira == Some(false) {
+            parts.push("no mira unasked".into());
         }
         for (what, value) in [("MCP", &g.mcp), ("plugins", &g.plugins), ("skills", &g.skills)] {
             if let Some(v) = value {
@@ -2508,8 +2582,19 @@ fn render_agents(agents: &[serde_json::Value]) {
         if let Some(message) = a["message"].as_str() {
             line.push_str(&format!("  — {message}"));
         }
+        if let Some(waiting) = waiting_on(&a["background"]) {
+            line.push_str(&format!("  — {waiting}"));
+        }
         println!("{line}");
     }
+}
+
+/// What an idle agent still waits on, in a few words: its background
+/// shells, by what each runs.
+fn waiting_on(background: &serde_json::Value) -> Option<String> {
+    let shells: Vec<&str> = background.as_array()?.iter().filter_map(|b| b["summary"].as_str()).collect();
+    let plural = if shells.len() == 1 { "" } else { "s" };
+    (!shells.is_empty()).then(|| format!("waiting on {} background shell{plural}: {}", shells.len(), shells.join("; ")))
 }
 
 /// An agent's activity: the session's line, then one per subagent with
@@ -2932,8 +3017,10 @@ fn check_lines(check: &cmux_protocol::ComputerCheck) -> Vec<String> {
 }
 
 /// An account as `mira usage` shows it: who it is, then its limits, then
-/// what it used. `now` is in Unix seconds, as `resets_at` is.
-fn usage_lines(account: &cmux_protocol::AccountUsage, now: u64) -> Vec<String> {
+/// what it used. `labelled` when another account of its harness is listed
+/// too, so its label follows the harness. `now` is in Unix seconds, as
+/// `resets_at` is.
+fn usage_lines(account: &cmux_protocol::AccountUsage, labelled: bool, now: u64) -> Vec<String> {
     use cmux_protocol::Login;
     let login = match account.login {
         Login::Subscription => "subscription",
@@ -2945,7 +3032,8 @@ fn usage_lines(account: &cmux_protocol::AccountUsage, now: u64) -> Vec<String> {
     let email = account.email.as_deref().map(|e| format!(" · {e}")).unwrap_or_default();
     let provider = account.provider.as_deref().map(|p| format!(" · via {p}")).unwrap_or_default();
     let note = account.note.as_deref().map(|n| format!(" · {n}")).unwrap_or_default();
-    let mut lines = vec![format!("{} — {login}{plan}{email}{provider}{note}", account.harness.label())];
+    let label = account.label.as_deref().filter(|_| labelled).map(|l| format!(" ({l})")).unwrap_or_default();
+    let mut lines = vec![format!("{}{label} — {login}{plan}{email}{provider}{note}", account.harness.label())];
     for w in &account.limits {
         let resets = match w.resets_at {
             Some(at) if at > now => format!(", resets in {}", until(at - now)),
@@ -3361,12 +3449,23 @@ fn own_job() -> Option<String> {
 /// hands the same bytes to the user's own status line command, its output
 /// and exit code passed through. Nothing here may break the status line:
 /// a failure to read, parse or save is silent, and the user's command
-/// runs whatever happened. No socket, no network: one file write.
+/// runs whatever happened. No socket, no network: one file write, to the
+/// snapshot of the account Claude Code runs on: the `CLAUDE_CONFIG_DIR` it
+/// runs us with, as its child — and only when the session drawing is on
+/// the account that directory is signed in to now.
 fn claude_statusline(run: Option<&str>) -> ! {
     use std::io::Read;
     let mut input = Vec::new();
     let _ = std::io::stdin().read_to_end(&mut input);
-    let _ = cmux_core::usage::save_claude_limits(&cmux_core::usage::claude_limits_path(), &input, now_ms());
+    let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(std::path::PathBuf::from);
+    let dir = config_dir.as_deref();
+    let _ = cmux_core::usage::save_statusline_limits(
+        &cmux_core::usage::claude_limits_path_for(dir),
+        &cmux_core::usage::claude_json_for(dir),
+        &cmux_core::usage::claude_sessions_dir_for(dir),
+        &input,
+        now_ms(),
+    );
     std::process::exit(run.map_or(0, |command| run_statusline(command, &input)))
 }
 
@@ -3396,8 +3495,26 @@ fn claude_hook(event: &str) -> Result<(), String> {
     let tty = own_tty();
     let pane = own_pane();
     let job = own_job();
+    // A session that ends with Claude going on in another (`/clear`,
+    // `/resume`) is no news to the pane: only an exit is reported. The app
+    // decides again from the reason; this keeps an older app, which would
+    // record the ended session, from hearing of the rest.
+    let goes_on = event == "session-end" && !cmux_core::agents::session_end_exits(payload["reason"].as_str());
 
-    if let Some(session_id) = payload["session_id"].as_str() {
+    if event == "session-start" {
+        // Which account the session runs on, for its status line: a file
+        // of its own, as `claude_statusline` finds it.
+        let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(std::path::PathBuf::from);
+        let dir = config_dir.as_deref();
+        let _ = cmux_core::usage::tie_started_session(
+            &cmux_core::usage::claude_json_for(dir),
+            &cmux_core::usage::claude_sessions_dir_for(dir),
+            input.as_bytes(),
+            now_ms(),
+        );
+    }
+
+    if let Some(session_id) = payload["session_id"].as_str().filter(|_| !goes_on) {
         let _ = send_request(Request::AgentSession {
             pane_id: pane.clone(),
             tty: tty.clone(),
@@ -3405,12 +3522,19 @@ fn claude_hook(event: &str) -> Result<(), String> {
             session_id: Some(session_id.to_string()),
             job: job.clone(),
             event: Some(event.to_string()),
+            source: payload["source"].as_str().map(String::from),
             transcript_path: payload["transcript_path"].as_str().map(String::from),
             notification_type: payload["notification_type"].as_str().map(String::from),
             message: payload["message"].as_str().map(String::from),
             model: None,
             context_tokens: None,
             context_window: None,
+            // Claude Code's own, which a hook inherits as it does
+            // CLAUDE_JOB_DIR: a wrapper may have set it.
+            config_dir: std::env::var("CLAUDE_CONFIG_DIR").ok().filter(|d| !d.is_empty()),
+            reason: payload["reason"].as_str().map(String::from),
+            input_messages: Vec::new(),
+            turn_id: None,
             cwd: cmux_core::agents::claude_launch_cwd(event, payload["source"].as_str(), payload["cwd"].as_str()),
         });
     }
@@ -3454,6 +3578,9 @@ fn claude_hook(event: &str) -> Result<(), String> {
 struct Report {
     /// A Codex's last reply.
     message: Option<String>,
+    /// The user messages of the turn a Codex's stop ends, and that turn.
+    input_messages: Vec<String>,
+    turn_id: Option<String>,
     model: Option<String>,
     context_tokens: Option<u64>,
     context_window: Option<u64>,
@@ -3470,7 +3597,7 @@ struct Report {
 /// and a `Notify` with no pane goes to the focused one, which would light
 /// the wrong tab for an agent in another terminal.
 fn agent_hook(harness: cmux_protocol::Harness, event: &str, session_id: Option<String>, report: Report) {
-    let Report { message, model, context_tokens, context_window } = report;
+    let Report { message, input_messages, turn_id, model, context_tokens, context_window } = report;
     let Some(pane) = own_pane() else { return };
     let (pane, tty) = (Some(pane), own_tty());
     let _ = send_request(Request::AgentSession {
@@ -3480,6 +3607,7 @@ fn agent_hook(harness: cmux_protocol::Harness, event: &str, session_id: Option<S
         session_id,
         job: None,
         event: Some(event.to_string()),
+        source: None,
         transcript_path: None,
         notification_type: None,
         message,
@@ -3487,10 +3615,15 @@ fn agent_hook(harness: cmux_protocol::Harness, event: &str, session_id: Option<S
         context_tokens,
         context_window,
         // Claude Code's alone.
+        config_dir: None,
+        reason: None,
+        input_messages,
+        turn_id,
         cwd: None,
     });
     let body = match event {
         "stop" => "finished responding",
+        "stop-failure" => "stopped on an error",
         "notification" => "needs your attention",
         _ => return,
     };
@@ -3502,6 +3635,29 @@ fn agent_hook(harness: cmux_protocol::Harness, event: &str, session_id: Option<S
         job: None,
         kind: cmux_core::agents::hook_notify_kind(event, None, None),
     });
+}
+
+/// agy runs this on each of the events our hook names, with a JSON
+/// payload on stdin, and reads a JSON object back from stdout. It answers
+/// first, whatever follows: `{}`, or at a role's session start its prompt
+/// ([`cmux_core::antigravity_integration::hook_answer`]); a hook that
+/// fails or prints anything else would get in agy's way. Then it reports,
+/// as [`agent_hook`] does — nothing outside a Mirador pane.
+fn agy_hook() {
+    use std::io::Read;
+    let mut input = String::new();
+    let _ = std::io::stdin().read_to_string(&mut input);
+    let payload = serde_json::from_str(&input).unwrap_or(serde_json::Value::Null);
+    let answer = cmux_core::antigravity_integration::hook_answer(&payload, || {
+        std::fs::read_to_string(std::env::var_os(cmux_core::agents::AGY_PROMPT)?).ok()
+    });
+    // Not `println!`, which panics on a closed stdout.
+    let _ = writeln!(std::io::stdout(), "{answer}");
+    let _ = std::io::stdout().flush();
+    if let Some(report) = cmux_core::antigravity_integration::hook_report(&payload) {
+        let model = Report { model: report.model, ..Report::default() };
+        agent_hook(cmux_protocol::Harness::Antigravity, report.event, report.session, model);
+    }
 }
 
 /// Codex runs this after each turn, with its JSON last. It must never
@@ -3523,7 +3679,11 @@ fn codex_notify(args: &[String]) {
     // The turn's last reply rides along as the message, for a Telegram
     // bridge to pass on: a stop's status ignores it.
     let message = cmux_core::codex_trail::notify_last_message(payload);
-    let report = Report { message, ..Report::default() };
+    // And what it ran on: a message handed over with `codex queue` is
+    // delivered by now, though no rollout of it is read (a remote Codex).
+    let input_messages = cmux_core::codex_trail::notify_input_messages(payload);
+    let turn_id = cmux_core::codex_trail::notify_turn(payload);
+    let report = Report { message, input_messages, turn_id, ..Report::default() };
     agent_hook(cmux_protocol::Harness::Codex, "stop", cmux_core::codex_trail::notify_thread(payload), report);
 }
 
@@ -3584,10 +3744,11 @@ fn own_path() -> Result<std::path::PathBuf, String> {
     }
 }
 
-/// Idempotently installs (or removes) the Mirador hooks in
-/// ~/.claude/settings.json and the `/mira-diff` and `mira` skills beside
-/// them, then Mirador's notify in Codex's config.toml, its Pi extension and
-/// its OpenCode plugin.
+/// Idempotently installs (or removes) the Mirador hooks in each Claude
+/// Code account's settings.json (`~/.claude`, `$CLAUDE_CONFIG_DIR` and the
+/// `claudeAccounts`) and the `/mira-diff` and `mira` skills beside them,
+/// then Mirador's notify in Codex's config.toml, its Pi extension, its
+/// OpenCode plugin and its Antigravity hooks.
 fn hooks(action: &str) -> Result<(), String> {
     use cmux_core::claude_integration::{self, Action};
     let action = match action {
@@ -3596,7 +3757,7 @@ fn hooks(action: &str) -> Result<(), String> {
         other => return Err(format!("unknown hooks action `{other}` (setup|remove)")),
     };
     let mira = own_path()?;
-    for line in claude_integration::all_hooks(action, &mira)? {
+    for line in claude_integration::all_hooks(action, &mira, &[])? {
         println!("{line}");
     }
     if action == Action::Setup {
@@ -3620,6 +3781,16 @@ fn install() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_idle_agent_s_line_names_the_shells_it_waits_on() {
+        let one = serde_json::json!([{ "id": "b1", "summary": "Run the tests", "startedMs": 1 }]);
+        assert_eq!(waiting_on(&one).as_deref(), Some("waiting on 1 background shell: Run the tests"));
+        let two = serde_json::json!([{ "id": "b1", "summary": "Serve" }, { "id": "b2", "summary": "Test" }]);
+        assert_eq!(waiting_on(&two).as_deref(), Some("waiting on 2 background shells: Serve; Test"));
+        assert_eq!(waiting_on(&serde_json::json!([])), None);
+        assert_eq!(waiting_on(&serde_json::Value::Null), None, "an older app sends none");
+    }
 
     /// A Pi's activity is what it reported, and nothing it never counted:
     /// no tokens, no subagents, no cost.
@@ -3652,6 +3823,7 @@ mod tests {
             profile: None,
             tools_allow: vec![],
             tools_deny: vec![],
+            mira: None,
             mcp: None,
             plugins: None,
             skills: None,
@@ -3723,6 +3895,7 @@ mod tests {
         let rtx = Gpu {
             index: 0,
             name: "NVIDIA GeForce RTX 4090".into(),
+            label: String::new(),
             utilization_percent: Some(87.4),
             memory_used_bytes: Some(20 * gib),
             memory_total_bytes: Some(24 * gib),
@@ -3735,6 +3908,7 @@ mod tests {
         let t4 = Gpu {
             index: 1,
             name: "Tesla T4".into(),
+            label: String::new(),
             utilization_percent: None,
             memory_used_bytes: None,
             memory_total_bytes: None,
@@ -3754,6 +3928,7 @@ mod tests {
         let m1 = Gpu {
             index: 0,
             name: "Apple M1".into(),
+            label: String::new(),
             utilization_percent: Some(9.0),
             memory_used_bytes: Some(477_544_448),
             memory_total_bytes: None,
@@ -3779,6 +3954,8 @@ mod tests {
             login: Login::Subscription,
             plan: Some("claude_max".into()),
             email: Some("you@example.com".into()),
+            label: None,
+            config_dir: None,
             note: None,
             provider: None,
             limits: vec![],
@@ -3790,7 +3967,7 @@ mod tests {
             in_use: true,
         };
         assert_eq!(
-            usage_lines(&claude, now),
+            usage_lines(&claude, false, now),
             ["Claude Code — subscription (claude_max) · you@example.com", "  last 5h: 950 tokens", "  last 7d: 1.2M tokens"]
         );
         let codex = AccountUsage {
@@ -3798,6 +3975,8 @@ mod tests {
             login: Login::ApiKey,
             plan: None,
             email: None,
+            label: None,
+            config_dir: None,
             note: None,
             provider: None,
             as_of: None,
@@ -3814,7 +3993,7 @@ mod tests {
             in_use: true,
         };
         assert_eq!(
-            usage_lines(&codex, now),
+            usage_lines(&codex, false, now),
             [
                 "Codex — API key",
                 "  weekly 71% used, resets in 3d 4h",
@@ -3830,11 +4009,11 @@ mod tests {
             note: Some("AZURE_KEY not set".into()),
             ..codex.clone()
         };
-        assert_eq!(usage_lines(&gateway, now)[0], "Codex — API key · via Azure OpenAI · llm.example:4000 · AZURE_KEY not set");
+        assert_eq!(usage_lines(&gateway, false, now)[0], "Codex — API key · via Azure OpenAI · llm.example:4000 · AZURE_KEY not set");
         let declined = AccountUsage { email: None, note: Some("API key in env, declined".into()), ..claude.clone() };
-        assert_eq!(usage_lines(&declined, now)[0], "Claude Code — subscription (claude_max) · API key in env, declined");
+        assert_eq!(usage_lines(&declined, false, now)[0], "Claude Code — subscription (claude_max) · API key in env, declined");
         let either = AccountUsage { login: Login::PlanOrApiKey, email: None, ..claude.clone() };
-        assert_eq!(usage_lines(&either, now)[0], "Claude Code — plan or API key (claude_max)");
+        assert_eq!(usage_lines(&either, false, now)[0], "Claude Code — plan or API key (claude_max)");
         let at = 1_800_000_000_000;
         let full = AccountUsage {
             limits: vec![LimitWindow {
@@ -3849,13 +4028,18 @@ mod tests {
             ..claude.clone()
         };
         assert_eq!(
-            usage_lines(&full, now)[1..3],
+            usage_lines(&full, false, now)[1..3],
             ["  5h limit reached, resets in 1h 0m".to_string(), format!("  as of {}", cmux_core::usage::local_clock(at))]
         );
         let how = AccountUsage { limits_note: Some("Limits appear after Claude Code's next reply.".into()), ..claude.clone() };
-        assert_eq!(usage_lines(&how, now)[1], "  Limits appear after Claude Code's next reply.");
-        let signed_out = AccountUsage { login: Login::None, plan: None, email: None, ..claude };
-        assert_eq!(usage_lines(&signed_out, now)[0], "Claude Code — not signed in");
+        assert_eq!(usage_lines(&how, false, now)[1], "  Limits appear after Claude Code's next reply.");
+        let signed_out = AccountUsage { login: Login::None, plan: None, email: None, ..claude.clone() };
+        assert_eq!(usage_lines(&signed_out, false, now)[0], "Claude Code — not signed in");
+        // Beside another Claude account, each says which it is; alone, its
+        // label adds nothing.
+        let work = AccountUsage { label: Some("Work".into()), email: None, ..claude };
+        assert_eq!(usage_lines(&work, true, now)[0], "Claude Code (Work) — subscription (claude_max)");
+        assert_eq!(usage_lines(&work, false, now)[0], "Claude Code — subscription (claude_max)");
     }
 
     #[test]
@@ -3924,6 +4108,12 @@ mod tests {
             panic!()
         };
         assert_eq!((message.join(" ").as_str(), card.as_deref()), ("use -v", Some("ab12")));
+        let Command::Agent { action: AgentAction::Send { message, now, force, wait, .. } } =
+            parse(&["agent", "send", "worker", "--now", "--force", "stop", "--wait"])
+        else {
+            panic!()
+        };
+        assert_eq!((message.join(" ").as_str(), now, force, wait), ("stop", true, true, true));
     }
 
     #[test]

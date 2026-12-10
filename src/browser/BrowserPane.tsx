@@ -10,6 +10,7 @@ import {
   setBrowserVisible,
 } from "../bindings";
 import { atFullSize, useBoardStore } from "../state/boardStore";
+import { useConfigStore } from "../state/configStore";
 import { useUiStore } from "../state/uiStore";
 
 interface Props {
@@ -80,6 +81,12 @@ export function BrowserPane({ paneId, url, focused, board, walled = false }: Pro
     // titlebar. A platform that inset the same amount at the bottom would
     // read identically here and push every page down by it — so if pages
     // ever sit low on some platform, this line is the one to doubt.
+    //
+    // And a third: the host webview is zoomed by `uiScale`, so its CSS
+    // pixels are not the window's logical ones. A logical pixel is
+    // uiScale CSS pixels; every length that crosses to Rust is multiplied
+    // by it. The child webview is not zoomed: its page keeps its own size.
+    const uiScale = () => useConfigStore.getState().config?.uiScale ?? 1;
     const viewportInset = async () => {
       try {
         const win = getCurrentWindow();
@@ -87,7 +94,7 @@ export function BrowserPane({ paneId, url, focused, board, walled = false }: Pro
           win.innerSize(),
           win.scaleFactor(),
         ]);
-        return Math.max(0, inner.height / scale - window.innerHeight);
+        return Math.max(0, inner.height / scale - window.innerHeight * uiScale());
       } catch {
         return 0;
       }
@@ -107,7 +114,8 @@ export function BrowserPane({ paneId, url, focused, board, walled = false }: Pro
       // up there, and a hidden one's place doesn't matter, so it stops at
       // the top.
       const y = Math.max(rect.y, 0);
-      void setBrowserBounds(paneId, rect.x, y + inset, rect.width / zoom, rect.height / zoom);
+      const ui = uiScale();
+      void setBrowserBounds(paneId, rect.x * ui, y * ui + inset, (rect.width * ui) / zoom, (rect.height * ui) / zoom);
     };
     reportRef.current = report;
 
@@ -132,7 +140,17 @@ export function BrowserPane({ paneId, url, focused, board, walled = false }: Pro
     // Rect changes that don't resize the element (divider drags move
     // siblings, tab switches) — a slow poll catches strays cheaply.
     const poll = setInterval(report, 1000);
+    // A new uiScale moves every page at once, and changes the inset's
+    // measure: both again, now.
+    const unsubscribeScale = useConfigStore.subscribe((now, before) => {
+      if (now.config?.uiScale === before.config?.uiScale) return;
+      void viewportInset().then((v) => {
+        inset = v;
+        report();
+      });
+    });
     return () => {
+      unsubscribeScale();
       observer.disconnect();
       clearInterval(poll);
       clearInterval(remeasure);

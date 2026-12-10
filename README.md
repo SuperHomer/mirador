@@ -14,6 +14,14 @@ downloads, the feature tour and the keybinding reference.
 
 - **Terminal core**: tabs, horizontal/vertical splits, WebGL rendering with
   fallback, flow-controlled PTY streaming (fast `cat`s can't freeze the UI)
+- **Clickable paths**: a path a terminal prints — absolute, `~/…`, or
+  relative to the pane's directory, `src/main.rs:42:7` included — is a
+  link when it exists. A click shows a file selected in Finder, Explorer
+  or the file manager, never opens or runs it, and opens a folder. With
+  `markdownClick` set to `"view"`, a Markdown file opens in a Markdown
+  pane instead, in a split or a tab (`markdownOpensIn`); any other file is
+  still only revealed. OSC 8 `file://` links (`ls --hyperlink`) do the
+  same. Not in SSH panes: their paths are on the other computer
 - **Vertical sidebar** with per-tab git branch, PR status (`gh`), listening
   port chips, cwd, and notifications
 - **Agent notifications**: panes get an attention ring and tabs light up on
@@ -31,14 +39,15 @@ downloads, the feature tour and the keybinding reference.
   for its agents' live terminals in one grid — Claude Code, Codex,
   OpenCode, Pi, Gemini CLI, Amp, Aider and more, found by their process —
   each with its role, model and (Claude Code) whether it is working, idle,
-  or waiting on you; type into any of them from there. The tab's other
-  panes — terminals, browsers, diffs and graphs — come after them as
-  **Tools**, live too, and the sidebar lists them under the tab. The same
-  key switches back, and each tab remembers its view across restarts. The
-  sidebar's **Splits · Wall · Tasks · Board** switch turns it over to the
-  tab's task board.
+  or waiting on you — an idle one also says which background shells it
+  left running, until each ends; type into any of them from there. The
+  tab's other panes — terminals, browsers, diffs and graphs — come after
+  them as **Tools**, live too, and the sidebar lists them under the tab.
+  The same key switches back, and each tab remembers its view across
+  restarts. The sidebar's **Splits · Wall · Tasks · Board** switch turns
+  it over to the tab's task board.
   **Agent roles** (`.mirador/roles/*.md` in the repository, or your own)
-  start Claude Code, Codex, Pi or OpenCode with their own model, prompt
+  start Claude Code, Codex, Pi, OpenCode or Antigravity with their own model, prompt
   and shared way of working (`mira agent new --role reviewer "…"`). **Teams**
   (`.mirador/teams/*.md`) start several in a tab of their own, each told
   its teammates, and stay tracked across restarts (`mira team start`)
@@ -103,14 +112,18 @@ downloads, the feature tour and the keybinding reference.
   `externalEditor`; a changed file's *diff* button opens the diff of that
   file alone
 - **Account usage**, always in the sidebar: a row per Claude Code or
-  Codex account you use, its most used limit filling up; open one for its
+  Codex account you use, and Antigravity's weekly quota, its most used limit filling up; open one for its
   plan, reset times and tokens over 5 hours and 7 days, with a cost for
   Claude Code on an API key where the model's price is known. Claude's
   plan limits come from Claude Code's status line once `mira hooks setup`
   wraps it (your own line still shows), or read "limit reached" after a
   refused request. An account on a gateway or a custom Codex provider
-  says where it connects. The Usage pane (`mira usage --tab`, *App: Usage*) and
-  `mira usage` show it in full. Read from local files, never the network
+  says where it connects. Two Claude Code accounts — work and personal,
+  each in its own config directory — are two rows, each with its own
+  limits (*Several Claude accounts*, below). The Usage pane
+  (`mira usage --tab`, *App: Usage*) and `mira usage` show it in full.
+  Read from local files, never the network — except Antigravity's, which
+  only agy can ask Google for (`agy usage --json`, every 5 minutes)
 - **GPU pane** (`mira gpu --tab`, or *App: GPU* in the palette): each
   GPU's load, memory and temperature and the processes holding it, read
   again every 2 seconds. From `nvidia-smi` wherever it is installed; on
@@ -145,13 +158,15 @@ downloads, the feature tour and the keybinding reference.
   line with). Mirador offers to set it up on first launch when it finds
   Claude Code (or: palette → *Set Up Claude Code Integration*, or
   `mira install && mira hooks setup`)
-- **Codex, Pi and OpenCode**: the same setup also lights their tabs
+- **Codex, Pi, OpenCode and Antigravity**: the same setup also lights their tabs
   when a turn ends, for each one installed — a `notify` in
   `~/.codex/config.toml` (yours still runs), an extension at
   `~/.pi/agent/extensions/mira.ts`, a plugin in
-  `~/.config/opencode/plugins/mira/` — and `mira hooks remove` puts each
-  back. Codex says only when a turn ends, never that it waits on you; Pi
-  asks no permissions. The app's own repair, when it has moved, re-points
+  `~/.config/opencode/plugins/mira/`, a hook named `mira` in agy's
+  `~/.gemini/config/hooks.json` (yours kept) — and `mira hooks remove`
+  puts each back. Codex says only when a turn ends, never that it waits
+  on you; Pi asks no permissions, and agy has no hook for its own. An
+  Antigravity role gets its prompt through that hook, so it needs it. The app's own repair, when it has moved, re-points
   Claude Code's hooks alone
 - **Updates**: checks on launch and offers an in-app install; payloads are
   signed, so a tampered release cannot install even though the app carries
@@ -176,7 +191,7 @@ by hand instead (the CLI ships inside the app):
 
 ```bash
 /Applications/Mirador.app/Contents/MacOS/mira install   # → ~/.local/bin/mira
-mira hooks setup                                        # Claude Code, Codex, Pi, OpenCode
+mira hooks setup                                        # Claude Code, Codex, Pi, OpenCode, Antigravity
 ```
 
 Release builds are signed with a Developer ID and notarized by Apple, so
@@ -206,7 +221,7 @@ terminal afterwards) and installs the hooks:
 
 ```powershell
 & "$env:LOCALAPPDATA\Mirador\mira.exe" install
-mira hooks setup        # Claude Code, Codex, Pi, OpenCode
+mira hooks setup        # Claude Code, Codex, Pi, OpenCode, Antigravity
 ```
 
 **PowerShell or Git Bash?** Either — panes are ConPTY sessions, so any
@@ -223,18 +238,21 @@ status light up. Nothing needs Git Bash. If you want it anyway:
 `mira run "npm test"` hands the command to whichever shell that is, so
 quoting follows your shell's rules.
 
-**Which ConPTY?** Panes run under the first `conpty.dll` Windows finds,
-and that can be another program's: WezTerm puts one on PATH, with its own
-`OpenConsole.exe`, and with it installed every pane runs under that one
-instead of Windows' own. The two draw a resized screen differently.
-`conpty` picks: `"auto"` (that, the default), `"system"` (Windows' own,
-whatever is on PATH), or a folder holding `conpty.dll` and the
+**Which ConPTY?** Panes run under Windows' own ConPTY, whatever else is
+installed. Another program can bring its own: WezTerm puts a `conpty.dll`
+on PATH, with its own `OpenConsole.exe`, and the two draw a resized screen
+differently. `conpty` picks: `"system"` (Windows' own, the default),
+`"auto"` (the first `conpty.dll` Windows finds, one on PATH included,
+else Windows' own), or a folder holding `conpty.dll` and the
 `OpenConsole.exe` it starts, such as WezTerm's. The Settings pane offers
-every folder on PATH that has one.
+every folder on PATH that has one. If you use WezTerm and want its
+ConPTY in Mirador, set `"auto"` or WezTerm's folder: up to v0.1.49,
+`"auto"` was the default, and panes on a machine with WezTerm ran under
+WezTerm's.
 
 ```jsonc
 // %APPDATA%\mirador\mirador.json
-{ "conpty": "system" }
+{ "conpty": "C:\\Program Files\\WezTerm" }
 ```
 
 It applies to new panes. With `persistSessions` off the app runs panes
@@ -397,6 +415,7 @@ pairs macOS spells with Shift take a second letter instead.
 | ⌘I | Ctrl+Shift+I | Inbox |
 | ⌘B | Ctrl+Shift+B | toggle sidebar |
 | ⌘C / ⌘V (menu) | Ctrl+Shift+C / Ctrl+Shift+V | copy / paste |
+| ⌘F | Ctrl+Shift+F | find in the focused terminal (Settings: its search) |
 | ⌘= / ⌘- | Ctrl+= or Ctrl+Plus / Ctrl+Minus | zoom the terminals in / out |
 | — | Ctrl+0 | reset the terminals' zoom |
 
@@ -418,6 +437,11 @@ All rebindable in `mirador.json`, where `+` and `-` are spelled `plus` and
 with them types nothing a shell needs. Plus is the numpad's, or Shift and
 whichever key makes `+` on your layout.
 
+In a pane running Claude Code, Shift+Enter starts a new line, as it does
+in Claude Code elsewhere, instead of sending the message: Mirador sends it
+as Alt/Option+Enter, which Claude Code reads as a new line. In a shell or
+another agent, Shift+Enter is Enter, as before.
+
 ### The menu bar (macOS)
 
 On macOS the menu bar lists every palette action by area — Mirador, File,
@@ -438,6 +462,15 @@ Reset Terminal Zoom* (Ctrl+0, or the palette on macOS, where ⌘0 fits the
 board) removes it again. A program in the terminal that reads the mouse,
 such as tmux or vim with the mouse on, gets Ctrl + wheel itself; the keys
 still zoom there. On the board, Ctrl + wheel zooms the board, as before.
+
+`uiScale` sets the size of the whole window — sidebar, panes and
+terminals alike — as a browser's page zoom does. `1` is the standard
+size; it takes 0.75–1.5, and terminal zoom still works on top of it. A
+browser pane's page keeps its own size.
+
+```json
+{ "uiScale": 1.25 }
+```
 
 On macOS, Option types the character your layout puts there — `[ ] { } |`
 on Swiss, German, French and other non-US layouts — rather than acting as
@@ -500,6 +533,32 @@ The sidebar's Usage section shows this computer's GPUs under the accounts,
 a line each. `"sidebarGpu": false` hides them, and they are no longer
 read; it is also in *App: Settings*.
 
+## Several Claude accounts
+
+Claude Code keeps each account in a config directory of its own, picked
+with `CLAUDE_CONFIG_DIR` (`alias claude-work='CLAUDE_CONFIG_DIR=~/.claude-work claude'`).
+Usage shows each as its own row — sidebar, Usage pane and `mira usage` —
+with its own plan, limits and tokens, named so the two can be told apart:
+the name you gave it, else its organization or email domain, never the
+whole email. The accounts shown are:
+
+- the default one, `~/.claude` (or the app's own `CLAUDE_CONFIG_DIR`);
+- each in `claudeAccounts` (in the sidebar, like any account, once it is
+  signed in or used);
+- each a running Claude Code agent was started with, found from its
+  process's `CLAUDE_CONFIG_DIR` (macOS and Linux) or the transcript its
+  hooks report.
+
+```jsonc
+{ "claudeAccounts": [{ "name": "Work", "configDir": "~/.claude-work" }] }
+```
+
+`mira hooks setup` sets up the hooks, skills and status line in each:
+`~/.claude`, `$CLAUDE_CONFIG_DIR` and every `claudeAccounts` directory
+(the app's *Set up* also the ones agents run in), since each has its
+own `settings.json`. An agent off the default account says which it is
+on in its status bar.
+
 ## Where the editor, diffs and the graph open
 
 Opened from the app — the palette, a frame's + menu, the wall — the roles,
@@ -521,6 +580,18 @@ ignore these keys and keep their own `--tab` flag — which reuses the same
 way: `mira graph --tab` and `mira agent edit --tab` focus the graph or
 editor already open on that repository and print its pane, and open one
 only when there is none.
+
+A Markdown file whose path a terminal prints is revealed when clicked,
+as any other file. `markdownClick` set to `"view"` opens it in a
+Markdown pane instead, as `mira md` does, and `markdownOpensIn` says
+where: `"split"`, the default, beside the pane clicked, or `"tab"`, which
+shows a pane already on that file again. A file that only looks like
+Markdown — a `notes.md` linked to a script — is still only revealed.
+Settings shows `markdownOpensIn` only once `markdownClick` is `"view"`.
+
+```jsonc
+{ "markdownClick": "view", "markdownOpensIn": "tab" }
+```
 
 ## Opening a pane in your editor
 
@@ -571,7 +642,8 @@ You implement what the plan says, one step at a time.
 (`low`, `medium`, `high`, `xhigh`, `max`), Codex as
 `model_reasoning_effort` (the same, plus `ultra`, which only some models
 take), Pi as `--thinking` (`off`, `minimal`, `low`, `medium`, `high`,
-`xhigh`, `max`); OpenCode takes none. Absent, the harness's default. Any
+`xhigh`, `max`), Antigravity as `--effort` (as Claude Code); OpenCode
+takes none. Absent, the harness's default. Any
 other value, upper case included, greys the role out with the values it
 takes.
 
@@ -622,9 +694,10 @@ You draw charts from the data you are given.
 
 A field left out changes nothing; an empty list means none. Mirador gives
 them to Claude Code as a settings file (`--settings`), and passes the same
-file again when the conversation resumes after a restart — if that file is
-gone, the pane comes back as a plain shell rather than an agent with every
-tool. For `skills` and `plugins` it first asks Claude Code, in the agent's
+file again when the conversation resumes after a restart. If that file is
+gone, a role that limits something — or one no longer found, whose
+limits are unknown — comes back as a plain shell rather than an agent
+with every tool; any other agent resumes without it. For `skills` and `plugins` it first asks Claude Code, in the agent's
 directory, which ones exist (a `claude -p` that is stopped before it calls
 a model), so every other one can be switched off; a name that matches
 nothing stops the launch and lists what there is. Skills left out are
@@ -634,8 +707,38 @@ hidden from the agent, not from you: `/name` still works when you type it.
 `tools.allow` is refused in `.mirador/roles` — rules given at launch are
 Claude Code's highest-priority settings, and would skip the trust prompt
 it shows before a project's own settings apply. Put `allow` in a role of
-your own. Codex, Pi and OpenCode roles cannot be limited yet: one with
+your own. Codex, Pi, OpenCode and Antigravity roles cannot be limited yet: one with
 any of these fields does not start.
+
+**Every Claude Code agent may run the `mira` a team needs, unasked** — a
+role's or plain, a team member, one on a remote: `agent send`, `agent
+wait`, `agent list`, `agent activity`, `agent history`, `agent trail`,
+`agent roles`, `team list`, `team clear`, `task`, `notify`, `read-screen`
+and `list-tabs`, whether it calls `mira` bare, by the app's full path, or
+by that path quoted, as a team's prompt does. Only those: a repository's
+role gets them too, so whatever types into a pane or starts or ends
+something — `send-input`, `new-tab`, `run`, `agent new`, `team start`,
+`quit`, `browser` — still asks. So does `--force` on `agent send` and
+`team clear`, which would answer another member's permission prompt —
+even in a role of yours that allows `Bash(mira *)`: in Claude Code, ask
+beats allow. `--now` on `agent send`, which answers no prompt, does not.
+
+```markdown
+---
+mira: false                              # every mira asks again
+tools:
+  deny: ["Bash(mira team clear *)"]      # or take back just one, for good
+---
+```
+
+`mira: false` (Claude Code roles only; a repository's may set it) puts
+every `mira` back behind the prompt; `tools.deny` refuses one outright,
+since deny beats allow — write it for each spelling the agent may use,
+bare and the full path. To allow more, list it in `tools.allow` in a role
+of your own. The other harnesses need none of this: Codex reaches the
+app's socket from its sandbox, so its `mira` runs like any command in
+it, under whatever approval policy your Codex has; Pi asks no
+permissions; OpenCode allows every tool unless its config says otherwise.
 
 **Edit them in the app:** *Agents: Edit Roles, Ways & Teams* in the palette (or
 `mira agent edit`) opens a pane — from the app in a tab of its own (see
@@ -679,15 +782,18 @@ that pane's directory: `claude --model … --effort …
 model_reasoning_effort=… --profile … -c developer_instructions=…`, `pi
 --model … --thinking … --append-system-prompt … --name <role>`, or
 `opencode --standalone` with its model and prompt in
-`OPENCODE_CONFIG_CONTENT`. (`mira
+`OPENCODE_CONFIG_CONTENT`, or `MIRA_AGY_PROMPT=<prompt file> agy --model …
+--effort …`, whose prompt agy's `SessionStart` hook hands it (not on
+Windows yet). (`mira
 agent new --tab` gives it a tab of its own instead.) Codex also gets a
 permissions profile — the one it would run on anyway, plus Mirador's socket
 and nothing else — so `mira agent send` and `wait` work from inside its
 sandbox; not when your Codex config uses `sandbox_mode`, gives full access,
 or cannot be read. Exiting the agent
 leaves the shell; restarting Mirador resumes the conversation — Claude
-Code's, Codex's with `codex resume`, or a Pi's or an OpenCode's, started
-on an id Mirador picked and given it again — on the role's model and
+Code's, Codex's with `codex resume`, a Pi's or an OpenCode's, started
+on an id Mirador picked and given it again, or an Antigravity's with
+`agy --conversation`, the id its hook recorded — on the role's model and
 effort, with its prompt. A Pi or an OpenCode cleared with `mira agent
 clear` comes back without a conversation: its `/new` started one whose id
 Mirador does not learn, and the cleared one is not brought back. Only
@@ -724,8 +830,10 @@ until gate has read the diff.
 
 `mira team start squad "add OAuth"` (or the palette's *Agents: Start Team…* ›
 *squad*) opens the tab with every member in an even grid, its `⚑` mark in
-the sidebar. The palette then asks *Path*: *Current path*, or *Select a
-path…*, a folder dialog here (`mira team start squad --cwd ../api`):
+the sidebar. The palette then asks *Path*: *Default folder* first, your
+`defaultCwd` unless it is the pane's own (Enter takes it), *Current
+path*, or *Select a path…*, a folder dialog here
+(`mira team start squad --cwd ../api`):
 every member works there, with the team that folder sees. When there is
 a remote to offer — a computer saved, or the remote pane it was started
 from — *Where* comes first (*This computer*, that pane's host, or a
@@ -840,6 +948,17 @@ hooks: Claude Code's, Pi's and OpenCode's from `mira hooks setup`, and a
 Codex's through the `notify` every Codex Mirador starts is given (setup
 puts it in Codex's config for one you start yourself).
 
+A message an agent received this way is drawn in its own color in that
+agent's pane, header and text, so it stands apart from your own prompts:
+`agentMessageColor` in `mirador.json`, a hex color (violet, `#8b5cf6`, by
+default), or `"none"` to leave messages as the agent draws them. It is
+found on the screen, so a message with a blank line in it is colored up
+to that line.
+
+```json
+{ "agentMessageColor": "#e0700b" }
+```
+
 `team restart` types a member's command back into its pane when its shell
 is idle — never into a shell running something else, which it reports as
 `busy` — and opens a new pane beside a teammate for one whose pane was
@@ -863,7 +982,7 @@ agents' real terminals, moved there while the wall is on screen, so you
 can type into one to answer a permission prompt without leaving the wall;
 the keyboard goes to the focused agent's tile when the wall comes up. A
 new agent from **+ New**, in the bar over the wall — a role of the
-repository, or plain Claude Code, Codex, Pi or OpenCode, with an
+repository, or plain Claude Code, Codex, Pi, OpenCode or Antigravity, with an
 optional first message that also
 becomes its card — splits the tab under the wall and gets a tile. A tab
 with neither agents nor tools yet shows its roles and teams there
@@ -951,7 +1070,7 @@ hides and shows the sidebar, as `mod+B` does. Then come the tab's name
 and the branch of its focused pane. At its right is **+ New**: a
 terminal, in a new tab (`mod+T`) or a split, right or down; an agent,
 with an optional first message, then a role of the repository, plain
-Claude Code, Codex, Pi or OpenCode, or a team; a diff; the commit
+Claude Code, Codex, Pi, OpenCode or Antigravity, or a team; a diff; the commit
 graph; or a
 browser. Each row runs the same
 command as its key or the palette, and shows its shortcut when one is
@@ -1058,7 +1177,9 @@ there is somewhere else to run it: *Where* lists *This computer*, *On
 <host>* for the remote pane it was started from (unless a saved
 computer is that remote), and *On <name>* for each saved computer, the
 one the pane is on first, each with its host and directory. Then *Path*
-asks in which directory: *Current path*, the place's own, or *Select a
+asks in which directory: on this computer *Default folder* first, your
+`defaultCwd` when it is another folder; then *Current path*, the
+place's own, or *Select a
 path…* — a folder dialog here; on a remote, a path you type, its
 directories there completed as you go. It is asked wherever the app
 starts one: the palette, *+ New*, the empty wall, the role and team
@@ -1067,7 +1188,7 @@ gets *Path*, so it can start in another folder. There is no *Where*,
 and an agent starts here at once, when there is no choice:
 
 - from a local pane, with no computer saved;
-- for Codex, Pi or OpenCode, a role a remote cannot take (one that
+- for Codex, Pi, OpenCode or Antigravity, a role a remote cannot take (one that
   keeps only some skills or plugins), or a team with such a member;
 - for a role started in a team's tab: it joins that team, and runs
   where the team runs;
@@ -1151,7 +1272,7 @@ reaches this Mirador whatever the remote's Claude Code settings hold. The
 status line is not installed there — that is yours. Nothing of this
 machine's logins is copied.
 
-Not done yet: Codex, Pi or OpenCode on a remote; a role that keeps only
+Not done yet: Codex, Pi, OpenCode or Antigravity on a remote; a role that keeps only
 some skills or plugins; resuming a save of a member there (`team save`
 and `agent save` write one, but a resume starts it on this computer,
 where its conversation is not); and Windows remotes, or Mirador on

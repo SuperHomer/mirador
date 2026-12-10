@@ -31,6 +31,8 @@ pub fn builtin_ui() -> UiColors {
         tint_info: "#1e2433".into(),
         tint_warn: "#2e2c25".into(),
         tint_error_row: "#3b2a33".into(),
+        find_match: find_match("#1e1e2e", "#cdd6f4", "#f9e2af"),
+        find_active_match: find_active_match("#1e1e2e", "#cdd6f4", "#f9e2af"),
         on_needs_you: "#181825".into(),
         categorical: ["#89b4fa", "#a6e3a1", "#f9e2af", "#f38ba8", "#cba6f7", "#94e2d5", "#fab387", "#b4befe"]
             .map(String::from)
@@ -270,8 +272,34 @@ fn tints(bg: &str, text: &str, needs_you: &str, info: &str, warn: &str, error: &
         tint_info: mix(bg, info, 0.05),
         tint_warn: mix(bg, warn, 0.07),
         tint_error_row: mix(bg, error, 0.12),
+        find_match: find_match(bg, text, warn),
+        find_active_match: find_active_match(bg, text, warn),
         ..builtin_ui()
     }
+}
+
+/// Every find match's background in a terminal. A match changes a cell's
+/// background, never its text, and a dark theme's yellow is pale: Mocha's
+/// light text vanished on its #f9e2af. So the yellow goes only as far
+/// into the background as the text still reads.
+fn find_match(bg: &str, text: &str, yellow: &str) -> String {
+    toward(bg, yellow, 0.35, text, 3.5)
+}
+
+/// The current match's: stronger, at a lower contrast, since the find bar
+/// also outlines it in the yellow itself.
+fn find_active_match(bg: &str, text: &str, yellow: &str) -> String {
+    toward(bg, yellow, 0.7, text, 3.0)
+}
+
+/// `bg` moved toward `color` by `most`, stepped down by 0.05 until `text`
+/// reads on it at `min_contrast`; `bg` itself when no step does.
+fn toward(bg: &str, color: &str, most: f64, text: &str, min_contrast: f64) -> String {
+    (1..=(most / 0.05).round() as u32)
+        .rev()
+        .map(|step| mix(bg, color, f64::from(step) * 0.05))
+        .find(|c| contrast(text, c) >= min_contrast)
+        .unwrap_or_else(|| bg.to_string())
 }
 
 /// The ink for small text on `fill`: the panel colour, else the text, if
@@ -534,6 +562,18 @@ mod tests {
         let mut c = dracula();
         c.palette[1] = "nope".into();
         assert_eq!(derive_ui(&c).danger, builtin_ui().danger);
+    }
+
+    #[test]
+    fn find_matches_keep_their_text_readable() {
+        for (name, ui) in [("builtin", builtin_ui()), ("latte", catppuccin_latte_ui())] {
+            let plain = contrast(&ui.text, &ui.find_match);
+            let active = contrast(&ui.text, &ui.find_active_match);
+            assert!(plain >= 3.5, "{name}: text on a match is {plain:.2}:1");
+            assert!(active >= 3.0, "{name}: text on the current match is {active:.2}:1");
+            assert_ne!(ui.find_match, ui.find_active_match, "{name}: the current match stands out");
+            assert_ne!(ui.find_match, ui.bg, "{name}: a match shows at all");
+        }
     }
 
     #[test]

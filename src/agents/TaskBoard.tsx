@@ -28,7 +28,7 @@ import { useWorkspaceStore } from "../state/workspaceStore";
 import { percent, useAgentActivity } from "./ActivityPanel";
 import { AskingLine } from "./AskingLine";
 import { showOnWall } from "./showOnWall";
-import { STATUS_LABEL, StatusMark } from "./StatusMark";
+import { STATUS_LABEL, StatusMark, shellList, waitingOn } from "./StatusMark";
 import { elapsed } from "./time";
 
 type Props = {
@@ -661,7 +661,7 @@ function LaneRow({
   const head = (
     <div className={`tb-lane-agent${a ? "" : " none"}`}>
       <div className="tb-lane-name">
-        {a ? <StatusMark status={a.status} small /> : null}
+        {a ? <StatusMark status={a.status} background={a.background} small /> : null}
         <span>{lane.name}</span>
       </div>
       {a && (
@@ -670,9 +670,13 @@ function LaneRow({
             {[HARNESS_LABEL[a.harness], a.model].filter(Boolean).join(" · ")}
           </div>
           {a.status && (
-            <div className={`tb-lane-meta ${a.status}`}>
+            <div
+              className={`tb-lane-meta ${a.status}`}
+              title={a.status === "idle" && a.background.length > 0 ? shellList(a.background, now) : undefined}
+            >
               {STATUS_LABEL[a.status]}
               {a.sinceMs ? ` · ${elapsed(a.sinceMs, now)}` : ""}
+              {a.status === "idle" && waitingOn(a.background) ? `, ${waitingOn(a.background)}` : ""}
             </div>
           )}
         </>
@@ -903,7 +907,7 @@ function AssignMenu({ card, agents }: { card: TaskCard; agents: AgentInfo[] }) {
           items={sorted.map((a) => ({
             key: a.paneId,
             label: agentLabel(a),
-            mark: <StatusMark status={a.status} small />,
+            mark: <StatusMark status={a.status} background={a.background} small />,
             disabled: a.status === "needsYou" ? "It is waiting on a person: answer it first" : undefined,
           }))}
           empty="No agents in this tab."
@@ -1015,7 +1019,7 @@ function TrailView({
               className={`tb-agent${a.paneId === pane ? " on" : ""}`}
               onClick={() => onPick(a)}
             >
-              <StatusMark status={a.status} small />
+              <StatusMark status={a.status} background={a.background} small />
               <span className="tb-agent-name">{agentLabel(a)}</span>
               <span className="tb-agent-meta">
                 {a.paneId === pane && total !== null

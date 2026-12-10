@@ -157,7 +157,7 @@ fn poll(app: AppHandle, pane: String, bridge: Arc<Bridge>) {
             let decision = bridge.pairing.lock().unwrap().decide(update);
             let say = match decision {
                 Decision::Paired(_) => Some(format!("Connected to {}", label(state, &pane))),
-                Decision::Input(text) => match crate::handoff::send(&app, &pane, &text, None, false, None, None) {
+                Decision::Input(text) => match crate::handoff::send(&app, &pane, &text, None, false, false, None, None) {
                     Ok((_, Some(queued))) => Some(format!("(queued: {})", queued.why)),
                     Ok((_, None)) => None,
                     Err(e) => Some(e),

@@ -276,7 +276,7 @@ fn send_card(app: &AppHandle, card: &TaskCard, pane: &str) -> Result<String, Str
         None => card.title.clone(),
     };
     // Queued behind a draft in the agent's box, it is still the card's turn.
-    let (pane, _) = crate::handoff::send(app, pane, &text, None, false, Some(card.id.clone()), None)?;
+    let (pane, _) = crate::handoff::send(app, pane, &text, None, false, false, Some(card.id.clone()), None)?;
     record(app, TaskEventKind::Moved { card: card.id.clone(), column: TaskColumn::Doing, by: "you".into() });
     Ok(pane)
 }

@@ -33,6 +33,7 @@ import {
   installUpdate,
   quitEndingSessions,
   zoomTerminals,
+  sendQueuedNow,
 } from "../bindings";
 import { useWorkspaceStore, activeTab } from "../state/workspaceStore";
 import { useUpdateStore } from "../state/updateStore";
@@ -266,11 +267,37 @@ export const actions: ActionDef[] = [
     title: "Pane: Paste",
     group: "pane",
     run: () => {
+      // Not into the PTY while the find bar has the keyboard; plain
+      // Ctrl+V (Cmd+V) pastes into its field natively.
+      if (document.activeElement?.closest(".find-bar")) return;
       const pane = focusedPane();
       const term =
         terminalWithFocus() ?? (pane ? getTerminal(pane) : undefined);
       if (!term) return;
       void pasteFromClipboard(term, paneWithFocus() ?? pane);
+    },
+  },
+  {
+    id: "find",
+    title: "Pane: Find…",
+    group: "pane",
+    run: () => {
+      // Asked again from the bar's own field, the pane it searches; else
+      // the pane actions act on: on the wall the tile's terminal with
+      // focus, elsewhere the focused pane, since a Settings or diff pane
+      // leaves the last terminal holding DOM focus.
+      const ui = useUiStore.getState();
+      const fromBar = !!document.activeElement?.closest(".find-bar");
+      const pane = (fromBar ? ui.findPane : null) ?? actionPane();
+      if (!pane) return;
+      if (getTerminal(pane)) {
+        ui.openFind(pane);
+        return;
+      }
+      // Settings has a search of its own. Searching the text of the other
+      // panes (diff, graph, notes, browser…) is left for later: nothing.
+      const { snapshot } = useWorkspaceStore.getState();
+      if (snapshot?.settingsPanes.some((s) => s.paneId === pane)) openSettingsSearch("");
     },
   },
   {
@@ -343,6 +370,22 @@ export const actions: ActionDef[] = [
         .getState()
         .snapshot?.agents.find((a) => a.paneId === pane);
       if (pane && agent?.hasActivity) useUiStore.getState().openActivity(pane);
+    },
+  },
+  {
+    id: "send_queued_now",
+    title: "Agents: Send Queued Messages Now",
+    group: "agents",
+    hint: "past the draft and the turn",
+    // The messages `mira agent send` holds for the focused agent, typed
+    // now: what clicking its "messages waiting" label does.
+    run: () => {
+      const pane = actionPane();
+      const agent = useWorkspaceStore
+        .getState()
+        .snapshot?.agents.find((a) => a.paneId === pane);
+      if (pane && agent && agent.queued > 0)
+        void sendQueuedNow(pane).catch((e) => reportFailure("Send queued messages", e));
     },
   },
   {
@@ -431,9 +474,9 @@ export const actions: ActionDef[] = [
     id: "setup_claude_integration",
     title: "App: Set Up Claude Code Integration",
     group: "app",
-    hint: "and Codex, Pi, OpenCode",
+    hint: "and Codex, Pi, OpenCode, Antigravity",
     // Hooks that light up tabs, the skills, and mira on PATH; Codex's,
-    // Pi's and OpenCode's where each is installed. The answer
+    // Pi's, OpenCode's and Antigravity's where each is installed. The answer
     // shows at the foot of the sidebar, where the first-launch offer was.
     run: () => void useClaudeStore.getState().run(),
   },
@@ -451,7 +494,15 @@ export const actions: ActionDef[] = [
     group: "app",
     // mirador.json's settings: the one pane, wherever it is, or a new one
     // where the editor would open.
-    run: () => void openSettings(focusedPane() ?? null, opensInTab("editor")),
+    run: () => openSettingsSearch(null),
+  },
+  {
+    id: "settings_search",
+    title: "Settings: Search…",
+    group: "app",
+    hint: "in the Settings pane",
+    // The pane with its search field taking the keys.
+    run: () => openSettingsSearch(""),
   },
   {
     id: "usage",
@@ -559,6 +610,18 @@ export function openComputersPane(draft: boolean) {
   openComputers(focusedPane() ?? null, opensInTab("editor")).catch(() =>
     useUiStore.getState().setComputerDraft(false),
   );
+}
+
+/** mirador.json's settings: the one pane, wherever it is, or a new one
+ *  where the editor would open, as Usage does; searching for `query` when
+ *  there is one, its field focused. */
+export function openSettingsSearch(query: string | null) {
+  if (query !== null) useUiStore.getState().setSettingsSearch(query);
+  // No pane to take the search: it must not wait for the next one to open.
+  openSettings(focusedPane() ?? null, opensInTab("editor")).catch((e) => {
+    useUiStore.getState().setSettingsSearch(null);
+    reportFailure("Settings", e);
+  });
 }
 
 /** A zoom that could not be written: mirador.json does not parse. */

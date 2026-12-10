@@ -75,6 +75,7 @@ pub fn parse_team(name: &str, path: &Path, source: RoleSource, text: &str) -> Re
             source,
             path: path.to_string_lossy().into_owned(),
             problem: None,
+            remote: None,
         },
         front.other.into_keys().collect(),
     ))
@@ -229,6 +230,17 @@ pub fn problem_of(team: &AgentTeam, roles: &[AgentRole], ways: &[AgentWay]) -> O
     None
 }
 
+/// Why a remote cannot run `team`, if it cannot: the first member whose
+/// role it cannot run, by name and role, and why
+/// ([`crate::roles::remote_cause`]).
+pub fn remote_cause(team: &AgentTeam, roles: &[AgentRole]) -> Option<String> {
+    seats(team).into_iter().find_map(|seat| {
+        let role = roles.iter().find(|r| r.name == seat.role)?;
+        let cause = crate::roles::remote_cause(role)?;
+        Some(format!("{} ({}) {cause}", seat.name, seat.role))
+    })
+}
+
 /// What a member is told about its team, after its role's own prompt: the
 /// charter, the team's way of working, and its teammates. `mira` is the
 /// path to the CLI, which the agent's shell may not have on its PATH.
@@ -260,8 +272,16 @@ pub fn member_layers(team: &AgentTeam, seat: &Seat, all: &[Seat], way: Option<&A
              `{mira} agent send <name> \"<message>\"` types the message in as its next \
              prompt, saying it is from you; add `--wait` to block until it has finished \
              (or `{mira} agent wait <name>` later). `{mira} team list` shows each one's \
-             pane and what it is doing, and `{mira} read-screen --pane <pane>` its screen.\n"
+             pane and what it is doing, and `{mira} read-screen --pane <pane>` its screen."
         ));
+        if seat.lead {
+            out.push_str(&format!(
+                " To pause or redirect a teammate in the middle of its work, \
+                 `{mira} agent send <name> --now \"<message>\"` pushes the message into its \
+                 current turn instead of after it."
+            ));
+        }
+        out.push('\n');
     }
     let mut layers = vec![PromptLayer { kind: PromptLayerKind::Team, source: WRITTEN_BY_MIRADOR.into(), text: out }];
     if let Some(charter) = &team.prompt {
@@ -512,6 +532,70 @@ pub fn resolve_place(
     }
 }
 
+/// Why a start from no pane, or from one that is gone, runs only here:
+/// nothing says which remote it would be on.
+pub const STARTED_FROM_NO_PANE: &str = "started from no pane, so it runs on this computer";
+
+/// Where a start could run besides here, as the palette lists it: every
+/// saved computer in `cfg`, and `pane_remote` — the remote the start's
+/// pane is on, (host, directory) — unless a saved computer is that
+/// remote, which then comes first. `unavailable` is why no remote can run
+/// this start; the places are listed all the same, for the person to see
+/// why it runs here. A `cfg` that does not parse lists no computers and
+/// says why, and the pane's remote is named by its host.
+pub fn start_places(
+    cfg: Result<crate::config::Config, String>,
+    pane_remote: Option<(String, String)>,
+    here: Option<String>,
+    unavailable: Option<String>,
+) -> cmux_protocol::StartPlaces {
+    let (cfg, config_problem) = match cfg {
+        Ok(cfg) => (cfg, None),
+        Err(problem) => (crate::config::Config::default(), Some(problem)),
+    };
+    let place = |label: String, host: &str, dir: String| cmux_protocol::StartWhere {
+        label,
+        host: crate::ssh::display_host(host),
+        dir,
+    };
+    let mut computers: Vec<_> =
+        crate::config::computers_in(&cfg).into_iter().map(|c| place(c.name, &c.host, c.dir)).collect();
+    let mut remote = None;
+    if let Some((host, dir)) = pane_remote {
+        match crate::config::computer_label(&cfg, &host, &dir) {
+            Some(name) => {
+                if let Some(i) = computers.iter().position(|c| c.label == name) {
+                    let first = computers.remove(i);
+                    computers.insert(0, first);
+                }
+            }
+            None => remote = Some(place(crate::ssh::display_host(&host), &host, dir)),
+        }
+    }
+    cmux_protocol::StartPlaces { here, computers, pane_remote: remote, unavailable, config_problem, ..Default::default() }
+}
+
+/// The person's `defaultCwd` folder (`default`), offered first in a
+/// start's Path step: when `start_folder` would take it, so that choosing
+/// it starts, and it is not `here`, the directory the start runs in
+/// anyway, which Path offers as "Current path".
+pub fn default_folder(default: Option<String>, here: Option<&str>) -> Option<String> {
+    default.filter(|d| start_folder(d).is_ok() && !here.is_some_and(|h| same_dir(d, h, cfg!(windows))))
+}
+
+/// Whether `a` and `b` name the same folder, a trailing separator aside,
+/// and on Windows (`windows`) whatever their case. A parameter, so both
+/// are tested everywhere.
+fn same_dir(a: &str, b: &str, windows: bool) -> bool {
+    let trim = |p: &str| p.trim_end_matches(|c| c == '/' || (windows && c == '\\')).to_string();
+    let (a, b) = (trim(a), trim(b));
+    if windows {
+        a.to_lowercase() == b.to_lowercase()
+    } else {
+        a == b
+    }
+}
+
 /// Whether a notification from `pane` reaches the person, in a tab running
 /// `team`. A team's members end turns all day, handing work to each other,
 /// and a notification for each would bury the two the person wants: one of
@@ -617,6 +701,89 @@ mod tests {
         std::fs::remove_dir_all(&base).unwrap();
     }
 
+    /// The places a start could go, as the palette lists them: the pane's
+    /// saved computer first, an unsaved pane remote by its host, a refusal
+    /// listing them all the same, and a mirador.json that does not parse
+    /// listing no computers but still the pane's remote.
+    #[test]
+    fn lists_where_a_start_could_run_and_why_not() {
+        let cfg = || -> Result<crate::config::Config, String> {
+            Ok(serde_json::from_str(
+                r#"{ "computers": [
+                    { "name": "box", "host": "devbox", "dir": "~/work" },
+                    { "name": "lab", "host": "-p 2222 lab", "dir": "/srv" }
+                ] }"#,
+            )
+            .unwrap())
+        };
+        let broken = || Err::<crate::config::Config, _>("mirador.json: expected value".to_string());
+        let at = |label: &str, host: &str, dir: &str| cmux_protocol::StartWhere {
+            label: label.into(),
+            host: host.into(),
+            dir: dir.into(),
+        };
+        let here = Some("/here".to_string());
+
+        let p = start_places(cfg(), None, here.clone(), None);
+        assert_eq!(p.computers, [at("box", "devbox", "~/work"), at("lab", "lab", "/srv")]);
+        assert_eq!((p.here.as_deref(), p.pane_remote, p.unavailable, p.config_problem), (Some("/here"), None, None, None));
+
+        // The pane is on a saved computer: that one first, and no other entry.
+        let p = start_places(cfg(), Some(("-p 2222 lab".into(), "/srv".into())), here.clone(), None);
+        assert_eq!(p.computers, [at("lab", "lab", "/srv"), at("box", "devbox", "~/work")]);
+        assert_eq!(p.pane_remote, None);
+
+        // On an unsaved remote: named by its host, after the computers.
+        let p = start_places(cfg(), Some(("pi@garage".into(), "/home/pi".into())), here.clone(), None);
+        assert_eq!(p.pane_remote, Some(at("pi@garage", "pi@garage", "/home/pi")));
+        assert_eq!(p.computers.len(), 2);
+
+        // A refusal says why and keeps every place listed.
+        let why = Some("gate (checker) runs Codex: Codex on a remote is not done yet".to_string());
+        let p = start_places(cfg(), Some(("pi@garage".into(), "/home/pi".into())), here.clone(), why.clone());
+        assert_eq!((p.computers.len(), p.pane_remote.is_some(), p.unavailable), (2, true, why));
+
+        // No mirador.json to read: no computers, and why; the pane's remote still.
+        let p = start_places(broken(), Some(("-p 2222 lab".into(), "/srv".into())), here, None);
+        assert_eq!(p.computers, []);
+        assert_eq!(p.config_problem.as_deref(), Some("mirador.json: expected value"));
+        assert_eq!(p.pane_remote, Some(at("lab", "lab", "/srv")));
+    }
+
+    /// The default folder is offered when it is configured, there, and
+    /// another folder than the one the start runs in anyway, however
+    /// that one is written.
+    #[test]
+    fn the_default_folder_is_offered_only_when_it_is_another_folder_that_is_there() {
+        let base = std::env::temp_dir().join(format!("mira-default-folder-{}", std::process::id()));
+        let (default, pane) = (base.join("default"), base.join("pane"));
+        std::fs::create_dir_all(&default).unwrap();
+        std::fs::create_dir_all(&pane).unwrap();
+        let (d, p) = (default.to_str().unwrap().to_string(), pane.to_str().unwrap().to_string());
+        assert_eq!(default_folder(Some(d.clone()), Some(&p)), Some(d.clone()));
+        // Not configured, not there, or relative: `start_folder` would
+        // refuse it, though "." is a folder wherever the app runs.
+        assert_eq!(default_folder(None, Some(&p)), None);
+        assert_eq!(default_folder(Some(base.join("gone").to_str().unwrap().into()), Some(&p)), None);
+        assert_eq!(default_folder(Some(".".into()), Some(&p)), None);
+        // The pane's own folder: "Current path" is it already.
+        assert_eq!(default_folder(Some(d.clone()), Some(&d)), None);
+        assert_eq!(default_folder(Some(d.clone()), Some(&format!("{d}{}", std::path::MAIN_SEPARATOR))), None);
+        if cfg!(windows) {
+            assert_eq!(default_folder(Some(d.clone()), Some(&d.to_uppercase())), None);
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn the_same_folder_is_told_by_its_case_only_on_windows() {
+        assert!(same_dir(r"C:\Work\App", r"c:\work\app\", true));
+        assert!(same_dir("C:/Work/App/", "C:/Work/App", true));
+        assert!(!same_dir(r"C:\Work\App", r"C:\Work\Apps", true));
+        assert!(same_dir("/home/me/app/", "/home/me/app", false));
+        assert!(!same_dir("/home/me/App", "/home/me/app", false));
+    }
+
     #[test]
     fn parses_a_team_file() {
         let t = team(SQUAD);
@@ -674,8 +841,14 @@ mod tests {
         assert!(p.contains("`/app/mira agent send <name> \"<message>\"`"));
         assert!(p.contains("## The team's charter\n\nShip small.\n"));
         assert!(p.ends_with("## The team's way of working\n\nTests first.\n"));
+        assert!(!p.contains("--now"), "only the lead redirects a teammate mid-turn");
         let lead = member_prompt(&t, &all[1], &all, None, "mira");
         assert!(lead.contains("You lead it"));
+        assert!(lead.contains(
+            "its screen. To pause or redirect a teammate in the middle of its work, \
+             `mira agent send <name> --now \"<message>\"` pushes the message into its \
+             current turn instead of after it.\n"
+        ));
         assert!(!lead.contains("way of working"));
     }
 

@@ -128,11 +128,48 @@ pub fn can_receive(status: Option<AgentStatus>, force: bool) -> Result<(), Strin
     Ok(())
 }
 
+/// Whether a Codex here reads what is typed into it as keys, one per
+/// character: on Windows, whose console input has no bracketed paste
+/// (ConPTY drops its markers). A parameter where it is used, so both
+/// platforms' bytes are tested everywhere.
+pub const CODEX_READS_KEYS: bool = cfg!(windows);
+
 /// The bytes to write to the recipient's terminal: the message, said to be
 /// from `from`, as one bracketed paste, then Enter as its own write — a TUI
 /// that sees the paste and the Enter in one read can take the Enter as
-/// part of the paste.
-pub fn keystrokes(message: &str, from: Option<&str>) -> Result<(Vec<u8>, Vec<u8>), String> {
+/// part of the paste. `reads_keys` is [`CODEX_READS_KEYS`].
+pub fn keystrokes(
+    message: &str,
+    from: Option<&str>,
+    harness: Option<cmux_protocol::Harness>,
+    reads_keys: bool,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    // The header's end. A Codex reading keys gets a newline (LF) as
+    // Ctrl+Enter, which its input box keeps only inside a paste burst and
+    // drops outside one, so the header could run into the message. There it
+    // ends with a space, which is text and nothing else: the header shares
+    // the first line, by design. No key stands in for the line break:
+    // Alt+Enter (ESC CR) can be split across ConPTY's reads into the Esc key
+    // and an Enter that submits, and Codex lets a person bind it to submit.
+    let header_end = if reads_keys && harness == Some(cmux_protocol::Harness::Codex) { " " } else { "\n" };
+    let body = framed(message, from, header_end)?;
+    let mut paste = b"\x1b[200~".to_vec();
+    paste.extend_from_slice(body.as_bytes());
+    paste.extend_from_slice(b"\x1b[201~");
+    Ok((paste, b"\r".to_vec()))
+}
+
+/// The message as the recipient reads it, said to be from `from`: what
+/// [`keystrokes`] pastes, but for a Codex reading keys, whose header ends
+/// with a space, and what [`codex_queue_args`] queues, so a message reads
+/// the same whichever way it went.
+pub fn message_text(message: &str, from: Option<&str>) -> Result<String, String> {
+    framed(message, from, "\n")
+}
+
+/// The message cleaned of control characters, under a header naming
+/// `from` that ends with `header_end`.
+fn framed(message: &str, from: Option<&str>, header_end: &str) -> Result<String, String> {
     let clean: String = message
         .chars()
         .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
@@ -142,14 +179,254 @@ pub fn keystrokes(message: &str, from: Option<&str>) -> Result<(Vec<u8>, Vec<u8>
     if clean.is_empty() {
         return Err("the message is empty".into());
     }
-    let body = match from {
-        Some(from) => format!("[message from {from}, via mira agent send]\n{clean}"),
+    Ok(match from {
+        Some(from) => format!("{HEADER_START}{from}{HEADER_END}{header_end}{clean}"),
         None => clean.to_string(),
+    })
+}
+
+/// The arguments to `codex` that hand `text` (from [`message_text`]) to
+/// the thread of a Codex pane's `agent_session` (`codex:<thread>`), with
+/// no typing: `codex queue` runs it at once when Codex is idle, and as a
+/// turn of its own after a running one, never as a steer of it. None for
+/// a pane with no Codex thread recorded, or a record whose id is not a
+/// plain thread id. The message goes as `--message=<text>`, in one
+/// argument, so a text that starts with `-` is never read as a flag.
+pub fn codex_queue_args(agent_session: Option<&str>, text: &str) -> Option<Vec<String>> {
+    let thread = crate::codex_trail::thread_id(agent_session?.strip_prefix("codex:")?)?;
+    Some(vec!["queue".into(), "--thread".into(), thread, format!("--message={text}")])
+}
+
+/// Reads a finished `codex queue` run from its exit code and its output
+/// (stderr and stdout together): Ok when the message was queued, else why
+/// not. Every failure is the sender's cue to type the message, as for
+/// every other harness; the reason is only logged.
+///
+/// Codex says `Queued message … for thread …` and exits 0, or `Error: …
+/// no rollout found for thread id …` and exits 1: a fresh Codex before
+/// its first turn, or one run under another `CODEX_HOME`. A Codex older
+/// than `queue` takes the word as its prompt and then refuses `--thread`
+/// (clap: `unexpected argument`), or refuses the subcommand itself
+/// (`unrecognized subcommand`). A shell's 127 is a `codex` it could not
+/// find, on a remote over ssh.
+pub fn queue_outcome(exit: Option<i32>, output: &str) -> Result<(), String> {
+    if exit == Some(0) {
+        return Ok(());
+    }
+    if output.contains("no rollout found") {
+        return Err("Codex has no thread to queue on yet (before its first turn)".into());
+    }
+    if exit == Some(127) || output.contains("unrecognized subcommand") || output.contains("unexpected argument") {
+        return Err("this Codex has no `codex queue`".into());
+    }
+    let said = output.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or_default();
+    let code = exit.map_or("a signal".to_string(), |c| format!("exit {c}"));
+    Err(if said.is_empty() { format!("codex queue: {code}") } else { format!("codex queue: {said} ({code})") })
+}
+
+/// Runs `program` (a `codex`) with `args` from [`codex_queue_args`] and
+/// `env` on top of this process's, and reads how it ended
+/// ([`queue_outcome`]). No shell: the message is one argument. Killed at
+/// `limit`, which is a failure: whatever `codex` turns out to be, a send
+/// never hangs on it. Its output goes to a file, read once it exits, not
+/// to a pipe: a process it leaves behind (an npm `codex` is a node
+/// wrapper, and Codex can start a daemon) would hold a pipe open, and a
+/// read to its end would wait for that process, past `limit`.
+pub fn run_codex_queue(
+    program: &std::path::Path,
+    args: &[String],
+    env: &[(&str, String)],
+    limit: std::time::Duration,
+) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let run = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let out = std::env::temp_dir().join(format!("mira-codex-queue-{}-{run}.log", std::process::id()));
+    let said = |out: &std::path::Path| {
+        let text = std::fs::read(out).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        let _ = std::fs::remove_file(out);
+        text
     };
-    let mut paste = b"\x1b[200~".to_vec();
-    paste.extend_from_slice(body.as_bytes());
-    paste.extend_from_slice(b"\x1b[201~");
-    Ok((paste, b"\r".to_vec()))
+    let file = std::fs::File::create(&out).map_err(|e| format!("codex queue: {e}"))?;
+    let (stdout, stderr) = match file.try_clone() {
+        Ok(copy) => (Stdio::from(file), Stdio::from(copy)),
+        Err(e) => {
+            said(&out);
+            return Err(format!("codex queue: {e}"));
+        }
+    };
+    let spawned = Command::new(program)
+        .args(args)
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr)
+        .spawn();
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(e) => {
+            said(&out);
+            return Err(match e.kind() {
+                std::io::ErrorKind::NotFound => format!("no {} to run", program.display()),
+                _ => format!("codex queue: {e}"),
+            });
+        }
+    };
+    let deadline = std::time::Instant::now() + limit;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                said(&out);
+                return Err(format!("codex queue did not answer in {limit:?}"));
+            }
+            Err(e) => {
+                said(&out);
+                return Err(format!("codex queue: {e}"));
+            }
+        }
+    };
+    queue_outcome(status.code(), &said(&out))
+}
+
+/// Whether a turn whose prompt is `prompt` (a turn start the rollout
+/// told, [`crate::codex_trail::RolloutEvent::Started`]) is the one
+/// carrying `sent`, a queued [`message_text`]. The text has to be the one
+/// sent, header included: two messages alike but for a word are two
+/// messages. Only line endings and trailing whitespace may differ, as
+/// Codex may store them.
+pub fn turn_carries(prompt: &str, sent: &str) -> bool {
+    let norm = |s: &str| s.replace("\r\n", "\n").trim_end().to_string();
+    norm(prompt) == norm(sent)
+}
+
+/// The line [`keystrokes`] puts above a message, around the sender's
+/// name: `[message from <from>, via mira agent send]`. [`received`] finds
+/// it again on screen by the same two halves.
+const HEADER_START: &str = "[message from ";
+const HEADER_END: &str = ", via mira agent send]";
+
+/// What a TUI draws before the text of a prompt in its history: Claude
+/// Code's `❯`, Codex's `›`, a plain `>`, OpenCode's `┃`, a box's `│`.
+const GUTTER: [char; 5] = ['❯', '›', '>', '┃', '│'];
+
+/// A run of one screen row that is part of a message received through
+/// `mira agent send`: chars `start..end` of row `row`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MessageSpan {
+    pub row: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// The messages an agent received with `mira agent send` that `rows`, a
+/// screen's lines as text, show: each its header and body, one span a
+/// row, from the row's text — never the gutter or prompt glyph before it
+/// — to its last non-blank char. Columns count chars.
+///
+/// A header row is, after a leading part of only whitespace and
+/// [`GUTTER`] glyphs, exactly `[message from <name>, via mira agent send]`
+/// up to trailing spaces — or that header, one space and text: a Codex
+/// that reads keys gets its header ended by a space, not a line break
+/// ([`keystrokes`]), so the message's first line shares the header's row
+/// and is colored with it. Anything else before it — Claude Code's `⏺`, a
+/// shell's `$ mira …`, a quote, words — makes it no header, so an agent
+/// that merely mentions or runs `mira agent send` is not colored. A
+/// header with whitespace alone before it — Pi draws no glyph — counts
+/// only under a blank row, a rule (`─`, `━`) or the screen's top, where
+/// Pi puts its messages: an agent's own output quoting the header on a
+/// row of its own, under the line that introduces it, is none. A
+/// header the TUI wrapped over two rows, as it does in a narrow pane such
+/// as the agent wall's tiles, is found too: one row ends with the
+/// header's first part, cut at a space, and the next, at the same text
+/// column, holds the rest.
+///
+/// The body is the rows after it whose text starts at the header's text
+/// column, with only whitespace and gutter before it, up to the first row
+/// blank after its gutter (Claude Code's and Codex's blank line,
+/// OpenCode's bare `┃`), or starting left of that column (Pi's `──`
+/// rule), or the screen's end. A message with a blank line of its own is
+/// thus colored only up to it — accepted, for a rule that needs nothing
+/// but the screen.
+///
+/// The alternative, remembering the exact text sent to each pane and
+/// matching it, was not taken: the TUI re-wraps, indents and truncates
+/// what it shows, and it would be state kept per pane for little gain.
+pub fn received(rows: &[&str]) -> Vec<MessageSpan> {
+    let rows: Vec<Vec<char>> = rows.iter().map(|r| r.chars().collect()).collect();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < rows.len() {
+        let Some(col) = text_column(&rows[i]) else {
+            i += 1;
+            continue;
+        };
+        let bare = !rows[i].iter().take(col).any(|c| GUTTER.contains(c));
+        if bare && i > 0 && !rows[i - 1].iter().all(|&c| c.is_whitespace() || c == '─' || c == '━') {
+            i += 1;
+            continue;
+        }
+        let first = text(&rows[i], col);
+        let header_rows = if is_header(&first) {
+            1
+        } else if rows.get(i + 1).is_some_and(|next| {
+            text_column(next) == Some(col) && is_header(&format!("{first} {}", text(next, col)))
+        }) {
+            2
+        } else {
+            i += 1;
+            continue;
+        };
+        let mut row = i;
+        while row < i + header_rows {
+            spans.push(span(row, &rows[row], col));
+            row += 1;
+        }
+        while let Some(line) = rows.get(row) {
+            if !line.iter().take(col).all(|&c| is_gutter(c)) || line.iter().skip(col).all(|c| c.is_whitespace()) {
+                break;
+            }
+            spans.push(span(row, line, col));
+            row += 1;
+        }
+        i = row;
+    }
+    spans
+}
+
+fn is_gutter(c: char) -> bool {
+    c.is_whitespace() || GUTTER.contains(&c)
+}
+
+/// Where a row's text starts, after its gutter; none for a blank row.
+fn text_column(row: &[char]) -> Option<usize> {
+    row.iter().position(|&c| !is_gutter(c))
+}
+
+/// A row's text from `col`, trailing spaces off.
+fn text(row: &[char], col: usize) -> String {
+    row.iter().skip(col).collect::<String>().trim_end().to_string()
+}
+
+/// Whether `text`, a row's text from its column, trailing spaces off, is a
+/// header: the header alone, or the header, one space and the message's
+/// first line, as it is typed to a Codex that reads keys ([`keystrokes`]).
+fn is_header(text: &str) -> bool {
+    let Some((name, rest)) = text.strip_prefix(HEADER_START).and_then(|rest| rest.split_once(HEADER_END)) else {
+        return false;
+    };
+    let first_line = || rest.strip_prefix(' ').is_some_and(|line| line.starts_with(|c: char| !c.is_whitespace()));
+    !name.is_empty() && !name.contains(['[', ']']) && (rest.is_empty() || first_line())
+}
+
+/// A row's span from its text at or after `col` to its last non-blank char.
+fn span(row: usize, line: &[char], col: usize) -> MessageSpan {
+    let start = col + line.iter().skip(col).take_while(|c| c.is_whitespace()).count();
+    let end = line.iter().rposition(|c| !c.is_whitespace()).map_or(start, |e| e + 1);
+    MessageSpan { row, start, end }
 }
 
 /// How long to wait between what is typed and its Enter, so the Enter
@@ -233,6 +510,32 @@ fn input_box(screen: &str) -> &str {
     selection_line(screen).map_or(screen, |at| &screen[at..])
 }
 
+/// Whether a message typed into an agent's input box, then Enter, is
+/// still there, unsent, from the screen `before` the paste, once it
+/// `pasted` (before the Enter), and `now`. Where the box has a glyph
+/// (`❯`, `›`, `>`), by its first line: a footer ticks, a long paste shows
+/// as a placeholder (`[Pasted Content 1700 chars]`), and an Enter taken as
+/// part of the paste only adds a line under it, but the line the message
+/// went in on stays as it was until the message goes. Where it has none
+/// (Pi, OpenCode, agy), by the whole screen: one that has not changed at
+/// all since the paste took nothing in. Not judged — never "still there" —
+/// when the paste changed nothing to go by.
+pub fn still_in_box(before: &str, pasted: &str, now: &str) -> bool {
+    let line = |screen: &str| selection_line(screen).map(|at| screen[at..].lines().next().unwrap_or_default().trim_end().to_string());
+    match line(pasted) {
+        Some(typed) if line(before).as_ref() != Some(&typed) => line(now).as_ref() == Some(&typed),
+        Some(_) => false,
+        None => pasted.trim_end() != before.trim_end() && now.trim_end() == pasted.trim_end(),
+    }
+}
+
+/// Whether a message typed, then Enter, went in, from the screens as
+/// [`still_in_box`] takes them: out of its box, or the agent at work now
+/// where it was not once pasted — a turn started (Codex's status line).
+pub fn typed_went_in(before: &str, pasted: &str, now: &str, harness: Option<cmux_protocol::Harness>) -> bool {
+    !still_in_box(before, pasted, now) || (at_work_on_screen(now, harness) && !at_work_on_screen(pasted, harness))
+}
+
 /// Where `screen`'s last selection line starts: a glyph (Claude Code's
 /// `❯`, Codex's `›`, or the ASCII `>` some of Codex's menus draw) alone or
 /// before a space.
@@ -266,9 +569,91 @@ pub fn clear_line(harness: Option<cmux_protocol::Harness>) -> Result<&'static st
         // role's agent (its prompt and model). Both seen on the requests
         // they sent next.
         Some(Harness::Pi | Harness::OpenCode) => Ok("/new"),
+        // agy 1.5's `/clear` ("Clear conversation and start a new one",
+        // `/new` its alias): its own process, so a role's prompt variable
+        // is still there for the new conversation's SessionStart hook.
+        Some(Harness::Antigravity) => Ok("/clear"),
         Some(other) => Err(format!("{} has no new-conversation command Mirador knows", other.label())),
         None => Err("its harness is not known".into()),
     }
+}
+
+/// Claude Code's own send-now chord, `chat:sendNow`'s default binding that
+/// a terminal can type (its other one, `ctrl+enter`, it cannot).
+const SEND_NOW_DEFAULT: &str = "ctrl+x ctrl+s";
+
+/// The keys that make a working Claude Code take the message queued in
+/// its input box now, at its next tool call, rather than once its turn
+/// ends: its `chat:sendNow`, read from `keybindings` — the contents of
+/// `~/.claude/keybindings.json`, `None` when there is none.
+///
+/// A key the person bound to `chat:sendNow` in the `Chat` context wins,
+/// the first in the file that a terminal can type: control letters, alone
+/// or chorded (`ctrl+x ctrl+s` is `0x18 0x13`). `ctrl+enter`, `shift`,
+/// `meta` and the rest have no bytes a plain terminal sends, so they are
+/// passed over rather than given an encoding Claude Code may not read.
+/// With none, the default chord, unless the person unbound it — set it to
+/// `null` or another action — which is an error that says what to bind.
+/// A file that is not JSON, or not shaped as Claude Code's, Claude Code
+/// ignores for its defaults, and so does this.
+pub fn send_now_keys(keybindings: Option<&str>) -> Result<Vec<u8>, String> {
+    // A later block's binding of a key replaces an earlier one's, as a
+    // later key does in one JSON object.
+    let mut chat: Vec<(String, Option<String>)> = Vec::new();
+    let file = keybindings.and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
+    let blocks = file.as_ref().and_then(|f| f.get("bindings")).and_then(|b| b.as_array());
+    for block in blocks.into_iter().flatten() {
+        if block.get("context").and_then(|c| c.as_str()) != Some("Chat") {
+            continue;
+        }
+        for (key, action) in block.get("bindings").and_then(|b| b.as_object()).into_iter().flatten() {
+            let key = normal_keys(key);
+            chat.retain(|(k, _)| *k != key);
+            chat.push((key, action.as_str().map(str::to_string)));
+        }
+    }
+    let send_now = chat.iter().filter(|(_, action)| action.as_deref() == Some("chat:sendNow"));
+    if let Some(bytes) = send_now.filter_map(|(key, _)| terminal_bytes(key)).next() {
+        return Ok(bytes);
+    }
+    if chat.iter().any(|(key, _)| key == SEND_NOW_DEFAULT) {
+        return Err(format!(
+            "Claude Code's send-now has no key a terminal can type: {SEND_NOW_DEFAULT} is unbound. Bind one, such as \"{SEND_NOW_DEFAULT}\", to \"chat:sendNow\" in the Chat context of ~/.claude/keybindings.json"
+        ));
+    }
+    Ok(terminal_bytes(SEND_NOW_DEFAULT).expect("the default is control letters"))
+}
+
+/// `keys` as Claude Code compares them: lower case, `control` as `ctrl`,
+/// one space between a chord's keystrokes.
+fn normal_keys(keys: &str) -> String {
+    let strokes = keys.split_whitespace().map(|stroke| {
+        stroke.to_lowercase().split('+').map(|part| if part == "control" { "ctrl" } else { part }).collect::<Vec<_>>().join("+")
+    });
+    strokes.collect::<Vec<_>>().join(" ")
+}
+
+/// The bytes a terminal sends for `keys`, when each keystroke is a control
+/// letter. Not `ctrl+c`, `ctrl+d`, `ctrl+h`, `ctrl+i` or `ctrl+m`, which
+/// Claude Code refuses to bind: they interrupt, exit, or are Backspace,
+/// Tab and Enter.
+fn terminal_bytes(keys: &str) -> Option<Vec<u8>> {
+    keys.split(' ')
+        .map(|stroke| match stroke.strip_prefix("ctrl+")?.as_bytes() {
+            [letter @ b'a'..=b'z'] if !b"cdhim".contains(letter) => Some(letter & 0x1f),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether a pane's `agent_session` goes when [`clear_line`] is typed
+/// there: the harnesses whose new conversation is not the one recorded,
+/// nor learned at once — Pi's and OpenCode's `/new`, agy's `/clear` (its
+/// next SessionStart hook records the new one). Claude Code's hooks and
+/// Codex's notify record theirs as they come.
+pub fn clear_drops_record(harness: Option<cmux_protocol::Harness>) -> bool {
+    use cmux_protocol::Harness;
+    matches!(harness, Some(Harness::Pi | Harness::OpenCode | Harness::Antigravity))
 }
 
 /// What an agent's screen offers to type into.
@@ -285,13 +670,15 @@ pub enum Showing<'a> {
     Neither,
 }
 
-/// What `screen` shows, judged the way `harness` draws: Pi and OpenCode
-/// by their own input boxes and menus ([`pi_showing`],
-/// [`opencode_showing`]), any other by its selection glyph ([`showing`]).
+/// What `screen` shows, judged the way `harness` draws: Pi, OpenCode and
+/// agy by their own input boxes and menus ([`pi_showing`],
+/// [`opencode_showing`], [`agy_showing`]), any other by its selection
+/// glyph ([`showing`]).
 pub fn showing_in(screen: &str, harness: Option<cmux_protocol::Harness>) -> Showing<'_> {
     match harness {
         Some(cmux_protocol::Harness::Pi) => pi_showing(screen),
         Some(cmux_protocol::Harness::OpenCode) => opencode_showing(screen),
+        Some(cmux_protocol::Harness::Antigravity) => agy_showing(screen),
         _ => showing(screen),
     }
 }
@@ -299,21 +686,33 @@ pub fn showing_in(screen: &str, harness: Option<cmux_protocol::Harness>) -> Show
 /// Whether `screen` shows a Codex agent at work on a turn, which a
 /// message typed now would steer (#246): Codex keeps its input box up
 /// while it works, and Enter there goes into the running turn. What says
-/// it is at work is its status line, the last one above the box: `•
-/// Working (2s • esc to interrupt)`, its first words changing with what it
-/// does — the parenthesis, which a bullet of its answer saying the same
-/// words lacks. Any other harness: no. Claude Code takes a message typed
-/// mid-turn at its next tool call.
+/// it is at work is its status line, among the lines just above the box
+/// (the last of them not blank): `• Working (2s • esc to interrupt)`,
+/// its first words changing with what it does — the parenthesis, which a
+/// bullet of its answer saying the same words lacks. A blank line usually
+/// parts it from the transcript and a `└ Tip: …` may follow it, wrapped
+/// in a narrow pane, so it is looked for anywhere among them. Wrapped
+/// itself, its parenthesis opened and not closed, it is read on with its
+/// next line; wrapped before its parenthesis, it is missed. Any other
+/// harness: no. Claude Code takes a message typed
+/// mid-turn at its next tool call. agy keeps a message typed mid-turn and
+/// runs it after the turn (its `queuedMessages` setting, `queue` by
+/// default), so it needs no holding either.
 pub fn at_work_on_screen(screen: &str, harness: Option<cmux_protocol::Harness>) -> bool {
     if harness != Some(cmux_protocol::Harness::Codex) {
         return false;
     }
     let Some(at) = selection_line(screen) else { return false };
-    screen[..at]
-        .lines()
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .is_some_and(|l| l.trim_start().starts_with('•') && l.contains("esc to interrupt)"))
+    let above: Vec<&str> = screen[..at].lines().collect();
+    let Some(last) = above.iter().rposition(|l| !l.trim().is_empty()) else { return false };
+    let first = above[..last].iter().rposition(|l| l.trim().is_empty()).map_or(0, |i| i + 1);
+    (first..=last).any(|i| {
+        let mut line = above[i].trim().to_string();
+        if i < last && line.contains('(') && !line.contains(')') {
+            line = format!("{line} {}", above[i + 1].trim());
+        }
+        line.starts_with('•') && line.contains("esc to interrupt)")
+    })
 }
 
 /// Pi (1.3.0) has no selection glyph on its input box: the box is what is
@@ -363,6 +762,41 @@ fn opencode_showing(screen: &str) -> Showing<'_> {
         Showing::Composer
     } else {
         Showing::Neither
+    }
+}
+
+/// agy (1.5.24) draws inline, not on the alternate screen: its input box
+/// is a `> ` line between two rules of `─` across the terminal, with its
+/// footer below — one line, `? for shortcuts` (`esc to cancel` while it
+/// works) then its mode and model, `auto · Gemini 4 Hydrogen · high`. It
+/// keeps the box while it works, a spinner line above it. A menu ends with
+/// a `↑/↓ Navigate` line, its selected row marked `> ` (its trust
+/// question: `> Yes, I trust this folder`, then `↑/↓ Navigate · enter
+/// Confirm`).
+///
+/// Its permission prompt for a tool has not been seen. Drawn inline, it
+/// would come below the box it asks from, so the box counts only when it
+/// is the last thing drawn: nothing under its lower rule but that one
+/// footer line. Anything more is not the box — the commands listed while
+/// `/` is typed included, which only a person's draft shows.
+fn agy_showing(screen: &str) -> Showing<'_> {
+    let lines: Vec<&str> = screen.lines().collect();
+    if let Some(nav) = lines.iter().rposition(|l| l.contains("↑/↓ Navigate") && !l.contains("tab Complete")) {
+        if let Some(row) = lines[..nav].iter().rev().map(|l| l.trim()).find(|l| l.starts_with("> ")) {
+            return Showing::Choice(row);
+        }
+    }
+    let is_rule = |l: &str| {
+        let l = l.trim_end();
+        l.chars().count() >= 20 && l.chars().all(|c| c == '─')
+    };
+    let rules: Vec<usize> = (0..lines.len()).filter(|&i| is_rule(lines[i])).collect();
+    let [.., top, bottom] = rules[..] else { return Showing::Neither };
+    let boxed = lines[top + 1..bottom].iter().any(|l| l.trim_start() == ">" || l.starts_with("> "));
+    let below: Vec<&str> = lines[bottom + 1..].iter().copied().filter(|l| !l.trim().is_empty()).collect();
+    match below[..] {
+        [footer] if boxed && footer.contains(" · ") => Showing::Composer,
+        _ => Showing::Neither,
     }
 }
 
@@ -445,8 +879,10 @@ pub fn person_busy(draft: bool, typed_recently: bool) -> Option<&'static str> {
 /// agent is `at_work` on a turn, which the message would land in, or
 /// `ahead` messages are queued before it, which keeps their order. The
 /// person's reason is the one given when both hold: theirs is what the
-/// sender can do something about. `None` types it now.
-pub fn queue_reason(draft: bool, typed_recently: bool, at_work: bool, ahead: usize) -> Option<String> {
+/// sender can do something about. A message sent `now` (`--now`) is meant
+/// for the turn at work, so that alone does not hold it; the person and
+/// the messages ahead still do. `None` types it now.
+pub fn queue_reason(draft: bool, typed_recently: bool, at_work: bool, now: bool, ahead: usize) -> Option<String> {
     let behind = match ahead {
         0 => String::new(),
         1 => "; 1 message is ahead of it".to_string(),
@@ -455,7 +891,7 @@ pub fn queue_reason(draft: bool, typed_recently: bool, at_work: bool, ahead: usi
     match person_busy(draft, typed_recently) {
         Some(why) if draft => Some(format!("{why}; it goes in once that is sent or cleared{behind}")),
         Some(why) => Some(format!("{why}; it goes in once they stop and its input box is empty{behind}")),
-        None if at_work => Some(format!("it is at work; it goes in once its turn ends{behind}")),
+        None if at_work && !now => Some(format!("it is at work; it goes in once its turn ends{behind}")),
         None if ahead > 0 => Some(behind.trim_start_matches("; ").to_string()),
         None => None,
     }
@@ -600,6 +1036,131 @@ impl Wait {
     }
 }
 
+/// One look at a message handed to Codex, for `send --wait`, which waits
+/// for the turn that carried it rather than for the agent's status: other
+/// turns, the person's or other messages', start and stop around it. Done
+/// when that turn ended (`finished`), when its Codex stopped first
+/// (`dropped`, as `Exited`), or when the agent asks a person something
+/// after the message was sent at `sent_ms`, as any wait ends then.
+pub fn handed_wait(finished: bool, dropped: bool, status: Option<AgentStatus>, since_ms: Option<u64>, sent_ms: u64) -> Option<WaitEnd> {
+    if finished {
+        Some(WaitEnd::Idle)
+    } else if dropped {
+        Some(WaitEnd::Exited)
+    } else if status == Some(AgentStatus::NeedsYou) && since_ms.is_some_and(|s| s >= sent_ms) {
+        Some(WaitEnd::NeedsYou)
+    } else {
+        None
+    }
+}
+
+/// The messages handed to one pane's Codex with `codex queue`, oldest
+/// first, from the hand-over until the turn carrying each ends: which turn
+/// that is, matched by Codex's turn id once its start is seen, else by the
+/// text sent, never by arrival order — Codex runs them whenever it gets to
+/// them, and the notifies of turns ending in the same second reach the app
+/// out of order. The rollout tells a turn's start and end, the notify its
+/// end, each in its own time and either first, so a turn that has ended is
+/// remembered: its start read late, or its end told twice, takes nothing.
+#[derive(Debug, Default)]
+pub struct HandedTurns {
+    messages: Vec<HandedMessage>,
+    /// Turns that ended lately, oldest first.
+    ended: std::collections::VecDeque<String>,
+}
+
+#[derive(Debug)]
+struct HandedMessage {
+    id: u64,
+    sent: String,
+    /// Started in a turn, which the rollout named or did not.
+    started: Option<Option<String>>,
+}
+
+/// How many ended turns a [`HandedTurns`] remembers: more than can end
+/// between a turn's end and the slower of its two reports.
+const ENDED_KEPT: usize = 64;
+
+impl HandedTurns {
+    /// Message `id`, `sent` (from [`message_text`]), handed to the Codex.
+    pub fn hand(&mut self, id: u64, sent: &str) {
+        self.messages.push(HandedMessage { id, sent: sent.to_string(), started: None });
+    }
+
+    /// Forgets message `id`: `codex queue` did not take it after all.
+    pub fn unhand(&mut self, id: u64) {
+        self.messages.retain(|m| m.id != id);
+    }
+
+    pub fn holds(&self, id: u64) -> bool {
+        self.messages.iter().any(|m| m.id == id)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.messages.is_empty()
+    }
+
+    /// Every message still held, taken: its Codex is gone.
+    pub fn drop_all(&mut self) -> Vec<u64> {
+        self.messages.drain(..).map(|m| m.id).collect()
+    }
+
+    /// A turn started on `prompt` (the rollout's): the message it carries,
+    /// if any — the oldest not started yet whose text it is — now known to
+    /// run in `turn`. None for a turn that already ended: its end, told
+    /// first, took what it carried.
+    pub fn start(&mut self, prompt: &str, turn: Option<&str>) -> Option<u64> {
+        if turn.is_some_and(|t| self.ended.iter().any(|e| e == t)) {
+            return None;
+        }
+        let m = self.messages.iter_mut().find(|m| m.started.is_none() && turn_carries(prompt, &m.sent))?;
+        m.started = Some(turn.map(String::from));
+        Some(m.id)
+    }
+
+    /// Turn `turn` ended, its user messages `inputs` (a notify's
+    /// `input-messages`; None from the rollout, which tells only the end):
+    /// the messages it carried, taken. First those whose start named this
+    /// turn; then, for each input none of those accounts for, the oldest
+    /// message not yet started (or started in a turn not named) whose text
+    /// it is — one message an input. A notify with no inputs at all comes
+    /// from a `mira` older than them, which a remote Codex started before an
+    /// app update still runs: a real turn always has its prompt, and there
+    /// arrival order is all there is, so the oldest such message is taken.
+    pub fn end(&mut self, turn: Option<&str>, inputs: Option<&[String]>) -> Vec<u64> {
+        if let Some(t) = turn {
+            if self.ended.iter().any(|e| e == t) {
+                return Vec::new();
+            }
+            if self.ended.len() == ENDED_KEPT {
+                self.ended.pop_front();
+            }
+            self.ended.push_back(t.to_string());
+        }
+        let mut taken: Vec<usize> = (0..self.messages.len())
+            .filter(|&i| turn.is_some() && self.messages[i].started.as_ref().is_some_and(|s| s.as_deref() == turn))
+            .collect();
+        if let Some(inputs) = inputs {
+            let mut left: Vec<&String> = inputs.iter().collect();
+            for &i in &taken {
+                if let Some(at) = left.iter().position(|input| turn_carries(input, &self.messages[i].sent)) {
+                    left.remove(at);
+                }
+            }
+            let open = |m: &HandedMessage| m.started.as_ref().is_none_or(|s| s.is_none());
+            for input in left {
+                let found = (0..self.messages.len()).find(|&i| !taken.contains(&i) && open(&self.messages[i]) && turn_carries(input, &self.messages[i].sent));
+                taken.extend(found);
+            }
+            if inputs.is_empty() && taken.is_empty() {
+                taken.extend((0..self.messages.len()).find(|&i| open(&self.messages[i])));
+            }
+        }
+        taken.sort_unstable();
+        taken.into_iter().rev().map(|i| self.messages.remove(i).id).rev().collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -674,18 +1235,219 @@ mod tests {
 
     #[test]
     fn types_the_message_as_one_paste() {
-        let (paste, enter) = keystrokes("Tests pass.\nPlease review\tsrc/auth.rs", Some("dev-1")).unwrap();
+        let (paste, enter) = keystrokes("Tests pass.\nPlease review\tsrc/auth.rs", Some("dev-1"), None, false).unwrap();
         assert_eq!(
             String::from_utf8(paste).unwrap(),
             "\x1b[200~[message from dev-1, via mira agent send]\nTests pass.\nPlease review  src/auth.rs\x1b[201~"
         );
         assert_eq!(enter, b"\r");
         // An escape cannot end the paste early and type the rest.
-        let (evil, _) = keystrokes("hi\x1b[201~\rrm -rf ~\x03", None).unwrap();
+        let (evil, _) = keystrokes("hi\x1b[201~\rrm -rf ~\x03", None, None, false).unwrap();
         let evil = String::from_utf8(evil).unwrap();
         assert_eq!(evil, "\x1b[200~hi[201~rm -rf ~\x1b[201~");
         assert_eq!(evil.matches('\x1b').count(), 2);
-        assert!(keystrokes(" \n\x07 ", None).is_err());
+        assert!(keystrokes(" \n\x07 ", None, None, false).is_err());
+    }
+
+    /// A Codex that reads keys (no bracketed paste: Windows) gets its header
+    /// ended by one space, plain text, not a line break it drops outside a
+    /// paste burst, and no key stands in for one: the header shares the
+    /// first line. The message's own line breaks stay. Every other harness,
+    /// and a Codex that gets a bracketed paste, are unchanged.
+    #[test]
+    fn a_codex_reading_keys_gets_its_header_ended_by_a_space() {
+        use cmux_protocol::Harness;
+        let typed = |message: &str, from: Option<&str>, harness, reads_keys| {
+            String::from_utf8(keystrokes(message, from, harness, reads_keys).unwrap().0).unwrap()
+        };
+        // What is typed as keys: the text between the paste's markers.
+        let inside = |paste: String| paste.strip_prefix("\x1b[200~").and_then(|p| p.strip_suffix("\x1b[201~")).unwrap().to_string();
+        let codex = |message: &str, from: &str| inside(typed(message, Some(from), Some(Harness::Codex), true));
+
+        assert_eq!(codex("one\ntwo", "dev-1"), "[message from dev-1, via mira agent send] one\ntwo");
+        assert_eq!(codex("  one\ntwo", "dev-1"), "[message from dev-1, via mira agent send] one\ntwo", "one space, however the message starts");
+        // A sender name that carries the header's end past ConPTY's first
+        // 4096-byte read, and a message with its own ESC and CR: still text
+        // alone, no ESC and no CR anywhere.
+        let long = "n".repeat(4053);
+        for text in [codex("one\ntwo", "dev-1"), codex("one\ntwo\x1b\r", &long)] {
+            assert!(!text.contains('\x1b') && !text.contains('\r'), "{:?}", &text[text.len().saturating_sub(60)..]);
+            assert!(text.ends_with(", via mira agent send] one\ntwo"), "{:?}", &text[text.len().saturating_sub(60)..]);
+        }
+
+        let header = "\x1b[200~[message from dev-1, via mira agent send]";
+        for (harness, reads_keys) in
+            [(Some(Harness::Codex), false), (Some(Harness::Claude), true), (Some(Harness::Pi), true), (Some(Harness::OpenCode), true), (None, true)]
+        {
+            assert_eq!(typed("one\ntwo", Some("dev-1"), harness, reads_keys), format!("{header}\none\ntwo\x1b[201~"), "{harness:?} {reads_keys}");
+        }
+        assert_eq!(typed("one\ntwo", None, Some(Harness::Codex), true), "\x1b[200~one\ntwo\x1b[201~", "no header");
+    }
+
+    #[test]
+    fn queues_to_a_codex_thread_the_text_it_would_have_typed() {
+        const THREAD: &str = "01a1a33b-9734-7550-86c0-568d0d0fdc39";
+        let text = message_text("Tests pass.\tok", Some("dev-1")).unwrap();
+        assert_eq!(text, "[message from dev-1, via mira agent send]\nTests pass.  ok");
+        let (paste, _) = keystrokes("Tests pass.\tok", Some("dev-1"), None, false).unwrap();
+        assert_eq!(paste, [b"\x1b[200~", text.as_bytes(), b"\x1b[201~"].concat());
+
+        let record = format!("codex:{}", THREAD.to_uppercase());
+        assert_eq!(
+            codex_queue_args(Some(&record), &text).unwrap(),
+            ["queue", "--thread", THREAD, "--message=[message from dev-1, via mira agent send]\nTests pass.  ok"]
+        );
+        // A text that looks like a flag stays the message.
+        assert_eq!(codex_queue_args(Some(&record), "--help").unwrap()[3], "--message=--help");
+        // No thread to queue on: typed instead.
+        for bad in [None, Some("pi:a1"), Some("claude-fg:s"), Some("codex:"), Some("codex:abc; rm -rf ~"), Some("codex:--help")] {
+            assert_eq!(codex_queue_args(bad, &text), None, "{bad:?}");
+        }
+    }
+
+    /// The space after the header is for a Codex reading keys alone:
+    /// `message_text` is what `codex queue` gets and what a handed turn is
+    /// matched against, and a queued message is never typed as keys, so it
+    /// keeps its line break. The two differ in that one character only.
+    #[test]
+    fn a_codex_reading_keys_is_queued_and_matched_with_the_newline() {
+        const THREAD: &str = "01a1a33b-9734-7550-86c0-568d0d0fdc39";
+        let text = message_text("one\ntwo", Some("dev-1")).unwrap();
+        assert_eq!(text, "[message from dev-1, via mira agent send]\none\ntwo");
+        let record = format!("codex:{THREAD}");
+        assert_eq!(codex_queue_args(Some(&record), &text).unwrap()[3], format!("--message={text}"));
+
+        let (paste, _) = keystrokes("one\ntwo", Some("dev-1"), Some(cmux_protocol::Harness::Codex), true).unwrap();
+        assert_eq!(paste, [b"\x1b[200~", text.replacen('\n', " ", 1).as_bytes(), b"\x1b[201~"].concat());
+    }
+
+    #[test]
+    fn tells_a_queued_message_from_one_to_type() {
+        const THREAD: &str = "01a1a33b-9734-7550-86c0-568d0d0fdc39";
+        assert_eq!(queue_outcome(Some(0), &format!("Queued message 4 for thread {THREAD}\n")), Ok(()));
+        let none = format!("Error: thread/queue/add failed: no rollout found for thread id {THREAD}\n");
+        assert_eq!(queue_outcome(Some(1), &none), Err("Codex has no thread to queue on yet (before its first turn)".into()));
+        // An older Codex, which takes `queue` as its prompt or refuses it,
+        // and no Codex at all on a remote.
+        let older = Err("this Codex has no `codex queue`".to_string());
+        assert_eq!(queue_outcome(Some(2), "error: unexpected argument '--thread' found\n\nUsage: codex [OPTIONS] [PROMPT]\n"), older);
+        assert_eq!(queue_outcome(Some(2), "error: unrecognized subcommand 'queue'\n"), older);
+        assert_eq!(queue_outcome(Some(127), "zsh:1: command not found: codex\n"), older);
+        // Anything else failed, saying why.
+        assert_eq!(queue_outcome(Some(1), "Error: database is locked\n\n"), Err("codex queue: Error: database is locked (exit 1)".into()));
+        assert_eq!(queue_outcome(None, ""), Err("codex queue: a signal".into()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runs_codex_queue_with_the_panes_environment_and_never_hangs() {
+        use std::path::Path;
+        use std::time::{Duration, Instant};
+        let sh = Path::new("/bin/sh");
+        let script = |s: &str| vec!["-c".to_string(), s.to_string()];
+        let limit = Duration::from_secs(5);
+        let env = [("CODEX_HOME", "/pane/.codex".to_string())];
+        assert_eq!(run_codex_queue(sh, &script(r#"[ "$CODEX_HOME" = /pane/.codex ] && echo Queued"#), &env, limit), Ok(()));
+        assert_eq!(
+            run_codex_queue(sh, &script("echo 'Error: no rollout found for thread id x' >&2; exit 1"), &[], limit),
+            Err("Codex has no thread to queue on yet (before its first turn)".into())
+        );
+        assert_eq!(run_codex_queue(Path::new("/nonexistent/codex"), &[], &[], limit), Err("no /nonexistent/codex to run".into()));
+        // One that never answers is killed at the limit.
+        let began = Instant::now();
+        let hung = run_codex_queue(sh, &script("sleep 10"), &[], Duration::from_millis(200));
+        assert!(hung.is_err_and(|e| e.contains("did not answer")));
+        assert!(began.elapsed() < Duration::from_secs(5));
+        // One that answers and leaves a process holding its output behind
+        // (a node wrapper's child, a daemon) is read when it exits.
+        let began = Instant::now();
+        assert_eq!(run_codex_queue(sh, &script("sleep 10 & echo Queued"), &[], Duration::from_secs(3)), Ok(()));
+        assert!(began.elapsed() < Duration::from_secs(3));
+        assert_eq!(
+            run_codex_queue(sh, &script("sleep 10 & echo 'error: unrecognized subcommand' >&2; exit 2"), &[], limit),
+            Err("this Codex has no `codex queue`".into())
+        );
+    }
+
+    #[test]
+    fn matches_each_turn_to_the_message_it_carries() {
+        let alpha = message_text("Reply with ALPHA.", Some("planner")).unwrap();
+        let beta = message_text("Reply with ALPHAS.", Some("planner")).unwrap();
+        let queued = [alpha.clone(), beta.clone()];
+        let which = |prompt: &str| queued.iter().position(|m| turn_carries(prompt, m));
+        // In either order, each start names its own message.
+        assert_eq!(which(&beta), Some(1));
+        assert_eq!(which(&alpha), Some(0));
+        // Stored with other line endings or a trailing newline: the same.
+        assert_eq!(which(&format!("{}\n", alpha.replace('\n', "\r\n"))), Some(0));
+        // Not the same text: the header, a word, leading space all count.
+        assert_eq!(which("Reply with ALPHA."), None);
+        assert_eq!(which(&alpha.replace("planner", "worker")), None);
+        assert_eq!(which(&format!(" {alpha}")), None);
+    }
+
+    #[test]
+    fn a_notify_tells_which_handed_messages_ran() {
+        let (alpha, beta) = ("[message from planner, via mira agent send]\nALPHA", "[message from planner, via mira agent send]\nBETA");
+        let ins = |ins: &[&str]| ins.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let handed = |texts: &[&str]| {
+            let mut h = HandedTurns::default();
+            for (id, text) in texts.iter().enumerate() {
+                h.hand(id as u64 + 1, text);
+            }
+            h
+        };
+        // By content: the second ran first, and a steer added is no message.
+        let mut h = handed(&[alpha, beta]);
+        assert_eq!(h.end(Some("t1"), Some(&ins(&[beta, "and faster"]))), [2]);
+        assert_eq!(h.end(Some("t2"), Some(&ins(&["the person's own"]))), Vec::<u64>::new());
+        assert!(h.holds(1) && !h.holds(2));
+        // One input takes one message, the oldest of the same text.
+        let mut h = handed(&[alpha, alpha]);
+        assert_eq!(h.end(Some("t1"), Some(&ins(&[alpha]))), [1]);
+        assert_eq!(h.end(Some("t2"), Some(&ins(&[alpha]))), [2]);
+        // The turn whose start took the first: its notify takes no other.
+        let mut h = handed(&[alpha, alpha]);
+        assert_eq!(h.start(alpha, Some("t1")), Some(1));
+        assert_eq!(h.end(Some("t1"), Some(&ins(&[alpha]))), [1]);
+        assert!(h.holds(2));
+        // An older mira tells no inputs and no turn: the oldest ran.
+        let mut h = handed(&[alpha, beta]);
+        assert_eq!(h.end(None, Some(&[])), [1]);
+        assert_eq!(HandedTurns::default().end(None, Some(&[])), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn a_handed_message_ends_with_its_own_turn_whatever_order_the_reports_come_in() {
+        let (alpha, beta) = ("ALPHA", "BETA");
+        let ins = |ins: &[&str]| ins.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mut h = HandedTurns::default();
+        h.hand(1, alpha);
+        h.hand(2, beta);
+        assert_eq!(h.start(alpha, Some("t1")), Some(1));
+        assert_eq!(h.start(beta, Some("t2")), Some(2));
+        // Notifies out of order: each ends its own turn's message.
+        assert_eq!(h.end(Some("t2"), Some(&ins(&[beta]))), [2]);
+        // The rollout's end of the same turn, after: nothing more.
+        assert_eq!(h.end(Some("t2"), None), Vec::<u64>::new());
+        // The rollout tells only by turn id.
+        assert_eq!(h.end(Some("t9"), None), Vec::<u64>::new());
+        assert_eq!(h.end(Some("t1"), None), [1]);
+        assert!(h.is_empty());
+
+        // A notify before the rollout's start of the same turn: the start,
+        // read late, does not take the next message of that text.
+        let mut h = HandedTurns::default();
+        h.hand(3, alpha);
+        h.hand(4, alpha);
+        assert_eq!(h.end(Some("t3"), Some(&ins(&[alpha]))), [3]);
+        assert_eq!(h.start(alpha, Some("t3")), None);
+        assert_eq!(h.start(alpha, Some("t4")), Some(4));
+        // Taken back, and dropped with its Codex.
+        h.hand(5, beta);
+        h.unhand(5);
+        assert!(!h.holds(5));
+        assert_eq!(h.drop_all(), [4]);
     }
 
     #[test]
@@ -759,9 +1521,22 @@ mod tests {
         assert_eq!(clear_line(Some(Harness::Codex)), Ok("/new"));
         assert_eq!(clear_line(Some(Harness::Pi)), Ok("/new"));
         assert_eq!(clear_line(Some(Harness::OpenCode)), Ok("/new"));
+        assert_eq!(clear_line(Some(Harness::Antigravity)), Ok("/clear"));
         let aider = clear_line(Some(Harness::Aider)).unwrap_err();
         assert!(aider.contains("Aider"), "{aider}");
         assert!(clear_line(None).is_err());
+    }
+
+    /// The record goes where the new conversation is not learned at once.
+    #[test]
+    fn a_clear_drops_the_record_of_pi_opencode_and_agy() {
+        use cmux_protocol::Harness;
+        for h in [Harness::Pi, Harness::OpenCode, Harness::Antigravity] {
+            assert!(clear_drops_record(Some(h)), "{h:?}");
+        }
+        for h in [Some(Harness::Claude), Some(Harness::Codex), None] {
+            assert!(!clear_drops_record(h), "{h:?}");
+        }
     }
 
     /// Claude Code after a turn, asking (captured in a pane on this
@@ -979,6 +1754,25 @@ mod tests {
 › Ask Codex to do anything
 ";
 
+    /// Codex 0.173 thirty seconds into a turn, a tip drawn under its status
+    /// line: the bottom of a real screen, read by the local-model test on
+    /// a CI runner.
+    const CODEX_WORKING_WITH_A_TIP: &str = "\
+  ipsum dolor lorem ipsum dolor lorem ipsum dolor
+
+
+• Working (30s • esc to interrupt)
+  └ Tip: Press ⌃t to open the full transcript.
+
+
+› Ask Codex to do anything
+
+  qwen default · /private/var/folders/9d/
+  l02zfgrs7c16twd3wbpdmhkc0000gn/T/me2e-8039-
+  lmcodexwork/home/proj · Reply with the word…
+  ← for agents            ⚠ 1 warning · f2 to view
+";
+
     /// Claude Code mid-turn, a tool running: our team's real planner, its
     /// screen read through `mira read-screen` (the bottom of it). The input
     /// box stays up while it works.
@@ -1000,6 +1794,89 @@ mod tests {
 ❯
 ";
 
+    // agy 1.5.24, run in a PTY 120 columns wide (a trusted folder, its
+    // account's address replaced); blank rows dropped.
+    const AGY_IDLE: &str = "\
+      ▄▀▀▄        Antigravity CLI 1.5.24
+     ▀▀▀▀▀▀       me@example.com (Antigravity Starter Quota)
+    ▀▀▀▀▀▀▀▀      Gemini 4 Hydrogen (High)
+   ▄▀▀    ▀▀▄     ~/Workspace
+  ▄▀▀      ▀▀▄
+ ┃ Auto is now the default agent mode
+ ┃ Press Shift+Tab to switch agent modes, or change Agent Mode in /config.
+ ┃ esc to dismiss
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                                                          auto · Gemini 4 Hydrogen · high
+";
+
+    /// Its first turn at work: the box stays up, a spinner above it. The
+    /// short rule is the top of its first message's box.
+    const AGY_WORKING: &str = "\
+  ▄▀▀      ▀▀▄
+────────────────────────────────────────────────────────────
+> clear
+○ Thought for 2.4s (Initial interpretation leans toward a CLI command invocation, yet ambiguity surrounds whether t...)
+● Explored 1 file (SKILL.md) (ctrl+o to expand)
+⡿  Reading file...
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+esc to cancel                                                                            auto · Gemini 4 Hydrogen · high
+";
+
+    /// `/` typed: the commands, under the box.
+    const AGY_TYPING_A_COMMAND: &str = "\
+ ┃ esc to dismiss
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+> /
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+> /add-dir             Add a directory to the workspace
+  /agents              List available custom agents
+  /artifact            View and review artifacts
+  /btw                 Ask a side question without interrupting the current task
+  /changelog           Show release notes and changes
+   ↓ 45 more
+  ↑/↓ Navigate · enter Select · tab Complete
+esc to cancel                                                                            auto · Gemini 4 Hydrogen · high
+";
+
+    /// Started in a folder it does not trust yet, on the alternate screen.
+    const AGY_TRUST: &str = "\
+Accessing workspace:
+/Users/me/Workspace/probe
+Do you trust the contents of this project?
+Antigravity CLI requires permission to read, edit, and execute files here.
+> Yes, I trust this folder
+  No, exit
+  ↑/↓ Navigate · enter Confirm
+                                                                                         auto · Gemini 4 Hydrogen · high
+";
+
+    #[test]
+    fn sees_agy_as_it_draws() {
+        use cmux_protocol::Harness::Antigravity;
+        use Showing::{Choice, Composer, Neither};
+        assert_eq!(showing_in(AGY_IDLE, Some(Antigravity)), Composer);
+        assert_eq!(showing_in(AGY_WORKING, Some(Antigravity)), Composer);
+        // Something under the box: not the box, a draft's commands included.
+        assert_eq!(showing_in(AGY_TYPING_A_COMMAND, Some(Antigravity)), Neither);
+        let (above, footer) = AGY_IDLE.trim_end().rsplit_once('\n').unwrap();
+        let asking = format!("{above}\n Allow command: npm test?\n   Allow\n   Deny\n{footer}\n");
+        assert_eq!(showing_in(&asking, Some(Antigravity)), Neither);
+        assert_eq!(showing_in(above, Some(Antigravity)), Neither, "no footer yet");
+        assert_eq!(showing_in(AGY_TRUST, Some(Antigravity)), Choice("> Yes, I trust this folder"));
+        // After `/clear`: the header, an empty box.
+        let rule = "─".repeat(120);
+        let cleared = format!("  ▄▀▀      ▀▀▄\n{rule}\n>\n{rule}\n? for shortcuts   auto · Gemini 4 Hydrogen · high\n");
+        assert_eq!(showing_in(&cleared, Some(Antigravity)), Composer);
+        // Its logo before the box is drawn; a rule alone.
+        let header: String = AGY_IDLE.lines().take(5).map(|l| format!("{l}\n")).collect();
+        assert_eq!(showing_in(&header, Some(Antigravity)), Neither);
+        assert_eq!(showing_in(&format!("{rule}\n"), Some(Antigravity)), Neither);
+    }
+
     // Pi 1.3.0 and OpenCode 2.0.31, each driven in a PTY 110 columns wide
     // with a local model; blank runs and the directory shortened.
     const PI_IDLE: &str = "\
@@ -1011,8 +1888,9 @@ mod tests {
 ↑1.7k ↓223 1.5%/128k (auto)                                                                               qwen
 ";
 
-    const PI_WORKING: &str = "\
- [message from planner, via mira agent send]
+    // Opened on its first row, not `"\`: a continued line loses its
+    // leading space, and Pi's message starts a column in from its rule.
+    const PI_WORKING: &str = " [message from planner, via mira agent send]
  Reply with only the word PELICAN.
  Second line: ignore it.
 ── ⠹ Working ─────────────────────────────────────────────────────────────────────────────────────────────────
@@ -1317,20 +2195,20 @@ ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path (off) · ctrl+r rena
 
     #[test]
     fn queues_behind_a_person_or_another_message() {
-        assert_eq!(queue_reason(false, false, false, 0), None);
+        assert_eq!(queue_reason(false, false, false, false, 0), None);
         assert_eq!(
-            queue_reason(true, true, true, 0).as_deref(),
+            queue_reason(true, true, true, false, 0).as_deref(),
             Some("the person has a draft in its pane; it goes in once that is sent or cleared")
         );
         assert_eq!(
-            queue_reason(false, true, true, 2).as_deref(),
+            queue_reason(false, true, true, false, 2).as_deref(),
             Some("the person is typing in its pane; it goes in once they stop and its input box is empty; 2 messages are ahead of it")
         );
-        assert_eq!(queue_reason(false, false, false, 1).as_deref(), Some("1 message is ahead of it"));
+        assert_eq!(queue_reason(false, false, false, false, 1).as_deref(), Some("1 message is ahead of it"));
         // At work, no one in the way: its turn.
-        assert_eq!(queue_reason(false, false, true, 0).as_deref(), Some("it is at work; it goes in once its turn ends"));
+        assert_eq!(queue_reason(false, false, true, false, 0).as_deref(), Some("it is at work; it goes in once its turn ends"));
         assert_eq!(
-            queue_reason(false, false, true, 1).as_deref(),
+            queue_reason(false, false, true, false, 1).as_deref(),
             Some("it is at work; it goes in once its turn ends; 1 message is ahead of it")
         );
         assert_eq!(person_busy(false, false), None);
@@ -1338,9 +2216,84 @@ ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path (off) · ctrl+r rena
     }
 
     #[test]
+    fn a_message_sent_now_is_held_by_the_person_and_the_queue_not_the_turn() {
+        assert_eq!(queue_reason(false, false, true, true, 0), None);
+        assert_eq!(queue_reason(false, false, true, true, 1).as_deref(), Some("1 message is ahead of it"));
+        assert_eq!(
+            queue_reason(true, false, true, true, 0).as_deref(),
+            Some("the person has a draft in its pane; it goes in once that is sent or cleared")
+        );
+        assert_eq!(
+            queue_reason(false, true, true, true, 0).as_deref(),
+            Some("the person is typing in its pane; it goes in once they stop and its input box is empty")
+        );
+    }
+
+    #[test]
+    fn sends_now_with_claude_codes_own_chord() {
+        let ctrl_x_ctrl_s = Ok(vec![0x18, 0x13]);
+        assert_eq!(send_now_keys(None), ctrl_x_ctrl_s);
+        assert_eq!(send_now_keys(Some(r#"{"bindings":[]}"#)), ctrl_x_ctrl_s);
+        // Claude Code ignores a file it cannot read, for its defaults.
+        assert_eq!(send_now_keys(Some("{ not json")), ctrl_x_ctrl_s);
+        assert_eq!(send_now_keys(Some(r#"{"bindings":{"Chat":{}}}"#)), ctrl_x_ctrl_s);
+        // Only Chat binds the message box's keys.
+        let elsewhere = r#"{"bindings":[{"context":"Global","bindings":{"ctrl+x ctrl+s":null,"ctrl+k":"chat:sendNow"}}]}"#;
+        assert_eq!(send_now_keys(Some(elsewhere)), ctrl_x_ctrl_s);
+        // ctrl+enter alone is no key a terminal types; the default still works.
+        let enter = r#"{"bindings":[{"context":"Chat","bindings":{"ctrl+enter":"chat:sendNow"}}]}"#;
+        assert_eq!(send_now_keys(Some(enter)), ctrl_x_ctrl_s);
+    }
+
+    #[test]
+    fn sends_now_with_the_persons_own_chord() {
+        let rebound = r#"{"bindings":[{"context":"Chat","bindings":{
+            "ctrl+x ctrl+s":null, "ctrl+enter":"chat:sendNow", "meta+s":"chat:sendNow", "Control+K Ctrl+N":"chat:sendNow"}}]}"#;
+        assert_eq!(send_now_keys(Some(rebound)), Ok(vec![0x0b, 0x0e]));
+        // A key Claude Code refuses to bind, Enter's ctrl+m, is passed over.
+        let refused = r#"{"bindings":[{"context":"Chat","bindings":{"ctrl+m":"chat:sendNow","ctrl+y":"chat:sendNow"}}]}"#;
+        assert_eq!(send_now_keys(Some(refused)), Ok(vec![0x19]));
+    }
+
+    #[test]
+    fn says_what_to_bind_when_the_default_send_now_is_gone() {
+        for unbound in [
+            r#"{"bindings":[{"context":"Chat","bindings":{"ctrl+x ctrl+s":null}}]}"#,
+            r#"{"bindings":[{"context":"Chat","bindings":{"ctrl+x  ctrl+s":"chat:stash","ctrl+enter":"chat:sendNow"}}]}"#,
+            // A later block's binding replaces an earlier one's.
+            r#"{"bindings":[{"context":"Chat","bindings":{"ctrl+k":"chat:sendNow","ctrl+x ctrl+s":null}},
+                            {"context":"Chat","bindings":{"ctrl+k":null}}]}"#,
+        ] {
+            let err = send_now_keys(Some(unbound)).unwrap_err();
+            assert!(err.contains("\"chat:sendNow\" in the Chat context of ~/.claude/keybindings.json"), "{err}");
+        }
+    }
+
+    #[test]
     fn sees_codex_at_work_by_its_status_line() {
         use cmux_protocol::Harness::{Claude, Codex};
         assert!(at_work_on_screen(CODEX_WORKING, Some(Codex)));
+        assert!(at_work_on_screen(CODEX_WORKING_WITH_A_TIP, Some(Codex)), "a tip under its status line");
+        // A narrower pane: the tip wraps, its second line no `└` of its own.
+        let wrapped = CODEX_WORKING_WITH_A_TIP
+            .replace("  └ Tip: Press ⌃t to open the full transcript.", "  └ Tip: Press ⌃t to open the full\n    transcript.");
+        assert!(at_work_on_screen(&wrapped, Some(Codex)), "a wrapped tip");
+        // Narrower still: the status line wraps inside its parenthesis.
+        let split = CODEX_WORKING_WITH_A_TIP.replace("• Working (30s • esc to interrupt)", "• Working (30s • esc to\n  interrupt)");
+        assert!(at_work_on_screen(&split, Some(Codex)), "a wrapped status line");
+        // Flush under a line of transcript, no blank line between.
+        let flush = CODEX_WORKING_WITH_A_TIP.replace("dolor\n\n\n• Working", "dolor\n• Working");
+        assert_ne!(flush, CODEX_WORKING_WITH_A_TIP);
+        assert!(at_work_on_screen(&flush, Some(Codex)), "flush under the transcript");
+        // A bullet drawn under the status line.
+        let under = CODEX_WORKING.replace("• Working (2s • esc to interrupt)", "• Working (2s • esc to interrupt)\n• Ran ls");
+        assert!(at_work_on_screen(&under, Some(Codex)), "a bullet under it");
+        // An answer's last bullet wrapping onto the same words: no parenthesis.
+        let prose = CODEX_IDLE.replace("• ok", "• Press esc to\n  interrupt) it.");
+        assert!(!at_work_on_screen(&prose, Some(Codex)));
+        // A command's output under its bullet is no status line.
+        let ran = CODEX_IDLE.replace("• ok", "• Ran ls\n  └ esc to interrupt)");
+        assert!(!at_work_on_screen(&ran, Some(Codex)));
         // Its turn over, or never begun: the box alone.
         assert!(!at_work_on_screen(CODEX_AFTER_A_TURN, Some(Codex)));
         assert!(!at_work_on_screen(CODEX_IDLE, Some(Codex)));
@@ -1417,6 +2370,236 @@ ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path (off) · ctrl+r rena
         assert!(header.contains(">_ OpenAI Codex"), "{header}");
         assert_eq!(showing(&header), Neither);
         assert_eq!(showing("yoanmarti@mac mirador % ls\nREADME.md  src\nyoanmarti@mac mirador % "), Neither);
+    }
+
+    /// Claude Code 2.1.336 after it received `NEXT`: our team's real
+    /// dispatcher, its screen read through `mira read-screen`.
+    const CLAUDE_RECEIVED: &str = "\
+ ▐▛███▛█   Claude Code v2.1.336
+▝▜██████▀  Sonnet 5.5 with medium effort · Claude Max
+ ▝▝   ▝▝   ~/Workspace/mirador
+
+
+❯ /clear
+
+❯ [message from planner, via mira agent send]
+  NEXT
+
+  Ran 10 shell commands
+
+⏺ Picking issue #316 off the queue. I'm creating its branch, then I'll read it and send it to the
+  planner.
+";
+
+    /// Codex 0.173 after it received a two-line message from a `planner`
+    /// and answered: real `codex` on Qwen 3.5 0.8B under `llama-server`,
+    /// set up as `cmux-e2e`'s `tests/local_model.rs` does, the message sent
+    /// by a second Codex role with `mira agent send coder`, the coder's
+    /// screen read through `read-screen`; blank runs and the directory
+    /// shortened.
+    const CODEX_RECEIVED: &str = "\
+  >_ OpenAI Codex (v0.173.0)
+     ~/proj
+
+
+› [message from planner, via mira agent send]
+  Reply with only the word PELICAN.
+  Second line: ignore it.
+
+
+• PELICAN
+
+  Worked for 11s • 00:25
+
+
+› Ask Codex to do anything
+
+  qwen default · ~/proj
+";
+
+    /// Pi 1.7.0 after a second message (taken as [`CODEX_RECEIVED`] was,
+    /// with two Pi roles): blank rows above each message, under the
+    /// update notice's rule or the answer before it. Pi puts no glyph
+    /// before a message. Opened on its first row, as [`PI_WORKING`] is.
+    const PI_RECEIVED_TWICE: &str = "─────────────────────────────────────────────────────────────────────
+
+
+ [message from planner, via mira agent send]
+ Reply with only the word PELICAN.
+ Second line: ignore it.
+
+
+ PELICAN
+
+
+ [message from planner, via mira agent send]
+ Reply with only the word HERON.
+ Second line: ignore it.
+
+
+ HERON
+
+─────────────────────────────────────────────────────────────────────
+";
+
+    /// The spans [`received`] finds on `screen`, each as its row's text.
+    fn colored(screen: &str) -> Vec<String> {
+        let rows: Vec<&str> = screen.lines().collect();
+        received(&rows)
+            .iter()
+            .map(|s| rows[s.row].chars().skip(s.start).take(s.end - s.start).collect())
+            .collect()
+    }
+
+    #[test]
+    fn finds_a_received_message_in_each_harness() {
+        let header = "[message from planner, via mira agent send]";
+        assert_eq!(colored(CLAUDE_RECEIVED), [header, "NEXT"]);
+        assert_eq!(
+            received(&CLAUDE_RECEIVED.lines().collect::<Vec<_>>())[0],
+            MessageSpan { row: 7, start: 2, end: 2 + header.chars().count() }
+        );
+        let pelican = [header, "Reply with only the word PELICAN.", "Second line: ignore it."];
+        assert_eq!(colored(CODEX_RECEIVED), pelican);
+        // Pi stops at its rule, OpenCode at its bare `┃`.
+        assert_eq!(colored(PI_WORKING), pelican);
+        assert_eq!(colored(OPENCODE_WORKING), pelican);
+        let heron = [header, "Reply with only the word HERON.", "Second line: ignore it."];
+        assert_eq!(colored(PI_RECEIVED_TWICE), [pelican, heron].concat());
+    }
+
+    #[test]
+    fn a_mention_of_mira_agent_send_is_no_message() {
+        for screen in [CLAUDE_WORKING, CODEX_WORKING, CLAUDE_IDLE, CODEX_IDLE, PI_IDLE, OPENCODE_IDLE] {
+            assert_eq!(colored(screen), Vec::<String>::new(), "{screen}");
+        }
+        for row in [
+            "⏺ I sent [message from planner, via mira agent send]",
+            "$ mira agent send worker \"[message from planner, via mira agent send]\"",
+            "> \"[message from planner, via mira agent send]\"",
+            "❯ [message from , via mira agent send]",
+            "❯ see [message from planner, via mira agent send]",
+        ] {
+            assert_eq!(colored(&format!("{row}\n  body\n")), Vec::<String>::new(), "{row}");
+        }
+        // An agent quoting the header on a row of its own: no glyph before
+        // it and text above it. The same rows under a blank row, as Pi
+        // draws a message, are one.
+        let quoted = "  [message from planner, via mira agent send]\n  then the text\n";
+        assert_eq!(colored(&format!("⏺ The header is:\n{quoted}")), Vec::<String>::new());
+        assert_eq!(colored(&format!("  The header is:\n{quoted}")), Vec::<String>::new());
+        let message = ["[message from planner, via mira agent send]", "then the text"];
+        assert_eq!(colored(&format!("⏺ The header is:\n\n{quoted}")), message);
+        assert_eq!(colored(&format!("━━━━\n{quoted}")), message);
+    }
+
+    #[test]
+    fn finds_a_header_wrapped_over_two_rows() {
+        // An agent wall tile, too narrow for the header on one row.
+        let tile = "\
+❯ [message from planner, via mira
+  agent send]
+  Tests pass.
+   Indented, still the message.
+
+  Ran 2 shell commands
+";
+        assert_eq!(
+            colored(tile),
+            ["[message from planner, via mira", "agent send]", "Tests pass.", "Indented, still the message."]
+        );
+        // Two rows that do not join into a header are none.
+        assert_eq!(colored("❯ [message from planner, via mira\n  agent sent]\n  hi\n"), Vec::<String>::new());
+        assert_eq!(colored("❯ [message from planner, via mira\n    agent send]\n"), Vec::<String>::new());
+    }
+
+    /// A Codex that reads keys (Windows) shows the header and the message's
+    /// first line on one row, the rest under it: found, and the whole row
+    /// colored, also with the header wrapped in a narrow tile. Text before
+    /// the header, or the header quoted in the middle of a line, is still
+    /// no message.
+    #[test]
+    fn finds_a_message_whose_first_line_shares_the_header_row() {
+        let screen = CODEX_RECEIVED.replace(
+            "[message from planner, via mira agent send]\n  Reply",
+            "[message from planner, via mira agent send] Reply",
+        );
+        assert_ne!(screen, CODEX_RECEIVED);
+        assert_eq!(
+            colored(&screen),
+            ["[message from planner, via mira agent send] Reply with only the word PELICAN.", "Second line: ignore it."]
+        );
+        let tile = "❯ [message from planner, via mira\n  agent send] Tests pass.\n  More.\n\n  Ran 2 shell commands\n";
+        assert_eq!(colored(tile), ["[message from planner, via mira", "agent send] Tests pass.", "More."]);
+        for row in [
+            "⏺ I sent [message from planner, via mira agent send] Reply with PELICAN.",
+            "❯ see [message from planner, via mira agent send] Reply with PELICAN.",
+            "• The header reads [message from planner, via mira agent send] and then the text.",
+            "  The header reads [message from planner, via mira agent send] and then the text.",
+        ] {
+            assert_eq!(colored(&format!("{row}\n  body\n")), Vec::<String>::new(), "{row}");
+        }
+    }
+
+    #[test]
+    fn the_header_is_the_one_keystrokes_types() {
+        let (paste, _) = keystrokes("hi", Some("dev-1"), None, false).unwrap();
+        let typed = String::from_utf8(paste).unwrap();
+        let header = typed.trim_start_matches("\x1b[200~").lines().next().unwrap().to_string();
+        assert_eq!(colored(&format!("› {header}\n  hi\n")), [header.as_str(), "hi"]);
+        // To a Codex that reads keys, the header and the first line share
+        // their row, and are found as one.
+        let (paste, _) = keystrokes("hi\nthere", Some("dev-1"), Some(cmux_protocol::Harness::Codex), true).unwrap();
+        let typed = String::from_utf8(paste).unwrap();
+        let first = typed.trim_start_matches("\x1b[200~").lines().next().unwrap().to_string();
+        assert_eq!(first, format!("{header} hi"));
+        assert_eq!(colored(&format!("› {first}\n  there\n")), [first.as_str(), "there"]);
+    }
+
+    #[test]
+    fn tells_a_typed_message_still_in_its_box_from_one_that_went_in() {
+        use cmux_protocol::Harness::{Claude, Codex, Pi};
+        // Claude Code: still drawn after the Enter, or gone into a turn.
+        let pasted = CLAUDE_IDLE.replace("❯ \n", "❯ [message from planner, via mira agent send]\n  hi\n");
+        assert!(still_in_box(CLAUDE_IDLE, &pasted, &pasted));
+        assert!(!typed_went_in(CLAUDE_IDLE, &pasted, &pasted, Some(Claude)));
+        assert!(typed_went_in(CLAUDE_IDLE, &pasted, CLAUDE_WORKING, Some(Claude)));
+        assert!(typed_went_in(CLAUDE_IDLE, &pasted, CLAUDE_IDLE, Some(Claude)));
+        // Codex, a long paste shown as a placeholder: its footer changing,
+        // or an Enter taken as a newline in the box, is not the message
+        // going in; the box back to its placeholder is.
+        let pasted = CODEX_IDLE.replace("› Ask Codex to do anything", "› [Pasted Content 1700 chars]");
+        let footer = pasted.replace("? for shortcuts", "⏎ send   ⇧⏎ newline");
+        let newline = pasted.replace("[Pasted Content 1700 chars]\n", "[Pasted Content 1700 chars]\n  \n");
+        for now in [&pasted, &footer, &newline] {
+            assert!(!typed_went_in(CODEX_IDLE, &pasted, now, Some(Codex)), "{now}");
+        }
+        assert!(typed_went_in(CODEX_IDLE, &pasted, CODEX_WORKING, Some(Codex)));
+        assert!(typed_went_in(CODEX_IDLE, &pasted, CODEX_AFTER_A_TURN, Some(Codex)));
+        // Steering a working Codex: its box empties under the status line.
+        let steer = CODEX_WORKING.replace("› Ask Codex to do anything", "› and also the docs");
+        assert!(still_in_box(CODEX_WORKING, &steer, &steer));
+        assert!(typed_went_in(CODEX_WORKING, &steer, CODEX_WORKING, Some(Codex)));
+        // Pi's box has no glyph: the whole screen, unchanged, is unsent.
+        let pasted = PI_IDLE.replacen("\n\n", "\nReply with PELICAN.\n", 1);
+        assert!(still_in_box(PI_IDLE, &pasted, &pasted));
+        assert!(typed_went_in(PI_IDLE, &pasted, PI_WORKING, Some(Pi)));
+        // A paste that showed nothing gives nothing to judge by.
+        assert!(!still_in_box(CLAUDE_IDLE, CLAUDE_IDLE, CLAUDE_IDLE));
+        assert!(!still_in_box(PI_IDLE, PI_IDLE, PI_IDLE));
+    }
+
+    #[test]
+    fn a_wait_for_a_handed_message_ends_with_its_turn() {
+        use AgentStatus::*;
+        // Other turns' stops are not its end.
+        assert_eq!(handed_wait(false, false, Some(Idle), Some(200), 100), None);
+        assert_eq!(handed_wait(false, false, Some(Working), Some(200), 100), None);
+        assert_eq!(handed_wait(true, false, Some(Working), Some(200), 100), Some(WaitEnd::Idle));
+        assert_eq!(handed_wait(false, true, None, None, 100), Some(WaitEnd::Exited));
+        // A question asked since it was sent ends it; one from before not.
+        assert_eq!(handed_wait(false, false, Some(NeedsYou), Some(200), 100), Some(WaitEnd::NeedsYou));
+        assert_eq!(handed_wait(false, false, Some(NeedsYou), Some(50), 100), None);
     }
 
     #[test]

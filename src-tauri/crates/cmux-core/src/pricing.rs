@@ -8,7 +8,7 @@
 
 /// When the rates below were last checked against Anthropic's model table:
 /// what a cost shown from them is as of.
-pub const PRICES_CHECKED: &str = "2026-11-29";
+pub const PRICES_CHECKED: &str = "2026-12-06";
 
 /// A model's prices, in US dollars per million tokens.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -51,7 +51,6 @@ const TABLE: &[(&str, f64, f64, Option<f64>)] = &[
     ("claude-sonnet-5-5", 2.0, 10.0, Some(0.10)),
     ("claude-sonnet-5", 2.0, 10.0, None),
     ("claude-sonnet-4-6", 3.0, 15.0, None),
-    ("claude-sonnet-4-5", 3.0, 15.0, None),
     // Up to a 100K-token prompt. Above that it is 0.50 / 2.50, which is
     // not modelled: these rates undercount such a turn.
     ("claude-haiku-5-5", 0.10, 0.50, None),
@@ -159,6 +158,9 @@ mod tests {
             "claude-opus-5-5[1m]x",
             "claude-opus-5-5 extra",
             "opus[1m][1m]",
+            // Gone from Anthropic's pricing page: no cost beats a guessed one.
+            "claude-sonnet-4-5",
+            "claude-sonnet-4-5-20250929",
         ] {
             assert_eq!(rates(model), None, "{model}");
         }

@@ -66,6 +66,18 @@ pub struct AppState {
     /// for the app's life, and not pruned: a `--wait` may ask after its
     /// message any time, and nothing says when the last one has.
     pub delivered: Mutex<HashMap<u64, u64>>,
+    /// The messages handed to each pane's Codex with `codex queue`, until
+    /// the turn carrying each ends.
+    pub handed: Mutex<HashMap<String, cmux_core::handoff::HandedTurns>>,
+    /// How each handed message ended, by id, for `send --wait`: kept as
+    /// `delivered` is, and for the same reason.
+    pub handed_ends: Mutex<HashMap<u64, handoff::HandedEnd>>,
+    /// Queued messages the deliverer typed and that stayed in the input
+    /// box, for `send --wait` to report.
+    pub not_submitted: Mutex<std::collections::HashSet<u64>>,
+    /// Panes whose input box holds a message typed and left unsent: the
+    /// screens before and once it was pasted (`handoff::stuck`).
+    pub stuck: Mutex<HashMap<String, (String, String)>>,
     /// Command-pane run history (agent audit log).
     pub run_history: Mutex<Vec<RunRecord>>,
     /// Raw output captured per live command pane.
@@ -83,6 +95,9 @@ pub struct AppState {
     /// The same panes, for the whole run: their saved scrollback is older
     /// than what the holder replays, so it is not shown.
     pub held_at_launch: HashSet<String>,
+    /// Claude Code config directories (`CLAUDE_CONFIG_DIR`) whose hooks
+    /// this run has repaired, or tried to: each once.
+    pub repaired_claude_dirs: Mutex<HashSet<String>>,
     /// Pending browser automation round-trips.
     pub browser_bridge: browser::BrowserBridge,
     /// Set on every workspace change; the saver thread persists and clears.
@@ -104,6 +119,9 @@ pub struct AppState {
     /// What every recent transcript and rollout counted, for the accounts'
     /// usage: read on from where it stopped each time it is asked.
     pub usage: Mutex<cmux_core::usage::UsageCache>,
+    /// Which account each Claude Code agent runs on, for the agent list
+    /// and the accounts usage shows. Never held with `meta`.
+    pub agent_accounts: Mutex<cmux_core::usage::AgentAccounts>,
     /// The file each pane's agent last wrote its trail to, by pane: kept
     /// after the agent exits, until another starts there or the pane
     /// closes.
@@ -144,8 +162,26 @@ fn live_holders(workspace: &mut Workspace) -> HashSet<String> {
     live.into_iter().collect()
 }
 
+/// Moves the app out of Windows' own folder, to the person's home: opened
+/// from a shortcut with an empty "Start in", Mirador runs in `%SystemRoot%`,
+/// and so would anything it starts without a folder of its own.
+#[cfg(windows)]
+fn leave_system_root() {
+    let (Ok(here), Ok(root)) = (std::env::current_dir(), std::env::var("SystemRoot")) else { return };
+    if !cmux_core::cwd::is_in_system_root(&here.to_string_lossy(), &root) {
+        return;
+    }
+    if let Some(home) = cmux_core::config::home_dir() {
+        if let Err(e) = std::env::set_current_dir(&home) {
+            eprintln!("mirador: could not leave {} for {home}: {e}", here.display());
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(windows)]
+    leave_system_root();
     cmux_core::config::write_default_if_missing();
     let (cfg, cfg_err) = cmux_core::config::load();
     if let Some(err) = &cfg_err {
@@ -173,9 +209,12 @@ pub fn run() {
     // keypress, and exiting Claude leaves you at a prompt rather than
     // offering to run it again. The one exception
     // to restored panes waiting for a keypress: resuming a conversation
-    // runs nothing until you type into it. Not on Windows, which cannot
-    // see Claude exit and so would resume closed conversations forever —
-    // see `cmux_core::agents::AUTO_RESUME`.
+    // runs nothing until you type into it. A Claude Code's on every
+    // platform once its `SessionEnd` hook is known to say when it exits
+    // (`agent_ends_reported`); one recorded before, a Codex's, Pi's,
+    // OpenCode's or Antigravity's not on Windows, which cannot see one exit
+    // and so would resume closed conversations forever — see
+    // `cmux_core::agents::AUTO_RESUME`.
     // A role's pane resumes on the role's model and effort — looked up
     // where the pane works, never taken from the session file, which only
     // names the role. Its prompt file is passed again too: a conversation
@@ -198,7 +237,7 @@ pub fn run() {
         let resumes = m.agent_session.as_deref().map_or(cmux_protocol::Harness::Claude, cmux_core::agents::session_harness);
         let codex = resumes == cmux_protocol::Harness::Codex;
         // Its own launch line for a harness that keeps nothing of it in a
-        // conversation: Codex, Pi, OpenCode.
+        // conversation: Codex, Pi, OpenCode, Antigravity.
         let relaunched = resumes != cmux_protocol::Harness::Claude;
         if let Some(r) = role.as_ref().filter(|r| !relaunched && r.harness != resumes) {
             other_harness.insert(id.clone(), r.harness);
@@ -209,11 +248,16 @@ pub fn run() {
         m.agent_effort = role.as_ref().and_then(|r| r.effort.clone());
         let quoted_model = role_model.as_deref().map(cmux_core::pty::shell::quote_arg);
         let quoted_effort = m.agent_effort.as_deref().map(cmux_core::pty::shell::quote_arg);
-        // Its limits too, from the file it started with. A file gone since
-        // drops the pane's resume rather than its limits: an agent meant
-        // to be held to some tools must not come back with all of them.
-        let settings = m.agent_settings.clone();
-        let settings_gone = settings.as_deref().is_some_and(|f| !std::path::Path::new(f).is_file());
+        // Its settings too, from the file it started with. For a role that
+        // limits, a file gone since drops the pane's resume rather than its
+        // limits: an agent meant to be held to some tools must not come
+        // back with all of them. So does a role no longer found, whose
+        // limits are unknown. Any other pane's file holds only the `mira`
+        // rules, which hold nothing back: it resumes without them, as
+        // without a prompt file gone since.
+        let settings = m.agent_settings.clone().filter(|f| std::path::Path::new(f).is_file());
+        let limited = m.agent_role.is_some() && role.as_ref().is_none_or(cmux_core::role_limits::limits);
+        let settings_gone = limited && m.agent_settings.is_some() && settings.is_none();
         let quoted_settings = settings.as_deref().map(cmux_core::pty::shell::quote_arg);
         // A prompt file gone since is left out rather than the resume: the
         // conversation still has its prompt until it is compacted, and a
@@ -243,6 +287,41 @@ pub fn run() {
             // on Windows no process table ever says so.
             m.agent_harness = Some(resumes);
         }
+        // A Codex thread with no rollout left under the Codex home cannot
+        // be resumed: the pane starts a new one, and says so. That home is
+        // the one the app's own environment names (CODEX_HOME, else
+        // ~/.codex), not necessarily the pane shell's — a CODEX_HOME set in
+        // .zshrc never reaches an app opened from the Finder — so
+        // `thread_gone` tells only of a home Codex has written sessions in.
+        // A Claude Code session whose transcript, as its hooks reported it,
+        // is no longer there is lost the same way; with none reported, it
+        // resumes as it always did. A daemon job whose directory is gone
+        // from that config's jobs/ is lost the same way.
+        let record = m.agent_session.as_deref().and_then(|s| s.split_once(':'));
+        let gone = match record {
+            Some(("codex", thread)) => cmux_core::codex_integration::codex_dir()
+                .is_some_and(|home| cmux_core::codex_trail::thread_gone(&home, thread))
+                .then_some(cmux_protocol::Harness::Codex),
+            // agy keeps a conversation as `<id>.db` under ~/.gemini.
+            Some(("antigravity", id)) => cmux_core::config::home_dir()
+                .is_some_and(|home| cmux_core::antigravity_integration::conversation_gone(std::path::Path::new(&home), id))
+                .then_some(cmux_protocol::Harness::Antigravity),
+            Some(("claude-fg", session)) => {
+                cmux_core::agents::claude_session_gone(m.agent_transcript.as_deref(), session).then_some(cmux_protocol::Harness::Claude)
+            }
+            Some(("claude-bg", job)) => {
+                cmux_core::agents::claude_job_gone(m.agent_transcript.as_deref(), job).then_some(cmux_protocol::Harness::Claude)
+            }
+            _ => None,
+        };
+        if gone.is_some() && matches!(record, Some(("claude-fg", _))) {
+            // The new session's hook reports its own. A lost daemon job's
+            // is kept: its file still exists, the new hook replaces it, and
+            // without it a quit before that hook would leave the next
+            // launch unable to tell the job is gone, back to attaching.
+            m.agent_transcript = None;
+        }
+        let gone_notice = gone.map(|h| cmux_core::pty::shell::say_first(&cmux_core::agents::conversation_gone(h)));
         let restored = cmux_core::agents::restore_pane(
             m.command.as_deref(),
             m.remote_host.is_some(),
@@ -254,10 +333,39 @@ pub fn run() {
                 prompt: quoted_prompt.as_deref(),
                 launch: launch.as_deref(),
             },
+            gone_notice.as_deref(),
+            m.agent_ends_reported,
             cmux_core::agents::AUTO_RESUME,
         );
         m.command = restored.command;
-        m.startup_input = restored.startup_input;
+        // A Claude Code a wrapper started with its own config directory is
+        // resumed there, the only place its session is kept, and the shell
+        // keeps its own — unless the directory could not be typed safely,
+        // and the resume goes without.
+        // After the notice of a lost session, if any: set before its `echo`,
+        // a POSIX shell would give the variable to the echo alone.
+        m.startup_input = restored.startup_input.map(|line| match m.agent_config_dir.as_deref() {
+            Some(dir) if resumes == cmux_protocol::Harness::Claude => {
+                let (said, start) =
+                    gone_notice.as_deref().and_then(|n| Some((n, line.strip_prefix(n)?))).unwrap_or(("", line.as_str()));
+                format!("{said}{}", cmux_core::pty::shell::with_env("CLAUDE_CONFIG_DIR", dir, start))
+            }
+            _ => line,
+        });
+    }
+    // A Claude reads its hooks as its session starts, so each config
+    // directory a resume goes back to has `SessionEnd` before anything is
+    // typed: without it, exiting that conversation is never reported. Not
+    // a remote pane's, which is a path on the remote.
+    // `~/.claude`'s too, here rather than on a thread: a thread could
+    // still be at it when a restored pane's shell runs its resume, and that
+    // Claude would read hooks with no `SessionEnd`, though the session
+    // starting is taken to report its exit (`agent_ends_reported`).
+    commands::repair_claude_hooks();
+    let repaired_claude_dirs: HashSet<String> =
+        meta.values().filter_map(|m| m.local_config_dir().map(String::from)).collect();
+    for dir in &repaired_claude_dirs {
+        commands::repair_claude_hooks_in(dir);
     }
     // Launch files nobody has started an agent with in a month — except
     // the settings and prompts a restored pane is about to pass again.
@@ -351,6 +459,10 @@ pub fn run() {
             queued: Mutex::new(HashMap::new()),
             next_queued: AtomicU64::new(1),
             delivered: Mutex::new(HashMap::new()),
+            handed: Mutex::new(HashMap::new()),
+            handed_ends: Mutex::new(HashMap::new()),
+            not_submitted: Mutex::new(std::collections::HashSet::new()),
+            stuck: Mutex::new(HashMap::new()),
             run_history: Mutex::new(Vec::new()),
             run_captures: Mutex::new(HashMap::new()),
             run_waiters: Mutex::new(HashMap::new()),
@@ -358,6 +470,7 @@ pub fn run() {
             restored_panes: Mutex::new(restored_panes),
             pending_reattach: Mutex::new(held_at_launch.clone()),
             held_at_launch,
+            repaired_claude_dirs: Mutex::new(repaired_claude_dirs),
             browser_bridge: browser::BrowserBridge::default(),
             session_dirty: AtomicBool::new(false),
             transcripts: Mutex::new(Default::default()),
@@ -365,6 +478,7 @@ pub fn run() {
             codex_trails: Mutex::new(Default::default()),
             codex_stats: Mutex::new(Default::default()),
             usage: Mutex::new(Default::default()),
+            agent_accounts: Mutex::new(Default::default()),
             trail_files: Mutex::new(Default::default()),
             codex_tails: Mutex::new(Default::default()),
             task_log: Mutex::new(task_log),
@@ -406,13 +520,17 @@ pub fn run() {
             cmux_core::pty::shell::warm_interactive_path();
             intel::spawn(app.handle().clone());
             config_watch::spawn(app.handle().clone());
+            // The window from tauri.conf.json exists by now; at 1 it is
+            // already the size it is drawn at.
+            let ui_scale = app.state::<AppState>().config.lock().unwrap().ui_scale;
+            if ui_scale != 1.0 {
+                config_watch::apply_ui_scale(app.handle(), ui_scale);
+            }
             spawn_session_saver(app.handle().clone());
             commands::spawn_emit_coalescer(app.handle().clone());
             server::spawn(app.handle().clone());
             update::spawn_check_loop(app.handle().clone());
             whatsnew::announce_on_launch(app.handle().clone());
-            // Off the startup path: it reads (and may write) ~/.claude.
-            std::thread::spawn(commands::repair_claude_hooks);
             // Pastes are for the moment they are pasted in; a day later
             // they are clutter, and maybe private clutter.
             std::thread::spawn(|| {
@@ -434,6 +552,9 @@ pub fn run() {
             commands::rename_tab,
             commands::set_tab_color,
             commands::open_in_editor,
+            commands::terminal_path_links,
+            commands::terminal_message_rows,
+            commands::open_terminal_path,
             commands::set_menu_actions,
             commands::move_tab,
             commands::split_pane,
@@ -497,6 +618,7 @@ pub fn run() {
             settings::open_settings,
             settings::settings_view,
             settings::set_config_value,
+            settings::set_config_text,
             settings::zoom_terminals,
             settings::open_computers,
             settings::list_computers,
@@ -528,6 +650,7 @@ pub fn run() {
             commands::gpu_sidebar,
             commands::open_gpu,
             commands::mark_pane_read,
+            handoff::send_queued_now,
             commands::zoom_pane,
             commands::load_graph,
             commands::graph_show_commit,

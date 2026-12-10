@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   workspaceSnapshot,
   getConfig,
@@ -35,7 +36,7 @@ import {
   readScreenText,
   saveAllScrollbacks,
 } from "./terminal/registry";
-import { quotePath } from "./terminal/pasteImage";
+import { FindBar } from "./terminal/FindBar";
 import { renderedMarkdown } from "./markdown/MarkdownPane";
 import { renderedFileTree } from "./filetree/FileTreePane";
 import { invoke } from "@tauri-apps/api/core";
@@ -130,18 +131,22 @@ export default function App() {
     );
     // Files dropped on a pane are typed into it as paths, as a terminal
     // does. A drop on no pane, or on a pane with no terminal, does nothing.
-    const unlistenDrop = getCurrentWebview().onDragDropEvent((e) => {
+    const unlistenDrop = getCurrentWebview().onDragDropEvent(async (e) => {
       if (e.payload.type !== "drop" || e.payload.paths.length === 0) return;
-      const { x, y } = e.payload.position.toLogical(window.devicePixelRatio);
+      // The drop is in the window's physical pixels, and the page's CSS
+      // pixel is scaleFactor * uiScale of them: said from the config rather
+      // than read from devicePixelRatio, which is only known to follow the
+      // zoom on macOS.
+      const scale = (await getCurrentWindow().scaleFactor()) * (useConfigStore.getState().config?.uiScale ?? 1);
+      const { x, y } = e.payload.position.toLogical(scale);
       const pane = document
         .elementFromPoint(x, y)
         ?.closest<HTMLElement>("[data-pane]")?.dataset.pane;
       if (!pane) return;
       // Rust answers what to type: the paths themselves in a local pane,
-      // the copies it sent there in an SSH pane.
-      const paths = e.payload.paths;
-      void sendFiles(pane, paths)
-        .then((typed) => getTerminal(pane)?.paste(typed.map(quotePath).join(" ") + " "))
+      // the copies it sent there in an SSH pane, quoted for its shell.
+      void sendFiles(pane, e.payload.paths)
+        .then((text) => getTerminal(pane)?.paste(text))
         .catch((err) => reportFailure("Drop files", err));
     });
     // `mira send-file`: typed by the terminal, as a drop is, so xterm
@@ -222,6 +227,7 @@ export default function App() {
       <CommandPalette />
       <NotificationPanel />
       <ActivityPanel />
+      <FindBar />
     </div>
   );
 }

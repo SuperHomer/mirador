@@ -220,9 +220,11 @@ pub fn agent_infos(state: &AppState) -> Vec<cmux_protocol::AgentInfo> {
         .collect();
     let queued: std::collections::HashMap<String, u32> =
         state.queued.lock().unwrap().iter().map(|(pane, q)| (pane.clone(), q.len() as u32)).collect();
+    let mut claude_accounts = claude_agent_accounts(state);
     // Read from disk at most once a list, and only when a pane asks.
     let pi_installed = std::cell::OnceCell::new();
     let opencode_installed = std::cell::OnceCell::new();
+    let antigravity_installed = std::cell::OnceCell::new();
     let meta = state.meta.lock().unwrap();
     panes
         .into_iter()
@@ -236,6 +238,9 @@ pub fn agent_infos(state: &AppState) -> Vec<cmux_protocol::AgentInfo> {
                     cmux_protocol::Harness::Pi => !*pi_installed.get_or_init(cmux_core::pi_integration::installed),
                     cmux_protocol::Harness::OpenCode => {
                         !*opencode_installed.get_or_init(cmux_core::opencode_integration::installed)
+                    }
+                    cmux_protocol::Harness::Antigravity => {
+                        !*antigravity_installed.get_or_init(cmux_core::antigravity_integration::installed)
                     }
                     _ => false,
                 };
@@ -252,6 +257,11 @@ pub fn agent_infos(state: &AppState) -> Vec<cmux_protocol::AgentInfo> {
                 status: m.status(),
                 message: m.agent_message.clone(),
                 asking: m.agent_asking.clone().filter(|_| m.status() == Some(cmux_protocol::AgentStatus::NeedsYou)),
+                background: if m.status() == Some(cmux_protocol::AgentStatus::Idle) {
+                    m.agent_background.clone()
+                } else {
+                    Vec::new()
+                },
                 topic: m.title.as_deref().and_then(|t| {
                     cmux_core::agents::title_topic(t, harness, &[m.agent_role.as_deref(), m.agent_name.as_deref()])
                 }),
@@ -260,6 +270,8 @@ pub fn agent_infos(state: &AppState) -> Vec<cmux_protocol::AgentInfo> {
                 branch: m.branch.clone(),
                 remote_host: m.remote_host.clone(),
                 queued: queued.get(&pane).copied().unwrap_or(0),
+                account: claude_accounts.get(&pane).and_then(|(_, label)| label.clone()),
+                claude_config_dir: claude_accounts.remove(&pane).and_then(|(dir, _)| Some(dir?.display().to_string())),
                 pane_id: pane,
             })
         })
@@ -271,7 +283,8 @@ pub fn agent_infos(state: &AppState) -> Vec<cmux_protocol::AgentInfo> {
 /// has, there is nothing to read. A Codex agent's, from the rollout it
 /// holds open: its model and counts, and no tasks or subagents. A Pi's or
 /// an OpenCode's, what its extension or plugin last reported: its model
-/// and context alone.
+/// and context alone. An Antigravity's hooks report no context, so it has
+/// none to show.
 pub fn agent_activity(
     state: &AppState,
     pane_id: &str,
@@ -281,18 +294,24 @@ pub fn agent_activity(
         let m = meta.get(pane_id).filter(|m| m.is_agent()).ok_or("not an agent pane")?;
         (m.harness(), m.reported_summary(), m.remote_host.is_some())
     };
-    if let Some(h @ (cmux_protocol::Harness::Pi | cmux_protocol::Harness::OpenCode)) = harness {
+    if let Some(
+        h @ (cmux_protocol::Harness::Pi | cmux_protocol::Harness::OpenCode | cmux_protocol::Harness::Antigravity),
+    ) = harness
+    {
         let session = reported.ok_or_else(|| {
-            let (through, installed) = if h == cmux_protocol::Harness::Pi {
-                ("extension", cmux_core::pi_integration::installed as fn() -> bool)
-            } else {
-                ("plugin", cmux_core::opencode_integration::installed as fn() -> bool)
+            let (through, installed) = match h {
+                cmux_protocol::Harness::Pi => ("extension", cmux_core::pi_integration::installed as fn() -> bool),
+                cmux_protocol::Harness::OpenCode => ("plugin", cmux_core::opencode_integration::installed as fn() -> bool),
+                _ => ("hooks", cmux_core::antigravity_integration::installed as fn() -> bool),
             };
+            let is = if through == "hooks" { "are" } else { "is" };
             if !remote && !installed() {
                 format!(
-                    "the {} {through} is not installed: palette → App: Set Up Claude Code Integration, or `mira hooks setup`",
+                    "the {} {through} {is} not installed: palette → App: Set Up Claude Code Integration, or `mira hooks setup`",
                     h.label()
                 )
+            } else if h == cmux_protocol::Harness::Antigravity {
+                "Antigravity reports no context to its hooks".to_string()
             } else {
                 format!(
                     "no context reported yet: {} reports it through the {through} `mira hooks setup` installs; \
@@ -400,38 +419,63 @@ pub fn trail_file(state: &AppState, pane_id: &str) -> Result<TrailFile, String> 
 
 /// The rollout the Codex running in `pane_id` holds open. Finding it runs
 /// `lsof`, so what was found is kept while it can still be right: the same
-/// process, and no rollout started since (see `needs_lookup`).
+/// process, no rollout started since, and no other thread named by its
+/// notify (see `needs_lookup`).
+///
+/// Windows lists no processes, so there a Codex has no pid (0 stands in)
+/// and the rollout is found by its thread (`find_rollout`).
 fn codex_rollout(
     state: &AppState,
     pane_id: &str,
     pid: Option<u32>,
 ) -> Result<cmux_core::codex_trail::KnownRollout, String> {
-    use cmux_core::codex_trail::{needs_lookup, newest_rollout, open_rollout, sessions_of, KnownRollout};
-    if cfg!(not(unix)) {
-        return Err("Codex on Windows has no trail yet".into());
-    }
-    let pid = pid.ok_or("no Codex session found: Codex is not running here")?;
+    use cmux_core::codex_trail::{needs_lookup, newest_rollout, sessions_of, thread_id, KnownRollout};
+    let thread = {
+        let meta = state.meta.lock().unwrap();
+        meta.get(pane_id).and_then(|m| thread_id(m.agent_session.as_deref()?.strip_prefix("codex:")?))
+    };
+    let pid = if cfg!(unix) { pid.ok_or("no Codex session found: Codex is not running here")? } else { 0 };
     let known = match state.trail_files.lock().unwrap().get(pane_id) {
         Some(TrailFile::Codex(known)) => Some(known.clone()),
         _ => None,
     };
     let newest = known.as_ref().and_then(|k| sessions_of(&k.path)).and_then(newest_rollout);
-    let lookup = needs_lookup(known.as_ref(), pid, newest.as_deref());
+    let lookup = needs_lookup(known.as_ref(), pid, newest.as_deref(), thread.as_deref());
+    let looked_for = thread.clone();
     match known {
         Some(known) if !lookup => Ok(known),
-        known => match open_rollout(pid) {
+        known => match find_rollout(pid, thread.as_deref()) {
             Ok(path) => {
                 // The first time, where its sessions are is known only now.
                 let newest = newest.or_else(|| sessions_of(&path).and_then(newest_rollout));
-                Ok(KnownRollout { pid, path, newest })
+                Ok(KnownRollout { pid, path, newest, looked_for })
             }
             // The same process holding none any more has exited: what it
-            // wrote is still its trail.
-            Err(_) if known.as_ref().is_some_and(|k| k.pid == pid) => Ok(known.unwrap()),
+            // wrote is still its trail. One holding more than one, or none
+            // of the thread named, keeps it too, and is not asked again
+            // for that thread.
+            Err(_) if known.as_ref().is_some_and(|k| k.pid == pid) => Ok(KnownRollout { looked_for, ..known.unwrap() }),
             Err(0) => Err("no Codex session found".into()),
             Err(_) => Err("more than one Codex session in this pane".into()),
         },
     }
+}
+
+/// The rollout a pane's Codex writes, else how many it could be. Where
+/// processes are listed, the one its process holds open (`lsof`). On
+/// Windows, the one named after its thread under the Codex home: known
+/// from its notify after its first turn, or the one a restored pane
+/// resumes. So a Codex there is followed only from its first turn's end,
+/// and one typed by hand in a shell, given no notify, never is. After a
+/// `/new` the old rollout is followed until the new thread's first
+/// notify; that turn shows Idle, its pane no longer read from its screen.
+fn find_rollout(pid: u32, thread: Option<&str>) -> Result<std::path::PathBuf, usize> {
+    use cmux_core::codex_trail::{open_rollout, rollout_by_thread};
+    if cfg!(unix) {
+        return open_rollout(pid);
+    }
+    let home = cmux_core::codex_integration::codex_dir().ok_or(0usize)?;
+    thread.and_then(|t| rollout_by_thread(&home, t)).ok_or(0)
 }
 
 /// What a pane's agent did, turn by turn: its last `turns` turns, and any
@@ -719,6 +763,101 @@ pub async fn open_in_editor(app: AppHandle, pane_id: String) -> Result<(), Strin
     .map_err(|e| e.to_string())?
 }
 
+/// The pane's directory and home, to resolve a path its output printed
+/// against. A remote pane's paths are on another computer: none is ever
+/// looked up here.
+fn local_path_base(state: &AppState, pane_id: &str) -> Result<(Option<std::path::PathBuf>, Option<std::path::PathBuf>), String> {
+    let meta = state.meta.lock().unwrap();
+    let m = meta.get(pane_id).ok_or("that pane is gone")?;
+    if let Some(host) = &m.remote_host {
+        return Err(format!("this pane is on {host}: its paths are not on this computer"));
+    }
+    Ok((m.cwd.clone().map(std::path::PathBuf::from), cmux_core::config::home_dir().map(std::path::PathBuf::from)))
+}
+
+/// The paths in some rows of a terminal pane's output that exist, for the
+/// page to underline: a path xterm wrapped, or an agent broke onto the
+/// next line, is found whole. None for a remote pane. Off the main thread:
+/// each word is a lookup on disk, so a page asking about more rows than a
+/// few lines around the mouse is refused.
+#[tauri::command]
+pub async fn terminal_path_links(
+    app: AppHandle,
+    pane_id: String,
+    rows: Vec<cmux_protocol::TerminalRow>,
+) -> Result<Vec<cmux_protocol::TerminalPathLink>, String> {
+    const MAX_ROWS: usize = 64;
+    if rows.len() > MAX_ROWS {
+        return Err(format!("{} rows asked, at most {MAX_ROWS}", rows.len()));
+    }
+    let Ok((cwd, home)) = local_path_base(&app.state::<AppState>(), &pane_id) else {
+        return Ok(Vec::new());
+    };
+    let rows: Vec<_> = rows
+        .into_iter()
+        .map(|r| cmux_core::term_paths::Row { text: r.text, wrapped: r.wrapped, gap: r.gap })
+        .collect();
+    let pos = |p: cmux_core::term_paths::Pos| cmux_protocol::TerminalRowPos { row: p.row, col: p.col };
+    tauri::async_runtime::spawn_blocking(move || {
+        cmux_core::term_paths::links_in_rows(&rows, cwd.as_deref(), home.as_deref())
+            .into_iter()
+            .map(|l| cmux_protocol::TerminalPathLink { start: pos(l.start), last: pos(l.last), text: l.text, path: l.path })
+            .collect()
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// The messages agents sent each other with `mira agent send` that some
+/// rows of a terminal show, for the page to color: what counts as one is
+/// decided in `handoff::received`, where it is tested. Refused past a few
+/// screens of rows.
+#[tauri::command]
+pub async fn terminal_message_rows(rows: Vec<String>) -> Result<Vec<cmux_protocol::TerminalMessageSpan>, String> {
+    const MAX_ROWS: usize = 500;
+    if rows.len() > MAX_ROWS {
+        return Err(format!("{} rows asked, at most {MAX_ROWS}", rows.len()));
+    }
+    let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+    Ok(cmux_core::handoff::received(&rows)
+        .into_iter()
+        .map(|s| cmux_protocol::TerminalMessageSpan { row: s.row, start: s.start, end: s.end })
+        .collect())
+}
+
+/// Acts on a path a terminal pane printed, as `term_paths::click_action`
+/// decides: a folder opens, a file is revealed in Finder or Explorer, and a
+/// Markdown file, when `markdownClick` is view, opens in a Markdown pane —
+/// split beside the pane clicked, or in a tab when `markdownOpensIn` says
+/// so. `text` is the word as the page saw it, resolved again here against
+/// the pane's directory: the page never names a path the app acts on.
+#[tauri::command]
+pub async fn open_terminal_path(app: AppHandle, pane_id: String, text: String) -> Result<(), String> {
+    use cmux_core::term_paths::Action;
+    let state = app.state::<AppState>();
+    let (cwd, home) = local_path_base(&state, &pane_id)?;
+    let (markdown, tab) = {
+        let config = state.config.lock().unwrap();
+        (config.markdown_click, config.markdown_opens_in == cmux_protocol::OpensIn::Tab)
+    };
+    let viewed = tauri::async_runtime::spawn_blocking(move || {
+        let path = cmux_core::term_paths::resolve(&text, cwd.as_deref(), home.as_deref())
+            .ok_or_else(|| format!("{text} is not a path on this computer"))?;
+        match cmux_core::term_paths::click_action(&path, markdown) {
+            Action::Reveal => tauri_plugin_opener::reveal_item_in_dir(&path).map(|()| None),
+            Action::OpenFolder => tauri_plugin_opener::open_path(&path, None::<&str>).map(|()| None),
+            Action::ViewMarkdown => return Ok(Some(path)),
+        }
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    if let Some(file) = viewed {
+        open_markdown(app.clone(), app.state(), Some(pane_id), file.to_string_lossy().into_owned(), tab)?;
+    }
+    Ok(())
+}
+
 /// Opens a file tree pane's row in the person's editor. `path` is relative
 /// to the root the pane was opened on, read from its meta; the page names
 /// only a row, and `file_tree::resolve` refuses one outside the tree.
@@ -967,8 +1106,9 @@ pub fn apply_layout(app: AppHandle, state: State<'_, AppState>, tab_id: String, 
     laid_out
 }
 
-/// Saves an image pasted into `pane` and answers the path to type there:
-/// on the pane's remote for an SSH pane (`send_files`). The bytes come as
+/// Saves an image pasted into `pane` and answers the text to type there:
+/// its path, on the pane's remote for an SSH pane, quoted for the shell
+/// the pane types into (`send_files`). The bytes come as
 /// the raw body, not a JSON array of numbers three times their size; a
 /// raw body carries nothing else, so the pane comes in the `mirador-pane`
 /// header.
@@ -987,12 +1127,13 @@ pub fn paste_image(state: State<'_, AppState>, request: tauri::ipc::Request<'_>)
     crate::send_files::image(&state, pane, bytes)
 }
 
-/// The paths to type into `pane_id` for files dropped on it: their own in
-/// a local pane, copies sent to the remote in an SSH pane. Off the main
-/// thread (`async`): that may be an upload.
+/// The text to type into `pane_id` for files dropped on it: their own
+/// paths in a local pane, copies sent to the remote in an SSH pane, quoted
+/// for the shell the pane types into. Off the main thread (`async`): that
+/// may be an upload.
 #[tauri::command(async)]
-pub fn send_files(state: State<'_, AppState>, pane_id: String, paths: Vec<String>) -> Result<Vec<String>, String> {
-    crate::send_files::files(&state, &pane_id, paths)
+pub fn send_files(state: State<'_, AppState>, pane_id: String, paths: Vec<String>) -> Result<String, String> {
+    crate::send_files::files(&state, &pane_id, paths).map(|sent| sent.text)
 }
 
 #[tauri::command]
@@ -1264,6 +1405,26 @@ fn attach_pane_blocking(
     }
     state.restored_panes.lock().unwrap().remove(&pane_id);
 
+    // A local pane saved in Windows' own folder starts in the person's
+    // folder instead, and is saved there (`instead_of_system_folder`). Only
+    // here, where a process is started: a live one, reattached above, is
+    // where it is, and its saved folder says so.
+    #[cfg(windows)]
+    let cwd = {
+        let instead = cwd.as_deref().filter(|_| remote_host.is_none()).zip(std::env::var("SystemRoot").ok()).and_then(
+            |(saved, root)| {
+                cmux_core::cwd::instead_of_system_folder(saved, &root, cmux_core::config::default_cwd, cmux_core::config::home_dir)
+            },
+        );
+        if let Some(instead) = &instead {
+            if let Some(m) = state.meta.lock().unwrap().get_mut(&pane_id) {
+                m.cwd = Some(instead.clone());
+            }
+            emit_workspace(app);
+        }
+        instead.or(cwd)
+    };
+
     let command_builder = match remote_host.as_deref() {
         // Remote pane: the system ssh handles auth/agent/2FA/ProxyJump.
         Some(host) => Some(cmux_core::ssh::interactive_command(host, ssh_command.as_deref())),
@@ -1521,9 +1682,57 @@ pub fn open_usage(
 /// transcripts, so off the main thread; later ones read what was appended.
 #[tauri::command]
 pub async fn account_usage(app: AppHandle) -> Result<Vec<cmux_protocol::AccountUsage>, String> {
-    tauri::async_runtime::spawn_blocking(move || app.state::<AppState>().usage.lock().unwrap().accounts())
-        .await
-        .map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let seen = seen_claude_dirs(&state);
+        let accounts = state.usage.lock().unwrap().accounts(&seen);
+        accounts
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Each Claude Code agent on this computer, by pane: its process and the
+/// transcript its hooks reported, which say the account it runs on. An
+/// agent on a remote has its account there, never one of this machine's.
+fn local_claude_agents(
+    meta: &std::collections::HashMap<String, cmux_core::state::PaneMeta>,
+) -> Vec<(String, Option<u32>, Option<std::path::PathBuf>)> {
+    meta.iter()
+        .filter(|(_, m)| m.harness() == Some(cmux_protocol::Harness::Claude) && m.remote_host.is_none())
+        .map(|(pane, m)| (pane.clone(), m.agent_pid, m.agent_transcript.clone()))
+        .collect()
+}
+
+/// The config directories this computer's Claude Code agents run with:
+/// the accounts usage shows beside the default and the configured ones.
+pub fn seen_claude_dirs(state: &AppState) -> Vec<std::path::PathBuf> {
+    let agents: Vec<_> =
+        local_claude_agents(&state.meta.lock().unwrap()).into_iter().map(|(_, pid, t)| (pid, t)).collect();
+    state.agent_accounts.lock().unwrap().seen(&agents)
+}
+
+/// Each local Claude Code agent's account, by pane: its config directory,
+/// None for the default account, and the label its usage row has.
+fn claude_agent_accounts(
+    state: &AppState,
+) -> std::collections::HashMap<String, (Option<std::path::PathBuf>, Option<String>)> {
+    let agents = local_claude_agents(&state.meta.lock().unwrap());
+    if agents.is_empty() {
+        return Default::default();
+    }
+    let mut accounts = state.agent_accounts.lock().unwrap();
+    let pairs: Vec<_> = agents.iter().map(|(_, pid, t)| (*pid, t.clone())).collect();
+    let homes = cmux_core::usage::claude_homes_here(&accounts.seen(&pairs));
+    agents
+        .into_iter()
+        .filter_map(|(pane, pid, transcript)| {
+            let dir = accounts.config_dir(pid, transcript.as_deref());
+            let (dir, label) = accounts.account(&homes, dir.as_deref())?;
+            let default = homes.first().is_some_and(|h| h.dir == dir);
+            Some((pane, ((!default).then_some(dir), label)))
+        })
+        .collect()
 }
 
 /// Shows the GPU pane if one is open, in whatever tab: it shows every GPU
@@ -1580,11 +1789,14 @@ pub async fn gpu_sidebar() -> Result<Vec<cmux_protocol::Gpu>, String> {
 #[tauri::command]
 pub async fn setup_claude_integration(app: AppHandle) -> Result<Vec<String>, String> {
     use cmux_core::claude_integration as ci;
-    let done = tauri::async_runtime::spawn_blocking(|| {
+    // The accounts agents run on too, configured or not: the limits a
+    // usage row asks to set up are that row's directory's.
+    let seen = seen_claude_dirs(&app.state::<AppState>());
+    let done = tauri::async_runtime::spawn_blocking(move || {
         ci::mark_offer_answered();
         let mira = mira_binary().ok_or("this build has no mira binary beside it")?;
         let mut done = ci::install_on_path(&mira)?;
-        done.extend(ci::all_hooks(ci::Action::Setup, &mira)?);
+        done.extend(ci::all_hooks(ci::Action::Setup, &mira, &seen)?);
         Ok::<_, String>(done)
     })
     .await
@@ -1621,9 +1833,22 @@ pub fn repair_claude_hooks() {
     let Some(mira) = mira else { return };
     // Repair, not Setup: a status line of the user's is wrapped only by an
     // explicit setup, whose offer says so.
-    match ci::hooks(ci::Action::Repair, &mira) {
+    match ci::hooks(ci::Action::Repair, &mira, &[]) {
         Ok(_) => eprintln!("mirador: Claude Code hooks updated to call {}", mira.display()),
         Err(e) => eprintln!("mirador: could not repair the Claude Code hooks: {e}"),
+    }
+}
+
+/// [`repair_claude_hooks`] for a Claude Code config directory a Claude
+/// ran under (`CLAUDE_CONFIG_DIR`), which it reads its hooks from: the
+/// hooks there only, and only when they are already ours. Without
+/// `SessionEnd` there, its exit is never reported, and its conversation
+/// would come back on every launch.
+pub fn repair_claude_hooks_in(dir: &str) {
+    match cmux_core::claude_integration::repair_hooks_in(std::path::Path::new(dir), mira_binary().as_deref()) {
+        Ok(done) if done.is_empty() => {}
+        Ok(_) => eprintln!("mirador: Claude Code hooks in {dir} updated"),
+        Err(e) => eprintln!("mirador: could not repair the Claude Code hooks in {dir}: {e}"),
     }
 }
 
@@ -2335,6 +2560,14 @@ pub(crate) fn start_place(
     place: Option<cmux_protocol::StartPlace>,
 ) -> Result<Place, String> {
     let Some(place) = place else { return Ok(Place::Local(None)) };
+    // As `start_places_from` says: from no pane, only here. From one that
+    // is gone, nothing: the person chose from a pane that has closed.
+    if !matches!(place, cmux_protocol::StartPlace::Local { .. }) {
+        let Some(pane) = pane_id else { return Err(cmux_core::teams::STARTED_FROM_NO_PANE.into()) };
+        if !state.meta.lock().unwrap().contains_key(pane) {
+            return Err(PANE_GONE.into());
+        }
+    }
     cmux_core::teams::resolve_place(crate::settings::saved_config(), remote_of_source(state, pane_id), place)
 }
 
@@ -2346,6 +2579,10 @@ fn joins_team(state: &AppState, role: &str, source: &str, tab: bool) -> bool {
     !role.trim().is_empty() && !tab && crate::teams::team_here(state, Some(source)).is_ok()
 }
 
+/// Why nothing starts when the pane a start was chosen from has closed
+/// meanwhile.
+const PANE_GONE: &str = "the pane it was started from is gone: nothing was started";
+
 /// The remote the pane `pane_id` is on, as an agent or a team the person
 /// chose to start there from it runs: its host, in its directory there or
 /// the home. That pane only, never the focused one in its place: if it
@@ -2354,20 +2591,13 @@ fn joins_team(state: &AppState, role: &str, source: &str, tab: bool) -> bool {
 pub(crate) fn remote_of_source(state: &AppState, pane_id: Option<&str>) -> Result<(String, String), String> {
     let pane = pane_id.ok_or("started on a remote from no pane: nothing was started")?;
     let meta = state.meta.lock().unwrap();
-    let m = meta.get(pane).ok_or("the pane it was started from is gone: nothing was started")?;
+    let m = meta.get(pane).ok_or(PANE_GONE)?;
     m.start_remote().ok_or_else(|| "the pane it was started from is on no remote: nothing was started".into())
 }
 
 /// Where what the person is starting from `pane_id` — a role, a plain
-/// harness, or a team — could run besides this computer: every saved
-/// computer, and the remote that pane is on unless a saved computer is
-/// that remote, which then comes first. The palette asks "This computer,
-/// or …?" when there is any. None asks nothing, and it starts here: a role
-/// that joins its tab's team, which runs where the team does; Codex, or a
-/// role or team member a remote would refuse (`refuse_on_remote`),
-/// offered only where it can work. A mirador.json that does not parse
-/// offers no computers, rather than blocking a start that does not need
-/// the file; the pane's remote is then named by its host.
+/// harness, or a team — could run besides this computer
+/// ([`start_places_from`]).
 #[tauri::command]
 pub fn start_places(
     state: State<'_, AppState>,
@@ -2376,50 +2606,68 @@ pub fn start_places(
     harness: Option<cmux_protocol::Harness>,
     team: Option<String>,
 ) -> Result<cmux_protocol::StartPlaces, String> {
+    start_places_from(&state, pane_id, role, harness, team)
+}
+
+/// Where what the person is starting from `pane_id` could run besides
+/// this computer: every saved computer, and the remote that pane is on
+/// unless a saved computer is that remote, which then comes first
+/// ([`cmux_core::teams::start_places`]). The palette asks "This computer,
+/// or …?" when there is any. When no remote can run it — Codex, a role or
+/// team member a remote would refuse, a start from no pane — the places
+/// are listed all the same, with why (`unavailable`), for the palette to
+/// show and not offer; the start paths refuse them on their own. A role
+/// that joins its tab's team gets no places at all: it runs where the
+/// team does, so there is nothing to say. Nor on Windows, where agents on
+/// a remote are not done and offering one would only fail after the
+/// choice (`reach_remote`). A mirador.json that does not parse lists no
+/// computers and says why, rather than blocking a start that does not
+/// need the file; the pane's remote is then named by its host. The
+/// person's `defaultCwd` comes with every answer, Windows included, for
+/// Path to offer first on this computer when it is another folder than
+/// `here` ([`cmux_core::teams::default_folder`]).
+pub(crate) fn start_places_from(
+    state: &AppState,
+    pane_id: Option<String>,
+    role: Option<String>,
+    harness: Option<cmux_protocol::Harness>,
+    team: Option<String>,
+) -> Result<cmux_protocol::StartPlaces, String> {
     // Where it runs here unless another folder is picked, as the start
     // reads it: offered whatever else is.
-    let here = crate::teams::cwd_of(&state, pane_id.as_deref());
-    let none = cmux_protocol::StartPlaces { here: here.clone(), ..Default::default() };
-    // Agents on a remote are not done on Windows: offering one would only
-    // fail after the choice (`reach_remote`).
+    let here = crate::teams::cwd_of(state, pane_id.as_deref());
+    // The person's own default, offered first: the active pane is often
+    // unrelated to the work about to start.
+    let default_dir = cmux_core::teams::default_folder(cmux_core::config::default_cwd(), here.as_deref());
     if cfg!(windows) {
-        return Ok(none);
+        return Ok(cmux_protocol::StartPlaces { here, default_dir, ..Default::default() });
     }
     // The pane given, as the start will read it (`remote_of_source`):
     // never the focused one in its place.
-    let Some(source) = pane_id.filter(|p| state.meta.lock().unwrap().contains_key(p)) else { return Ok(none) };
+    let source = pane_id.filter(|p| state.meta.lock().unwrap().contains_key(p));
     let role = role.filter(|r| !r.trim().is_empty());
-    let can_run_there = if let Some(team) = team {
-        let catalog = cmux_core::roles::catalog(crate::teams::cwd_of(&state, Some(&source)).as_deref().map(std::path::Path::new));
-        catalog.teams.iter().find(|t| t.name == team).is_some_and(|def| {
-            cmux_core::teams::seats(def).iter().all(|seat| refuse_on_remote(&catalog, &seat.role).is_ok())
-        })
-    } else if let Some(role) = role.as_deref() {
-        let catalog = cmux_core::roles::catalog(crate::teams::cwd_of(&state, Some(&source)).as_deref().map(std::path::Path::new));
-        !joins_team(&state, role, &source, false) && refuse_on_remote(&catalog, role).is_ok()
-    } else {
-        cmux_core::agents::plain_harness(harness)? == cmux_protocol::Harness::Claude
-    };
-    if !can_run_there {
-        return Ok(none);
-    }
-    let cfg = crate::settings::saved_config().unwrap_or_default();
-    let place = |label: String, host: &str, dir: String| cmux_protocol::StartWhere { label, host: cmux_core::ssh::display_host(host), dir };
-    let mut computers: Vec<_> =
-        cmux_core::config::computers_in(&cfg).into_iter().map(|c| place(c.name, &c.host, c.dir)).collect();
-    let mut pane_remote = None;
-    if let Some((host, dir)) = state.meta.lock().unwrap().get(&source).and_then(cmux_core::state::PaneMeta::start_remote) {
-        match cmux_core::config::computer_label(&cfg, &host, &dir) {
-            Some(name) => {
-                if let Some(i) = computers.iter().position(|c| c.label == name) {
-                    let here = computers.remove(i);
-                    computers.insert(0, here);
-                }
-            }
-            None => pane_remote = Some(place(cmux_core::ssh::display_host(&host), &host, dir)),
+    if let (Some(role), Some(source)) = (role.as_deref(), source.as_deref()) {
+        if joins_team(state, role, source, false) {
+            return Ok(cmux_protocol::StartPlaces { here, default_dir, ..Default::default() });
         }
     }
-    Ok(cmux_protocol::StartPlaces { here, computers, pane_remote })
+    let catalog = || cmux_core::roles::catalog(crate::teams::cwd_of(state, source.as_deref()).as_deref().map(std::path::Path::new));
+    let unavailable = if source.is_none() {
+        Some(cmux_core::teams::STARTED_FROM_NO_PANE.to_string())
+    } else if let Some(team) = team {
+        let catalog = catalog();
+        match catalog.teams.iter().find(|t| t.name == team) {
+            None => Some(format!("no team `{team}`")),
+            Some(def) => def.problem.as_ref().map(|p| format!("team `{team}`: {p}")).or_else(|| def.remote.clone()),
+        }
+    } else if let Some(role) = role.as_deref() {
+        cmux_core::roles::refuse_on_remote(&catalog(), role).err()
+    } else {
+        cmux_core::agents::refuse_plain_on_remote(cmux_core::agents::plain_harness(harness)?).err()
+    };
+    let pane_remote = source.and_then(|s| state.meta.lock().unwrap().get(&s).and_then(cmux_core::state::PaneMeta::start_remote));
+    let places = cmux_core::teams::start_places(crate::settings::saved_config(), pane_remote, here, unavailable);
+    Ok(cmux_protocol::StartPlaces { default_dir, ..places })
 }
 
 /// The directories on the remote `place` stands for that complete what
@@ -2503,9 +2751,7 @@ pub fn open_agent_from(
         None => crate::teams::cwd_of(&state, Some(&source)),
     };
     if let Some((host, dir)) = remote {
-        if plain != cmux_protocol::Harness::Claude {
-            return Err(format!("{} on a remote is not done yet: start Claude Code there", plain.label()));
-        }
+        cmux_core::agents::refuse_plain_on_remote(plain)?;
         return open_remote_agent(app, state, &host, &dir, role.as_deref(), cwd.as_deref(), task, &source, tab, title, from);
     }
     let launch = prepare_launch(role.as_deref(), plain, None, cwd.as_deref(), &[], None, task.as_deref(), None)?;
@@ -2566,7 +2812,7 @@ fn open_remote_agent(
     }
     let catalog = cmux_core::roles::catalog(cwd.map(std::path::Path::new));
     if let Some(name) = role.map(str::trim).filter(|r| !r.is_empty()) {
-        refuse_on_remote(&catalog, name)?;
+        cmux_core::roles::refuse_on_remote(&catalog, name)?;
     }
     let remote = reach_remote(host)?;
     let launch = prepare_launch(role, cmux_protocol::Harness::Claude, Some(&catalog), cwd, &[], None, task.as_deref(), None)?;
@@ -2594,22 +2840,6 @@ fn open_remote_agent(
         crate::tasks::given(&app, cmux_protocol::TaskSource::AgentNew, from, &pane, task, None, title);
     }
     Ok(pane)
-}
-
-/// Refuses `role` (from `catalog`) for a remote, before anything opens or
-/// touches it: no harness but Claude Code is done there yet, nor a role
-/// that keeps only some skills or plugins — listing them runs Claude Code
-/// here, which says nothing of the remote's.
-pub(crate) fn refuse_on_remote(catalog: &cmux_protocol::RoleCatalog, role: &str) -> Result<(), String> {
-    let (r, _) = cmux_core::roles::role_layers(catalog, role)?;
-    if r.harness != cmux_protocol::Harness::Claude {
-        let harness = r.harness.label();
-        return Err(format!("role `{role}` runs {harness}: {harness} on a remote is not done yet"));
-    }
-    if cmux_core::role_limits::needs_inventory(&r) {
-        return Err(format!("role `{role}`: a role that limits skills or plugins is not done on a remote yet"));
-    }
-    Ok(())
 }
 
 /// A remote computer, reached for agents: its home, where their files go;
@@ -2675,6 +2905,13 @@ pub(crate) fn send_remote_launch(remote: &Remote, pane: &str, dir: &str, launch:
             .ok_or("could not read the role's settings")?,
         None => serde_json::json!({}),
     };
+    let quote = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
+    // The file names this computer's `mira`; the agent there calls the
+    // remote's, by its path as the run script spells it.
+    if launch.role.as_ref().and_then(|r| r.mira) != Some(false) {
+        let theirs = cmux_core::role_limits::mira_rules(Some(std::path::Path::new(&remote.mira)), quote);
+        cmux_core::role_limits::add_mira_rules(&mut settings, &theirs)?;
+    }
     let hooks = settings.as_object_mut().ok_or("the role's settings are not an object")?.entry("hooks").or_insert(serde_json::json!({}));
     if let (Some(hooks), serde_json::Value::Object(ours)) =
         (hooks.as_object_mut(), cmux_core::claude_integration::hooks_for(std::path::Path::new(&remote.mira)))
@@ -2687,7 +2924,6 @@ pub(crate) fn send_remote_launch(remote: &Remote, pane: &str, dir: &str, launch:
     }
     let base = format!("{}/.mirador/run/{pane}", remote.home);
     let (run, prompt_file, settings_file) = (format!("{base}.sh"), format!("{base}.prompt.md"), format!("{base}.settings.json"));
-    let quote = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
     let line = cmux_core::agents::launch_command(
         launch.role.as_ref(),
         cmux_protocol::Harness::Claude,
@@ -2823,14 +3059,23 @@ pub(crate) fn prepare_launch(
     };
     layers.extend_from_slice(extra);
     let prompt = cmux_core::roles::join_layers(&layers);
-    // What a Claude Code role may use: its MCP servers, plugins, skills and
-    // tools, as a settings file. A list of skills or plugins to keep needs
-    // every name there is, which only Claude Code knows — asked in the
-    // directory the agent will work in, on the PATH its shell would give
-    // it. Nothing starts if that fails: an agent meant to be limited must
-    // not start with everything.
-    let settings_file = match &role {
-        Some(r) if cmux_core::role_limits::limits(r) => {
+    // Every Claude Code, a role's or plain, gets a settings file: the `mira`
+    // a team talks with, allowed unasked (`role_limits::mira_rules`), by
+    // the path its prompt names it by (`teams::mira_for_prompt`); and for
+    // a role, the MCP servers, plugins, skills and tools it may use. A list
+    // of skills or plugins to keep needs every name there is, which only
+    // Claude Code knows — asked in the directory the agent will work in,
+    // on the PATH its shell would give it. Nothing starts if that fails:
+    // an agent meant to be limited must not start with everything.
+    let harness = role.as_ref().map_or(plain, |r| r.harness);
+    // agy gets a role's prompt from our hook, and nowhere else.
+    if role.is_some() && harness == cmux_protocol::Harness::Antigravity {
+        cmux_core::antigravity_integration::ready_for_roles()?;
+    }
+    let settings_file = match harness {
+        cmux_protocol::Harness::Claude => {
+            let plain_role = cmux_protocol::AgentRole { name: "claude".into(), ..Default::default() };
+            let r = role.as_ref().unwrap_or(&plain_role);
             let inventory = if cmux_core::role_limits::needs_inventory(r) {
                 #[cfg(unix)]
                 let path = cmux_core::pty::shell::interactive_path();
@@ -2843,23 +3088,24 @@ pub(crate) fn prepare_launch(
             } else {
                 None
             };
-            let settings = cmux_core::role_limits::settings(r, inventory.as_ref())
+            let mira = cmux_core::role_limits::mira_rules(mira_binary().as_deref(), cmux_core::pty::shell::quote_arg);
+            let settings = cmux_core::role_limits::settings(r, inventory.as_ref(), &mira)
                 .map_err(|e| format!("role `{}`: {e}", r.name))?;
             Some(
                 cmux_core::roles::write_settings(&r.name, &settings)
-                    .map_err(|e| format!("could not write the role's settings: {e}"))?,
+                    .map_err(|e| format!("could not write the agent's settings: {e}"))?,
             )
         }
         _ => None,
     };
-    // Claude Code, Pi and OpenCode read a role's prompt from a file; Codex
+    // Claude Code, Pi, OpenCode and agy read a role's prompt from a file; Codex
     // too, through the shell, where the shell can
     // (`agents::codex_instructions`) — else inline: ConPTY has no line
     // discipline to cut a long line. Written once the role is known to
     // start, so a refused one leaves none.
-    use cmux_protocol::Harness::{Claude, OpenCode, Pi};
+    use cmux_protocol::Harness::{Antigravity, Claude, OpenCode, Pi};
     let prompt_file = match (&role, &prompt) {
-        (Some(r), Some(p)) if matches!(r.harness, Claude | Pi | OpenCode) => {
+        (Some(r), Some(p)) if matches!(r.harness, Claude | Pi | OpenCode | Antigravity) => {
             Some(cmux_core::roles::write_prompt(name.unwrap_or(&r.name), p))
         }
         (Some(r), Some(p)) if r.harness == cmux_protocol::Harness::Codex && cmux_core::pty::shell::takes_command_substitution() => {
@@ -2872,7 +3118,6 @@ pub(crate) fn prepare_launch(
     // The session goes by the member's name; the pane keeps the role's, to
     // find it again on a restore.
     let named = role.clone().map(|r| cmux_protocol::AgentRole { name: name.unwrap_or(&r.name).to_string(), ..r });
-    let harness = role.as_ref().map_or(plain, |r| r.harness);
     // Codex is allowed Mirador's socket on top of the profile it would run
     // on anyway.
     let socket = if harness == cmux_protocol::Harness::Codex { codex_socket(role.as_ref(), cwd) } else { None };
@@ -2963,11 +3208,12 @@ pub(crate) fn mark_launched(entry: &mut cmux_core::state::PaneMeta, launch: Laun
     if launch.session.is_some() {
         entry.agent_session = launch.session;
     }
+    // A plain Claude Code's too: a restore passes it again, as a role's.
+    entry.agent_settings = launch.settings;
     if let Some(role) = launch.role {
         entry.agent_model = role.model;
         entry.agent_effort = role.effort;
         entry.agent_role = Some(role.name);
-        entry.agent_settings = launch.settings;
         entry.agent_prompt = launch.prompt;
     }
 }

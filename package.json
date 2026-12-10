@@ -1,7 +1,7 @@
 {
   "name": "cmux-tauri",
   "private": true,
-  "version": "0.1.51",
+  "version": "0.1.53",
   "license": "MIT",
   "description": "A cross-platform terminal built for AI coding agent workflows",
   "type": "module",
@@ -11,13 +11,15 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "build:cli": "node scripts/build-cli.mjs",
-    "check:prices": "node scripts/check-prices.mjs"
+    "check:prices": "node scripts/check-prices.mjs",
+    "check:versions": "node scripts/check-versions.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.12.4",
     "@tauri-apps/plugin-opener": "^2.7.2",
     "@xterm/addon-clipboard": "^0.2.0",
     "@xterm/addon-fit": "^0.11.0",
+    "@xterm/addon-search": "^0.16.0",
     "@xterm/addon-serialize": "^0.14.0",
     "@xterm/addon-unicode11": "^0.9.0",
     "@xterm/addon-web-links": "^0.12.0",
@@ -29,10 +31,10 @@
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2",
-    "@types/react": "^19.3.0",
+    "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
-    "@vitejs/plugin-react": "^6.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
     "typescript": "^7.0.2",
-    "vite": "^8.3.8"
+    "vite": "^8.4.1"
   }
 }

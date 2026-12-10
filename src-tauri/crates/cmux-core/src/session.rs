@@ -55,6 +55,15 @@ pub struct SessionPane {
     pub browser_url: Option<String>,
     #[serde(default)]
     pub agent_session: Option<String>,
+    /// The `CLAUDE_CONFIG_DIR` that session ran under: its resume sets it
+    /// again, or Claude Code looks for the conversation in `~/.claude`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_config_dir: Option<String>,
+    /// Whether that Claude Code session's exit gets reported, as
+    /// `PaneMeta::agent_ends_reported`. Absent from a file saved before:
+    /// such a session may have exited unseen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_ends_reported: bool,
     #[serde(default)]
     pub remote_host: Option<String>,
     /// What a remote agent's pane runs on `remote_host`: attaching to the
@@ -84,6 +93,10 @@ pub struct SessionPane {
     /// on a resume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_prompt: Option<String>,
+    /// The transcript Claude Code's hooks reported: whether it is still
+    /// there says whether the session can be resumed at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_transcript: Option<std::path::PathBuf>,
     /// The wall and the task board were panes of their own before they
     /// were the two sides of a way of showing a tab. Read so that such a
     /// pane is dropped on restore rather than coming back as a shell;
@@ -231,6 +244,8 @@ pub fn capture(workspace: &Workspace, meta: &HashMap<String, PaneMeta>) -> Sessi
                         command: m.and_then(|m| m.command.clone()),
                         browser_url: m.and_then(|m| m.browser_url.clone()),
                         agent_session: m.and_then(|m| m.agent_session.clone()),
+                        agent_config_dir: m.and_then(|m| m.agent_config_dir.clone()),
+                        agent_ends_reported: m.is_some_and(|m| m.agent_ends_reported),
                         remote_host: m.and_then(|m| m.remote_host.clone()),
                         remote_command: m.and_then(|m| m.remote_command.clone()),
                         remote_dir: m.and_then(|m| m.remote_dir.clone()),
@@ -240,6 +255,7 @@ pub fn capture(workspace: &Workspace, meta: &HashMap<String, PaneMeta>) -> Sessi
                         agent_role: m.and_then(|m| m.agent_role.clone()),
                         agent_settings: m.and_then(|m| m.agent_settings.clone()),
                         agent_prompt: m.and_then(|m| m.agent_prompt.clone()),
+                        agent_transcript: m.and_then(|m| m.agent_transcript.clone()),
                         agent_wall: false,
                         agent_editor: m.is_some_and(|m| m.agent_editor),
                         settings: m.is_some_and(|m| m.settings),
@@ -366,6 +382,8 @@ pub fn restore(file: SessionFile) -> Option<(Workspace, HashMap<String, PaneMeta
                     command: p.command,
                     browser_url: p.browser_url,
                     agent_session: p.agent_session,
+                    agent_config_dir: p.agent_config_dir,
+                    agent_ends_reported: p.agent_ends_reported,
                     remote_host: p.remote_host,
                     remote_command: p.remote_command,
                     remote_dir: p.remote_dir,
@@ -375,6 +393,7 @@ pub fn restore(file: SessionFile) -> Option<(Workspace, HashMap<String, PaneMeta
                     agent_role: p.agent_role,
                     agent_settings: p.agent_settings,
                     agent_prompt: p.agent_prompt,
+                    agent_transcript: p.agent_transcript,
                     agent_editor: p.agent_editor,
                     settings: p.settings,
                     usage: p.usage,
@@ -535,6 +554,12 @@ mod tests {
     }
 
     #[test]
+    fn a_pane_saved_before_transcripts_were_kept_loads_without_one() {
+        let pane: SessionPane = serde_json::from_str(r#"{"cwd":"/w","command":null,"agent_session":"claude-fg:s1"}"#).unwrap();
+        assert_eq!((pane.agent_session.as_deref(), pane.agent_transcript), (Some("claude-fg:s1"), None));
+    }
+
+    #[test]
     fn capture_restore_roundtrip() {
         let mut ws = Workspace::default();
         let a = ws.focused_pane();
@@ -576,6 +601,7 @@ mod tests {
                 agent_role: Some("reviewer".into()),
                 agent_settings: Some("/data/prompts/reviewer-1.settings.json".into()),
                 agent_prompt: Some("/data/prompts/reviewer-1-0123.md".into()),
+                agent_transcript: Some("/home/u/.claude/projects/-w/s1.jsonl".into()),
                 agent_status: Some(cmux_protocol::AgentStatus::Working),
                 ..Default::default()
             },
@@ -599,6 +625,7 @@ mod tests {
         assert_eq!(rmeta[&b].agent_role.as_deref(), Some("reviewer"));
         assert_eq!(rmeta[&b].agent_settings.as_deref(), Some("/data/prompts/reviewer-1.settings.json"));
         assert_eq!(rmeta[&b].agent_prompt.as_deref(), Some("/data/prompts/reviewer-1-0123.md"));
+        assert_eq!(rmeta[&b].agent_transcript.as_deref(), Some(std::path::Path::new("/home/u/.claude/projects/-w/s1.jsonl")));
         assert_eq!(rmeta[&b].agent_status, None);
         assert_eq!(rmeta[&c].command.as_deref(), Some("npm test"));
         // A Codex's thread too, and it still says Codex before the poller
@@ -688,6 +715,57 @@ mod tests {
         assert_eq!((back.cwd_from_shell, back.cwd_from_agent), (true, false));
         assert!(!back.observe_cwd(Some(r"C:\WINDOWS".into()), true, None));
         assert_eq!(back.cwd.as_deref(), Some(work.as_str()));
+    }
+
+    #[test]
+    fn a_claude_session_comes_back_with_its_config_directory() {
+        let ws = Workspace::default();
+        let pane = ws.focused_pane();
+        let dir = std::env::temp_dir().join(".claude-miro").to_string_lossy().into_owned();
+        let mut meta = HashMap::new();
+        meta.insert(
+            pane.clone(),
+            PaneMeta { agent_session: Some("claude-fg:s1".into()), agent_config_dir: Some(dir.clone()), ..Default::default() },
+        );
+        let json = serde_json::to_string(&capture(&ws, &meta)).unwrap();
+        let (_, back) = restore(serde_json::from_str(&json).unwrap()).unwrap();
+        assert_eq!(back[&pane].agent_config_dir.as_deref(), Some(dir.as_str()));
+
+        // Saved before there was one: the session, in the default directory.
+        let mut old: serde_json::Value = serde_json::from_str(&json).unwrap();
+        old["panes"][&pane].as_object_mut().unwrap().remove("agent_config_dir").unwrap();
+        let (_, back) = restore(serde_json::from_value(old).unwrap()).unwrap();
+        assert_eq!(back[&pane].agent_session.as_deref(), Some("claude-fg:s1"));
+        assert_eq!(back[&pane].agent_config_dir, None);
+    }
+
+    /// The upgrade: a Claude Code pane saved before its exit was reported —
+    /// as main wrote it, with no mark — may have exited long ago unseen, so
+    /// where no process table shows an exit it comes back idle. Once a
+    /// `SessionStart` has marked its session, it comes back typed in.
+    #[test]
+    fn a_claude_session_saved_before_its_exit_was_reported_waits_where_exits_are_unseen() {
+        let saved = r#"{"version":1,"tabs":[{"id":"t1","title":null,"root":{"type":"leaf","paneId":"p1"},"focused":"p1"}],
+            "active_tab":"t1","panes":{"p1":{"cwd":"/w","command":null,"browser_url":null,"agent_session":"claude-fg:a1",
+            "remote_host":null,"diff_repo":null,"diff_spec":null}},"view":"tabs","camera":{"x":0.0,"y":0.0,"zoom":1.0}}"#;
+        let restored = |file: SessionFile| {
+            let (_, meta) = restore(file).unwrap();
+            let m = &meta["p1"];
+            let flags = crate::agents::ResumeFlags::default();
+            crate::agents::restore_pane(m.command.as_deref(), false, m.agent_session.as_deref(), flags, None, m.agent_ends_reported, false)
+        };
+        let (ws, mut meta) = restore(serde_json::from_str(saved).unwrap()).unwrap();
+        assert_eq!(
+            restored(serde_json::from_str(saved).unwrap()),
+            crate::agents::Restored { command: Some("claude --resume a1".into()), startup_input: None }
+        );
+
+        meta.get_mut("p1").unwrap().take_claude_session("claude-fg:a1".into(), true);
+        let json = serde_json::to_string(&capture(&ws, &meta)).unwrap();
+        assert_eq!(
+            restored(serde_json::from_str(&json).unwrap()),
+            crate::agents::Restored { command: None, startup_input: Some("claude --resume a1".into()) }
+        );
     }
 
     #[test]

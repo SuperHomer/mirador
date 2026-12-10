@@ -89,7 +89,7 @@ fn check(checkpoint: &Checkpoint) -> Result<(), String> {
 
 fn resumable(harness: Harness) -> Result<(), String> {
     match harness {
-        Harness::Claude | Harness::Codex | Harness::Pi | Harness::OpenCode => Ok(()),
+        Harness::Claude | Harness::Codex | Harness::Pi | Harness::OpenCode | Harness::Antigravity => Ok(()),
         other => Err(format!("{} cannot be resumed by Mirador", other.label())),
     }
 }
@@ -105,6 +105,15 @@ pub fn claude_session(agent_session: Option<&str>) -> Result<String, String> {
             Err("it runs in Claude Code's background daemon (claude --bg), whose jobs do not survive a restart".into())
         }
         _ => Err("its Claude Code session is not one Mirador can resume".into()),
+    }
+}
+
+/// The conversation id of an agy, from its pane's `agent_session`, which
+/// its hook records (`antigravity:<id>`).
+pub fn antigravity_session(agent_session: Option<&str>) -> Result<String, String> {
+    match agent_session.and_then(|s| s.strip_prefix("antigravity:")) {
+        Some(id) if is_safe_id(id) => Ok(id.to_string()),
+        _ => Err("no Antigravity conversation is known for it yet (are Mirador's hooks set up?)".into()),
     }
 }
 
@@ -152,6 +161,10 @@ pub fn resume_command(member: &CheckpointMember, launch: &str) -> Result<String,
     let (program, resume) = match member.harness {
         Harness::Claude => ("claude", "--resume"),
         Harness::Codex => ("codex", "resume"),
+        Harness::Antigravity => {
+            return crate::agents::agy_resume_line(&member.session, launch)
+                .ok_or_else(|| format!("member `{}` would not start agy", member.name))
+        }
         Harness::Pi | Harness::OpenCode if launch.ends_with(&format!(" {}", member.session)) => return Ok(launch.to_string()),
         Harness::Pi | Harness::OpenCode => {
             return Err(format!("member `{}` would not resume its {} conversation", member.name, member.harness.label()))
@@ -265,6 +278,15 @@ mod tests {
     }
 
     #[test]
+    fn an_antigravity_conversation_is_the_one_its_hook_recorded() {
+        assert_eq!(antigravity_session(Some("antigravity:ec33ebf9-0cba")), Ok("ec33ebf9-0cba".into()));
+        assert!(antigravity_session(None).unwrap_err().contains("hooks"));
+        assert!(antigravity_session(Some("antigravity:a b")).is_err());
+        assert!(antigravity_session(Some("codex:ec33ebf9-0cba")).is_err());
+        assert_eq!(resumable(Harness::Antigravity), Ok(()));
+    }
+
+    #[test]
     fn resumes_with_the_launch_flags() {
         let claude = member("reviewer-1", Harness::Claude, "abc-1");
         assert_eq!(
@@ -291,6 +313,14 @@ mod tests {
         assert!(resume_command(&pi, "pi --model 'sonnet' --session-id b2").is_err(), "another conversation");
         let oc = member("helper", Harness::OpenCode, "ses_a1");
         assert_eq!(resume_command(&oc, "opencode --standalone --session ses_a1"), Ok("opencode --standalone --session ses_a1".into()));
+        let agy = member("scout", Harness::Antigravity, "ec33ebf9-0cba");
+        assert_eq!(resume_command(&agy, "agy"), Ok("agy --conversation ec33ebf9-0cba".into()));
+        assert_eq!(resume_command(&agy, "agy --model 'x'"), Ok("agy --conversation ec33ebf9-0cba --model 'x'".into()));
+        assert!(resume_command(&agy, "claude").is_err(), "not the harness it saved");
+        assert_eq!(
+            resume_command(&agy, "MIRA_AGY_PROMPT='/p/scout.md' agy --model 'm'"),
+            Ok("agy --conversation ec33ebf9-0cba --model 'm'".into())
+        );
         assert!(resume_command(&member("x", Harness::Aider, "a1"), "aider").unwrap_err().contains("Aider"));
         assert!(resume_command(&member("x", Harness::Claude, "a b"), "claude").is_err());
     }

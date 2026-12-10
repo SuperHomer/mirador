@@ -138,6 +138,13 @@ pub fn catalog_in(repo: Option<&Path>, global: &Path, config_roles: &[AgentRole]
             problems.push(format!("{}: {problem}", team.path));
         }
     }
+    // Only what can start at all can say whether a remote can run it.
+    for role in roles.iter_mut().filter(|r| r.problem.is_none()) {
+        role.remote = remote_cause(role).map(|cause| format!("role `{}` {cause}", role.name));
+    }
+    for team in teams.iter_mut().filter(|t| t.problem.is_none()) {
+        team.remote = crate::teams::remote_cause(team, &roles);
+    }
     roles.sort_by(|a, b| a.name.cmp(&b.name));
     ways.sort_by(|a, b| a.name.cmp(&b.name));
     teams.sort_by(|a, b| a.name.cmp(&b.name));
@@ -183,7 +190,7 @@ pub fn used_by(catalog: &RoleCatalog, kind: CatalogKind, name: &str, running_tea
 /// The harnesses a role knows how to start: the ones whose command line
 /// takes a model and a prompt Mirador knows how to give.
 pub fn can_start(harness: Harness) -> bool {
-    matches!(harness, Harness::Claude | Harness::Codex | Harness::Pi | Harness::OpenCode)
+    matches!(harness, Harness::Claude | Harness::Codex | Harness::Pi | Harness::OpenCode | Harness::Antigravity)
 }
 
 /// A role ready to start: the role, and its whole prompt — its own, then
@@ -213,6 +220,31 @@ pub fn role_layers(catalog: &RoleCatalog, name: &str) -> Result<(AgentRole, Vec<
         layers.push(PromptLayer { kind: PromptLayerKind::RoleWay, source: way.path.clone(), text: way.prompt.clone() });
     }
     Ok((role.clone(), layers))
+}
+
+/// Why a remote cannot run `role`, if it cannot, said of the role: no
+/// harness but Claude Code is done there yet, nor a role that keeps only
+/// some skills or plugins — listing them runs Claude Code here, which says
+/// nothing of the remote's.
+pub fn remote_cause(role: &AgentRole) -> Option<String> {
+    if role.harness != Harness::Claude {
+        let harness = role.harness.label();
+        return Some(format!("runs {harness}: {harness} on a remote is not done yet"));
+    }
+    if crate::role_limits::needs_inventory(role) {
+        return Some("limits skills or plugins, which is not done on a remote yet".into());
+    }
+    None
+}
+
+/// Refuses the role `name` (from `catalog`) for a remote, before anything
+/// opens or touches it ([`remote_cause`]).
+pub fn refuse_on_remote(catalog: &RoleCatalog, name: &str) -> Result<(), String> {
+    let (role, _) = role_layers(catalog, name)?;
+    match remote_cause(&role) {
+        Some(cause) => Err(format!("role `{name}` {cause}")),
+        None => Ok(()),
+    }
 }
 
 /// The prompt an agent is given, from its layers: the role's and its
@@ -315,6 +347,7 @@ struct RoleFront {
     plugins: Option<Vec<String>>,
     skills: Option<Vec<String>>,
     tools: Option<ToolRules>,
+    mira: Option<bool>,
     #[serde(flatten)]
     other: std::collections::BTreeMap<String, serde_yaml_ng::Value>,
 }
@@ -358,6 +391,7 @@ pub(crate) fn parse_role(name: &str, text: &str) -> Result<(AgentRole, Vec<Strin
         plugins: front.plugins.map(names),
         skills: front.skills.map(names),
         tools: front.tools.map(|t| ToolRules { allow: names(t.allow), deny: names(t.deny) }),
+        mira: front.mira,
         ..Default::default()
     };
     Ok((role, front.other.into_keys().collect()))
@@ -500,10 +534,11 @@ pub fn role_choices() -> Vec<HarnessChoices> {
         // What the built-in reviewer and the live tests run.
         Harness::Codex => &["gpt-6-luna"],
         // Pi's and OpenCode's are the providers the person signed in to
-        // (`pi --list-models`, `opencode models`): no list fits everyone.
+        // (`pi --list-models`, `opencode models`), agy's its plan's (`agy
+        // models`): no list fits everyone.
         _ => &[],
     };
-    [Harness::Claude, Harness::Codex, Harness::Pi, Harness::OpenCode]
+    [Harness::Claude, Harness::Codex, Harness::Pi, Harness::OpenCode, Harness::Antigravity]
         .into_iter()
         .filter(|h| can_start(*h))
         .map(|harness| HarnessChoices {
@@ -529,7 +564,7 @@ fn names(list: Vec<String>) -> Vec<String> {
 fn problem_of(role: &AgentRole, ways: &[AgentWay]) -> Option<String> {
     if !can_start(role.harness) {
         return Some(format!(
-            "a role cannot start {} yet, only Claude Code, Codex, Pi and OpenCode",
+            "a role cannot start {} yet, only Claude Code, Codex, Pi, OpenCode and Antigravity",
             role.harness.label()
         ));
     }
@@ -556,8 +591,17 @@ fn problem_of(role: &AgentRole, ways: &[AgentWay]) -> Option<String> {
     if role.harness == Harness::OpenCode && cfg!(windows) {
         return Some("an OpenCode role is not done on Windows yet".into());
     }
+    // Its prompt too (`MIRA_AGY_PROMPT=<file> agy`).
+    if role.harness == Harness::Antigravity && cfg!(windows) {
+        return Some("an Antigravity role is not done on Windows yet".into());
+    }
     if role.profile.is_some() && role.harness != Harness::Codex {
         return Some(format!("`profile` is Codex's: a {} role has none", role.harness.label()));
+    }
+    // Only Claude Code is given the default `mira` rules
+    // (`role_limits::mira_rules`), so only it has any to turn off.
+    if role.mira.is_some() && role.harness != Harness::Claude {
+        return Some(format!("`mira` is Claude Code's: a {} role has none", role.harness.label()));
     }
     // A profile can turn the sandbox and the approvals off, and it is the
     // person's to choose, like `tools.allow`: a repository never picks one.
@@ -587,7 +631,8 @@ fn problem_of(role: &AgentRole, ways: &[AgentWay]) -> Option<String> {
 
 /// The efforts a harness takes, as its CLI spells them: Claude Code's
 /// `--effort` (its `--help`), the ones Codex's models list as supported
-/// (0.163's model catalog), and Pi's `--thinking` levels (1.3's `--help`).
+/// (0.163's model catalog), Pi's `--thinking` levels (1.3's `--help`),
+/// and agy's `--effort` (1.5's `--help`, the same as Claude Code's).
 /// OpenCode's TUI takes none. Lower case only: Codex reads any other case
 /// as a name no model supports.
 fn efforts(harness: Harness) -> &'static [&'static str] {
@@ -704,6 +749,49 @@ mod tests {
         std::fs::write(path, text).unwrap();
     }
 
+    /// What a remote cannot run says so, on the role and on each team it
+    /// is in, naming the member; what cannot start at all says only that.
+    #[test]
+    fn says_why_a_remote_cannot_run_a_role_or_team() {
+        let root = tree("remote");
+        let global = root.join("global");
+        write(&global.join("roles/coder.md"), "You code.");
+        write(&global.join("roles/charts.md"), "---\nskills: [pdf]\n---\nCharts.");
+        write(&global.join("roles/plugged.md"), "---\nplugins: []\n---\nPlugged.");
+        write(&global.join("roles/checker.md"), "---\nharness: codex\n---\nYou check.");
+        write(&global.join("roles/lost.md"), "---\nharness: codex\nway: nowhere\n---\n");
+        write(&global.join("teams/solo.md"), "---\nmembers: [{role: coder, count: 2}]\n---\n");
+        write(&global.join("teams/pair.md"), "---\nmembers: [{role: coder}, {role: checker, name: gate}, {role: charts}]\n---\n");
+        write(&global.join("teams/broken.md"), "---\nmembers: [{role: coder}, {role: lost}]\n---\n");
+        let cat = catalog_in(None, &global, &[]);
+        let role = |n: &str| cat.roles.iter().find(|r| r.name == n).unwrap().remote.clone();
+        let team = |n: &str| cat.teams.iter().find(|t| t.name == n).unwrap().remote.clone();
+
+        assert_eq!(role("coder"), None);
+        assert_eq!(role("checker").as_deref(), Some("role `checker` runs Codex: Codex on a remote is not done yet"));
+        assert_eq!(
+            role("charts").as_deref(),
+            Some("role `charts` limits skills or plugins, which is not done on a remote yet")
+        );
+        assert_eq!(
+            role("plugged").as_deref(),
+            Some("role `plugged` limits skills or plugins, which is not done on a remote yet")
+        );
+        assert_eq!(team("solo"), None);
+        // The first member a remote refuses, by its name in the team.
+        assert_eq!(team("pair").as_deref(), Some("gate (checker) runs Codex: Codex on a remote is not done yet"));
+        // A problem is the reason; a remote has nothing to add.
+        assert_eq!(role("lost"), None);
+        assert!(cat.teams.iter().find(|t| t.name == "broken").unwrap().problem.is_some());
+        assert_eq!(team("broken"), None);
+
+        // Refusing a start says the same of the role, and passes what it can run.
+        assert_eq!(refuse_on_remote(&cat, "coder"), Ok(()));
+        assert_eq!(refuse_on_remote(&cat, "checker").unwrap_err(), role("checker").unwrap());
+        assert!(refuse_on_remote(&cat, "lost").unwrap_err().contains("nowhere"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn splits_frontmatter_from_the_body() {
         assert_eq!(split_frontmatter("---\nmodel: opus\n---\nYou review.\n"), Ok((Some("model: opus\n"), "You review.\n")));
@@ -743,6 +831,9 @@ mod tests {
         assert_eq!(limited.tools, Some(ToolRules { allow: vec![], deny: vec!["Bash(git push *)".into()] }));
         assert_eq!((limited.prompt, limited.harness), (None, Harness::Claude));
         assert!(parse_role("x", "---\nmcp: github\n---\n").unwrap_err().starts_with("frontmatter"));
+        assert_eq!(limited.mira, None);
+        let (quiet, ignored) = parse_role("quiet", "---\nmira: false\n---\n").unwrap();
+        assert_eq!((quiet.mira, ignored.len()), (Some(false), 0));
 
         // No frontmatter: a Claude Code role that is all prompt.
         let (plain, _) = parse_role("plain", "Be terse.").unwrap();
@@ -830,7 +921,7 @@ mod tests {
         let choices = role_choices();
         assert_eq!(
             choices.iter().map(|c| c.harness).collect::<Vec<_>>(),
-            [Harness::Claude, Harness::Codex, Harness::Pi, Harness::OpenCode]
+            [Harness::Claude, Harness::Codex, Harness::Pi, Harness::OpenCode, Harness::Antigravity]
         );
         for c in &choices {
             assert_eq!(c.efforts, efforts(c.harness));
@@ -1086,9 +1177,57 @@ mod tests {
             problem(AgentRole { profile: Some("fast".into()), ..pi.clone() }).as_deref(),
             Some("`profile` is Codex's: a Pi role has none")
         );
-        let limited = AgentRole { mcp: Some(vec![]), ..pi };
+        let limited = AgentRole { mcp: Some(vec![]), ..pi.clone() };
         assert!(problem(limited).is_some_and(|p| p.starts_with("a Pi role cannot limit")));
-        assert!(problem(role(Harness::Gemini)).is_some_and(|p| p.contains("only Claude Code, Codex, Pi and OpenCode")));
+        assert!(problem(role(Harness::Gemini)).is_some_and(|p| p.contains("only Claude Code, Codex, Pi, OpenCode and Antigravity")));
+    }
+
+    /// An Antigravity role takes a model as typed and agy's efforts; the
+    /// rest is refused as for Pi.
+    #[test]
+    fn antigravity_roles_are_refused_only_what_they_cannot_take() {
+        let problem = |r: AgentRole| problem_of(&r, &[]);
+        let agy = AgentRole { name: "scout".into(), harness: Harness::Antigravity, ..Default::default() };
+        let ok = AgentRole { model: Some("gemini-4-hydrogen-high".into()), effort: Some("xhigh".into()), ..agy.clone() };
+        // Checked before the platform, as OpenCode's model and effort are.
+        assert_eq!(
+            problem(AgentRole { effort: Some("ultra".into()), ..agy.clone() }).as_deref(),
+            Some("effort `ultra` is not one Antigravity takes: low, medium, high, xhigh, max")
+        );
+        if cfg!(windows) {
+            assert_eq!(problem(ok).as_deref(), Some("an Antigravity role is not done on Windows yet"));
+            // Refused there before the rest is looked at.
+            return;
+        }
+        assert_eq!(problem(ok), None);
+        assert_eq!(
+            problem(AgentRole { profile: Some("fast".into()), ..agy.clone() }).as_deref(),
+            Some("`profile` is Codex's: a Antigravity role has none")
+        );
+        let limited = AgentRole { tools: Some(ToolRules::default()), ..agy.clone() };
+        assert!(problem(limited).is_some_and(|p| p.starts_with("a Antigravity role cannot limit")));
+        assert!(problem(AgentRole { mira: Some(false), ..agy }).is_some());
+    }
+
+    /// Only Claude Code is given Mirador's `mira` rules, so only its role
+    /// can turn them off — a repository's included, since that only takes
+    /// away.
+    #[test]
+    fn mira_is_claude_codes_and_a_repository_may_turn_it_off() {
+        let role = |harness| AgentRole { name: "dev".into(), harness, mira: Some(false), ..Default::default() };
+        let problem = |r: AgentRole| problem_of(&r, &[]);
+        assert_eq!(problem(role(Harness::Codex)).as_deref(), Some("`mira` is Claude Code's: a Codex role has none"));
+        assert_eq!(problem(role(Harness::Claude)), None);
+        assert_eq!(problem(AgentRole { source: RoleSource::Repo, ..role(Harness::Claude) }), None);
+        // The default `mira` rules are Mirador's: a repository is still
+        // refused rules of its own.
+        let allowing = AgentRole {
+            source: RoleSource::Repo,
+            mira: None,
+            tools: Some(ToolRules { allow: vec!["Bash(mira send-input *)".into()], deny: vec![] }),
+            ..role(Harness::Claude)
+        };
+        assert!(problem(allowing).is_some_and(|p| p.contains("cannot allow tools")));
     }
 
     #[test]

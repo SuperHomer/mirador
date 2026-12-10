@@ -12,7 +12,7 @@ pub mod wezterm;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use cmux_protocol::{AgentClick, AgentRole, CustomCommand, OpensIn, RailPosition, ResolvedColors, ResolvedConfig, UiColors};
+use cmux_protocol::{AgentClick, AgentRole, CustomCommand, MarkdownClick, OpensIn, RailPosition, ResolvedColors, ResolvedConfig, UiColors};
 use serde::{Deserialize, Serialize};
 
 /// Partial theme extracted from an import source; `None` fields fall back.
@@ -38,6 +38,10 @@ pub struct Config {
     pub wezterm_scheme: Option<String>,
     pub font_family: Option<String>,
     pub font_size: Option<f32>,
+    /// The size of the whole window, as a browser's page zoom: 1 is the
+    /// standard size, kept to [`zoom::UI_SCALE_MIN`]..=[`zoom::UI_SCALE_MAX`].
+    /// The terminals' own zoom (`font_size`) applies on top of it.
+    pub ui_scale: Option<f64>,
     pub scrollback: Option<u32>,
     /// macOS only: send Option+key as Meta (ESC-prefixed) instead of letting
     /// it type the character it produces. Off by default — on Swiss, German,
@@ -60,10 +64,10 @@ pub struct Config {
     /// the next launch. On unless set to `false`; read when a pane opens,
     /// so changing it applies to new panes.
     pub persist_sessions: Option<bool>,
-    /// Windows only: the ConPTY panes run under, "auto" (the default: the
-    /// first conpty.dll Windows finds, PATH included, else the system's),
-    /// "system", or the absolute path of a folder holding conpty.dll and
-    /// OpenConsole.exe. See `pty::conpty`.
+    /// Windows only: the ConPTY panes run under, "system" (the default:
+    /// Windows' own), "auto" (the first conpty.dll Windows finds, PATH
+    /// included, else the system's), or the absolute path of a folder
+    /// holding conpty.dll and OpenConsole.exe. See `pty::conpty`.
     pub conpty: Option<String>,
     /// How many agents a page of the wall's Grid layout holds: 4, 6 or 9.
     /// Anything else is 4.
@@ -82,6 +86,12 @@ pub struct Config {
     pub editor_opens_in: Option<String>,
     pub diff_opens_in: Option<String>,
     pub graph_opens_in: Option<String>,
+    /// What a click on a Markdown file's path a terminal prints does:
+    /// "reveal" (in Finder or Explorer, as any other file; the default) or
+    /// "view" (in a Markdown pane), and where that pane opens: "split", the
+    /// default, or "tab". Strings for the same reason as `agent_click`.
+    pub markdown_click: Option<String>,
+    pub markdown_opens_in: Option<String>,
     /// The command that opens a pane's directory in the person's editor,
     /// with arguments if it needs them ("subl -n"); the directory is put
     /// last. Unset or blank → "code", VS Code.
@@ -101,6 +111,12 @@ pub struct Config {
     /// large) or "bottom" (a row of tabs under it). Anything else is
     /// "right". A string for the same reason as `agent_click`.
     pub focus_rail_position: Option<String>,
+    /// The color of the messages agents send each other with `mira agent
+    /// send`, in the receiving agent's pane: `#rgb` or `#rrggbb`, or
+    /// "none" or `false` to leave them as the agent draws them. Anything
+    /// else is [`AGENT_MESSAGE_COLOR`]. Any JSON value, so `false` is one
+    /// and a bad value is ignored instead of failing the whole file.
+    pub agent_message_color: Option<serde_json::Value>,
     pub keybindings: HashMap<String, String>,
     pub custom_commands: Vec<CustomCommand>,
     /// Named ways to start a Claude Code agent, each with its own model
@@ -110,6 +126,21 @@ pub struct Config {
     /// Computers agents can work on over SSH, added, changed and removed
     /// from the Computers pane or `mira computer` (`settings`).
     pub computers: Vec<Computer>,
+    /// Claude Code config directories whose account usage always shows,
+    /// each with the name its row goes by (`usage`). Others show once an
+    /// agent runs in them.
+    pub claude_accounts: Vec<ClaudeAccount>,
+}
+
+/// A Claude Code account: the config directory it keeps its sign-in and
+/// transcripts in (what `CLAUDE_CONFIG_DIR` names, `~` allowed) and a name
+/// for it. Fields default, as `Computer`'s do, so a bad entry is dropped
+/// by [`claude_accounts_in`] rather than failing the file.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ClaudeAccount {
+    pub name: String,
+    pub config_dir: String,
 }
 
 /// A computer agents can work on: an ssh host — an alias from
@@ -242,7 +273,7 @@ pub fn default_cwd() -> Option<String> {
 
 /// Expands a leading `~` (alone or followed by a separator) against the home
 /// directory. `~user` is not supported and passes through untouched.
-fn expand_tilde(raw: &str) -> Option<String> {
+pub(crate) fn expand_tilde(raw: &str) -> Option<String> {
     if raw.is_empty() {
         return None;
     }
@@ -337,6 +368,7 @@ const DEFAULT_KEYBINDINGS: &[(&str, &str)] = &[
     ("mod+plus", "terminal_zoom_in"),
     ("mod+shift+plus", "terminal_zoom_in"),
     ("mod+minus", "terminal_zoom_out"),
+    ("mod+f", "find"),
 ];
 
 /// Windows/Linux: plain Ctrl belongs to the program in the pane — Ctrl+C
@@ -355,6 +387,9 @@ const DEFAULT_KEYBINDINGS: &[(&str, &str)] = &[
 /// equals, plus, minus and zero keys zooms the terminals (plus being the
 /// numpad's, or Shift and whichever key makes it on the layout). They type
 /// nothing a shell needs.
+///
+/// Find is Ctrl+Shift+F, Windows Terminal's key. Plain Ctrl+F stays
+/// unbound: it is readline's forward-char, and agents' TUIs use it too.
 #[cfg(not(target_os = "macos"))]
 const DEFAULT_KEYBINDINGS: &[(&str, &str)] = &[
     ("ctrl+shift+t", "new_tab"),
@@ -395,6 +430,7 @@ const DEFAULT_KEYBINDINGS: &[(&str, &str)] = &[
     ("ctrl+shift+plus", "terminal_zoom_in"),
     ("ctrl+minus", "terminal_zoom_out"),
     ("ctrl+0", "terminal_zoom_reset"),
+    ("ctrl+shift+f", "find"),
 ];
 
 pub fn default_keybindings() -> HashMap<String, String> {
@@ -606,6 +642,11 @@ pub fn resolve(cfg: &Config) -> ResolvedConfig {
             .or(imported.font_size)
             .unwrap_or(13.0)
             .clamp(zoom::FONT_SIZE_MIN, zoom::FONT_SIZE_MAX),
+        // A scale of 0, below or NaN is no size at all: the standard one.
+        ui_scale: cfg
+            .ui_scale
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .map_or(1.0, |s| s.clamp(zoom::UI_SCALE_MIN, zoom::UI_SCALE_MAX)),
         scrollback: cfg.scrollback.unwrap_or(10_000),
         mac_option_is_meta: cfg.mac_option_is_meta.unwrap_or(false),
         colors,
@@ -624,6 +665,11 @@ pub fn resolve(cfg: &Config) -> ResolvedConfig {
         editor_opens_in: opens_in(cfg.editor_opens_in.as_deref(), OpensIn::Tab),
         diff_opens_in: opens_in(cfg.diff_opens_in.as_deref(), OpensIn::Split),
         graph_opens_in: opens_in(cfg.graph_opens_in.as_deref(), OpensIn::Split),
+        markdown_click: match cfg.markdown_click.as_deref() {
+            Some("view") => MarkdownClick::View,
+            _ => MarkdownClick::Reveal,
+        },
+        markdown_opens_in: opens_in(cfg.markdown_opens_in.as_deref(), OpensIn::Split),
         external_editor: cfg
             .external_editor
             .as_deref()
@@ -645,7 +691,38 @@ pub fn resolve(cfg: &Config) -> ResolvedConfig {
             Some("bottom") => RailPosition::Bottom,
             _ => RailPosition::Right,
         },
+        agent_message_color: agent_message_color(cfg.agent_message_color.as_ref()),
     }
+}
+
+/// The default color of a received message: a mid violet that reads on a
+/// light and a dark terminal alike, 4.23:1 against #ffffff and 3.94:1
+/// against #1e1e1e (WCAG contrast; 3:1 is the floor for large text).
+pub const AGENT_MESSAGE_COLOR: &str = "#8b5cf6";
+
+/// `agentMessageColor` as the page uses it: `#rrggbb`, lowercased, the
+/// one form xterm takes for a decoration's color (`#rgb` is spelled out),
+/// or `None` when turned off; unset or anything else is the default.
+fn agent_message_color(value: Option<&serde_json::Value>) -> Option<String> {
+    use serde_json::Value;
+    match value {
+        Some(Value::Bool(false)) => None,
+        Some(Value::String(s)) if s.trim() == "none" => None,
+        Some(Value::String(s)) if is_hex_color(s.trim()) => {
+            let hex = s.trim()[1..].to_lowercase();
+            Some(match hex.len() {
+                3 => hex.chars().fold("#".to_string(), |out, c| format!("{out}{c}{c}")),
+                _ => format!("#{hex}"),
+            })
+        }
+        _ => Some(AGENT_MESSAGE_COLOR.into()),
+    }
+}
+
+/// `#rgb` or `#rrggbb`.
+fn is_hex_color(s: &str) -> bool {
+    s.strip_prefix('#')
+        .is_some_and(|hex| matches!(hex.len(), 3 | 6) && hex.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
 /// "tab" or "split"; anything else, or nothing, is `default`.
@@ -694,6 +771,23 @@ pub fn computers_in(cfg: &Config) -> Vec<Computer> {
         computers.push(c);
     }
     computers
+}
+
+/// The usable Claude accounts: a directory, `~` expanded, that is
+/// absolute — anything else would be relative to wherever the app runs —
+/// and that no earlier entry names, each field trimmed. A name may be
+/// blank: the account is then labelled by what it is signed in to.
+pub fn claude_accounts_in(cfg: &Config) -> Vec<ClaudeAccount> {
+    let mut accounts: Vec<ClaudeAccount> = Vec::new();
+    for a in &cfg.claude_accounts {
+        let Some(dir) = expand_tilde(a.config_dir.trim()) else { continue };
+        let same = |k: &ClaudeAccount| Path::new(&k.config_dir).components().eq(Path::new(&dir).components());
+        if !Path::new(&dir).is_absolute() || accounts.iter().any(same) {
+            continue;
+        }
+        accounts.push(ClaudeAccount { name: a.name.trim().into(), config_dir: dir });
+    }
+    accounts
 }
 
 /// The name of the saved computer a remote pane on `host`, in `dir`, is
@@ -815,6 +909,19 @@ pub(crate) fn normalize_color(raw: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// Find is Cmd+F on macOS and Ctrl+Shift+F elsewhere, where plain
+    /// Ctrl+F must keep reaching the shell as forward-char.
+    #[test]
+    fn find_is_bound_without_taking_ctrl_f_from_the_shell() {
+        let keys = default_keybindings();
+        if cfg!(target_os = "macos") {
+            assert_eq!(keys.get("mod+f").map(String::as_str), Some("find"));
+        } else {
+            assert_eq!(keys.get("ctrl+shift+f").map(String::as_str), Some("find"));
+            assert_eq!(keys.get("ctrl+f"), None);
+        }
+    }
+
     /// A computer missing a field, or one that cannot be used, is dropped;
     /// the file still loads, and every other setting with it.
     #[test]
@@ -831,6 +938,33 @@ mod tests {
         let cfg: Config = serde_json::from_str(text).expect("the file still parses");
         assert_eq!(cfg.font_size, Some(15.0));
         assert_eq!(computers_in(&cfg), vec![Computer { name: "box".into(), host: "devbox".into(), dir: "~/work".into() }]);
+    }
+
+    /// A Claude account with no directory, a relative one, or one an
+    /// earlier entry names (however it is spelled) is dropped; `~` expands.
+    #[test]
+    fn a_bad_claude_account_is_dropped_not_the_whole_file() {
+        let work = std::env::temp_dir().join("claude-work");
+        let text = serde_json::json!({
+            "fontSize": 15,
+            "claudeAccounts": [
+                { "name": " Work ", "configDir": format!(" {} ", work.display()) },
+                { "name": "Again", "configDir": format!("{}/", work.display()) },
+                { "name": "No dir" },
+                { "name": "Relative", "configDir": "claude-x" },
+                { "configDir": "~/.claude-personal" },
+            ],
+        });
+        let cfg: Config = serde_json::from_value(text).expect("the file still parses");
+        assert_eq!(cfg.font_size, Some(15.0));
+        let personal = expand_tilde("~/.claude-personal").expect("a home directory");
+        assert_eq!(
+            claude_accounts_in(&cfg),
+            vec![
+                ClaudeAccount { name: "Work".into(), config_dir: work.display().to_string() },
+                ClaudeAccount { name: "".into(), config_dir: personal },
+            ]
+        );
     }
 
     /// A name finds the usable computer it means, trimmed as the saved one
@@ -1020,6 +1154,24 @@ mod tests {
     }
 
     #[test]
+    fn received_messages_are_violet_unless_set_to_a_color_or_none() {
+        let color = |value: &str| {
+            let json = format!("{{ \"agentMessageColor\": {value} }}");
+            resolve(&serde_json::from_str(&json).unwrap()).agent_message_color
+        };
+        let violet = Some("#8b5cf6".to_string());
+        assert_eq!(resolve(&Config::default()).agent_message_color, violet);
+        assert_eq!(color("\"#E0700B\""), Some("#e0700b".into()));
+        assert_eq!(color("\"#0af\""), Some("#00aaff".into()));
+        assert_eq!(color("\"none\""), None);
+        assert_eq!(color("false"), None);
+        // A value it does not take is the default, not a failed file.
+        for bad in ["\"violet\"", "\"#12345\"", "\"8b5cf6\"", "\"#ggg\"", "\"\"", "true", "12", "null"] {
+            assert_eq!(color(bad), violet, "{bad}");
+        }
+    }
+
+    #[test]
     fn agents_per_tab_is_4_6_or_9() {
         let per_tab = |json: &str| resolve(&serde_json::from_str(json).unwrap()).agents_per_tab;
         assert_eq!(per_tab(r#"{ "agentsPerTab": 6 }"#), 6);
@@ -1042,6 +1194,20 @@ mod tests {
         // A bad value is the default, not a broken config.
         let bad = cfg(r#"{ "editorOpensIn": "window", "diffOpensIn": "Tab", "graphOpensIn": "pane" }"#);
         assert_eq!((bad.editor_opens_in, bad.diff_opens_in, bad.graph_opens_in), (OpensIn::Tab, OpensIn::Split, OpensIn::Split));
+    }
+
+    #[test]
+    fn a_markdown_click_reveals_and_a_viewed_one_opens_in_a_split_unless_set() {
+        let cfg = |json: &str| resolve(&serde_json::from_str(json).unwrap());
+        let defaults = cfg("{}");
+        assert_eq!((defaults.markdown_click, defaults.markdown_opens_in), (MarkdownClick::Reveal, OpensIn::Split));
+        let set = cfg(r#"{ "markdownClick": "view", "markdownOpensIn": "tab" }"#);
+        assert_eq!((set.markdown_click, set.markdown_opens_in), (MarkdownClick::View, OpensIn::Tab));
+        let revealed = cfg(r#"{ "markdownClick": "reveal", "markdownOpensIn": "split" }"#);
+        assert_eq!((revealed.markdown_click, revealed.markdown_opens_in), (MarkdownClick::Reveal, OpensIn::Split));
+        // A bad value is the default, and costs only itself.
+        let bad = cfg(r#"{ "markdownClick": "View", "markdownOpensIn": "window", "fontSize": 15 }"#);
+        assert_eq!((bad.markdown_click, bad.markdown_opens_in, bad.font_size), (MarkdownClick::Reveal, OpensIn::Split, 15.0));
     }
 
     #[test]
@@ -1134,6 +1300,17 @@ mod tests {
     }
 
     #[test]
+    fn ui_scale_is_1_unless_set_and_kept_to_its_range() {
+        let scale = |json: &str| resolve(&serde_json::from_str(json).unwrap()).ui_scale;
+        assert_eq!(scale("{}"), 1.0);
+        assert_eq!(scale(r#"{ "uiScale": 1.25 }"#), 1.25);
+        assert_eq!(scale(r#"{ "uiScale": 3 }"#), 1.5);
+        assert_eq!(scale(r#"{ "uiScale": 0.5 }"#), 0.75);
+        assert_eq!(scale(r#"{ "uiScale": 0 }"#), 1.0);
+        assert_eq!(scale(r#"{ "uiScale": -2 }"#), 1.0);
+    }
+
+    #[test]
     fn devaslife_sets_its_colors_and_font() {
         let resolved = resolve(&serde_json::from_str(r#"{ "themeSource": "devaslife" }"#).unwrap());
         // As the friend's .itermcolors has them, Ansi 0 to 15.
@@ -1168,7 +1345,8 @@ mod tests {
 
     /// Holds a named theme to values typed from its upstream files: the
     /// terminal's four colours and 16 ANSI, every app role (all but the
-    /// tints, which are mixed, not taken), the needs-you ink, the hues.
+    /// tints and find matches, which are mixed, not taken), the needs-you
+    /// ink, the hues.
     fn assert_named_theme(name: &str, terminal: [&str; 4], ansi: [&str; 16], roles: &[(&str, &str)], hues: [&str; 8]) {
         let c = resolve(&serde_json::from_str(&format!(r#"{{ "themeSource": "{name}" }}"#)).unwrap()).colors;
         assert_eq!([&*c.background, &*c.foreground, &*c.cursor, &*c.selection_background], terminal, "{name}: terminal");
@@ -1179,7 +1357,7 @@ mod tests {
             assert_eq!(ui[role], *want, "{name}: {role}");
         }
         // No role left unpinned.
-        for role in ui.as_object().unwrap().keys().filter(|k| !k.starts_with("tint") && *k != "categorical") {
+        for role in ui.as_object().unwrap().keys().filter(|k| !k.starts_with("tint") && !k.starts_with("find") && *k != "categorical") {
             assert!(roles.iter().any(|(r, _)| r == role), "{name}: {role} not pinned");
         }
     }

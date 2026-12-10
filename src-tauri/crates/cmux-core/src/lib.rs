@@ -5,6 +5,7 @@
 pub const REPO: &str = "SuperHomer/mirador";
 
 pub mod agents;
+pub mod antigravity_integration;
 pub mod board;
 pub mod browser_url;
 pub mod builtin;
@@ -38,6 +39,7 @@ pub mod pane_origin;
 pub mod pi_integration;
 pub mod pricing;
 pub mod proc;
+pub mod proc_env;
 pub mod pty;
 pub mod role_files;
 pub mod role_limits;
@@ -47,6 +49,7 @@ pub mod tasks;
 pub mod team_bundle;
 pub mod teams;
 pub mod telegram;
+pub mod term_paths;
 pub mod trail;
 pub mod transcript;
 pub mod transport;

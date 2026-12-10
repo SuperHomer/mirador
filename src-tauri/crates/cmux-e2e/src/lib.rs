@@ -52,6 +52,24 @@ macro_rules! e2e {
     };
 }
 
+/// Now, as Claude Code writes it: `2026-10-25T09:00:00.000Z`.
+pub fn timestamp() -> String {
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    let (days, rem) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000));
+    // The civil date of a day count (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    let (h, min, sec, milli) = (rem / 3_600_000, rem / 60_000 % 60, rem / 1000 % 60, rem % 1000);
+    format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{sec:02}.{milli:03}Z")
+}
+
 /// Whether end-to-end tests run: they start the app, so only when asked.
 pub fn enabled() -> bool {
     std::env::var("MIRA_E2E").is_ok_and(|v| v == "1")
@@ -363,7 +381,9 @@ impl Sandbox {
         let config = root.join("config");
         let project = home.join("proj");
         let fakebin = root.join("bin");
-        for dir in [&home, &config.join("mirador"), &runtime, &project, &fakebin, &home.join(".claude")] {
+        // `.gemini`, as agy leaves it: `mira hooks setup` writes agy's
+        // hooks only where it is.
+        for dir in [&home, &config.join("mirador"), &runtime, &project, &fakebin, &home.join(".claude"), &home.join(".gemini")] {
             std::fs::create_dir_all(dir).unwrap();
         }
         // An empty .zshrc: no dotfiles of the person running the tests, and
@@ -375,9 +395,9 @@ impl Sandbox {
         )
         .unwrap();
         // Live runs bring the real claude and codex only: nothing live runs
-        // Pi or OpenCode yet.
+        // Pi, OpenCode or agy yet.
         #[cfg(unix)]
-        let names: &[&str] = if live { &["claude", "codex"] } else { &["claude", "codex", "pi", "opencode"] };
+        let names: &[&str] = if live { &["claude", "codex"] } else { &["claude", "codex", "pi", "opencode", "agy"] };
         #[cfg(unix)]
         for &name in names {
             let agent = if live {
@@ -831,7 +851,7 @@ impl Drop for Sandbox {
     }
 }
 
-/// Which of `pids` are agents — `claude`, `codex`, Pi or OpenCode — by
+/// Which of `pids` are agents — `claude`, `codex`, Pi, OpenCode or agy — by
 /// `ps`'s name for them, not `lsof`'s, which names Claude Code by its
 /// versioned binary (`2.1.302`).
 fn agents_among(pids: &[String]) -> Vec<String> {
@@ -849,7 +869,7 @@ fn agents_among(pids: &[String]) -> Vec<String> {
             let name = Path::new(words.next()?).file_name()?.to_str()?;
             // Pi runs as `node`; an OpenCode role's private server is an
             // `opencode` too, some 300 MB a test must not leave behind.
-            matches!(name, "claude" | "codex" | "pi" | "opencode" | "node").then(|| pid.to_string())
+            matches!(name, "claude" | "codex" | "pi" | "opencode" | "agy" | "node").then(|| pid.to_string())
         })
         .collect()
 }

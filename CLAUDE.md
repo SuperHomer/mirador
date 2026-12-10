@@ -181,14 +181,20 @@ restored pane — its PTY does not exist yet; that path needs a human.
 above in code — a sandbox per test (its own `HOME`, config and runtime
 directories, an empty `.zshrc`), the real debug app, requests over the
 sandbox's own socket — and fakes the agents: `fake-agent`, linked into the
-sandbox's PATH as `claude` and `codex`, logs how it was started, records
+sandbox's PATH as `claude`, `codex`, `pi`, `opencode` and `agy`, logs how it was started, records
 its session through the real `mira claude-hook`, and echoes input. As
 `claude` it also answers the skills probe (`E2E_SKILLS`), turns each
 message — a bracketed paste is one — into a turn with `prompt-submit` and
-`stop` hooks (`E2E_TURN_MS`), and raises a permission prompt on `!ask`.
+`stop` hooks (`E2E_TURN_MS`), raises a permission prompt on `!ask`,
+leaves a shell in the background on `!bg <description>`, ended by
+`!bgdone`, and sends the after-compacting `session-start` on `!compact`.
 As either, it draws an input box when ready for a message (`❯ `, `› `),
 which a send waits for; `!menu` draws a numbered menu no hook reports;
-and `E2E_WELCOME=1` starts it on a welcome screen with no input box. So a
+`!deaf` ignores Enter from then on, leaving what is typed in its box;
+and `E2E_WELCOME=1` starts it on a welcome screen with no input box. As
+`agy` it runs the handlers in the sandbox's `~/.gemini/config/hooks.json`
+through `sh`, as agy does, so a test exercises what `mira hooks setup`
+wrote there (run it before `launch`). So a
 test needs no login and costs nothing, and the process table sees a real
 `claude` (a shell script would show as `/bin/sh`).
 
@@ -276,6 +282,19 @@ right that is easy to get wrong:
 - **Gemini CLI** is not covered. `GOOGLE_GEMINI_BASE_URL` does reach
   localhost, but Gemini speaks only the Gemini API, which `llama-server`
   does not serve, and Mirador cannot start Gemini as a role anyway.
+- **Antigravity** (`agy`) is not covered either: it speaks only Google's
+  API (a custom model is a `gemini-api://` URL with `GEMINI_API_KEY`),
+  which `llama-server` does not serve.
+
+CI runs the Codex and Claude Code hand-over cases (`handoff_…`) and the
+Codex role's answer: `.github/workflows/local-model.yml`, on pull
+requests that touch delivery, pinned to the harness versions they last
+passed on, and daily against npm's latest, which opens an issue when it
+fails. A bump is the `CODEX_VERSION` or `CLAUDE_CODE_VERSION` line at its
+top, after the tests pass on it here. Give the 0.8B model no tool to
+keep a turn busy: handed a `sleep`, Codex's model goes on calling
+`write_stdin` on sessions that never existed and the turn never ends.
+Filler to read makes a long turn instead.
 
 `tests/live.rs` stays on the real models. Its handoff needs a lead that
 runs `mira agent send` itself, and its draft tests check exact sums, and
@@ -440,24 +459,36 @@ ships without it. A feature a user would notice — a new pane type, a new
 site in the same PR or the one right after: its card in
 `web/src/components/Features.tsx`, `CliShowcase.tsx` for a new command,
 and a showcase section of its own when it is a headline (as the diff pane
-and the commit graph have). A changed feature corrects its card — the
-"Session persistence" card described the old restore for two releases
-after processes started surviving the quit. Shortcuts go through
+and the commit graph have). Merging it does not publish it: the site is
+deployed when the next release is published (`release.yml`'s `site` job),
+so it never describes a feature no download has. A fix to the site alone
+goes out by hand with `gh workflow run deploy-web.yml --ref main`, which
+deploys main as it is — unreleased features on main included, so mind
+what main's `web/` says before running it. A changed feature corrects its
+card — the "Session persistence" card described the old restore for two
+releases after processes started surviving the quit. Shortcuts go through
 `BothKeys` in `web/src/components/Keys.tsx`, which shows the macOS and the
 Windows/Linux key side by side: the page is static and gets shared, so it
 never guesses the reader's OS. Check the rendered page, not the bundle
 (see *Verifying a change*).
 
-**Releases** go straight to `main` as a `Release vX.Y.Z` commit touching four
-files — `package.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`
-and the lockfile. Before it, run `npm run check:prices`: the team cost
-estimates come from a hand-copied table in `cmux-core/src/pricing.rs`, and
-nothing else notices when Anthropic ships a model or moves a price — a role
-on a new model just shows no cost, and a moved price shows a wrong one. It
-fetches Anthropic's pricing page and fails on any difference; fix the
-table, set `PRICES_CHECKED` to the day, and commit that before the release
-commit. It is not in CI on purpose: a docs page changing shape should not
-block a release build. Then a *draft* release with its notes, then the tag:
+**Releases** go straight to `main` as a `Release vX.Y.Z` commit touching five
+files: `npm version X.Y.Z --no-git-tag-version` writes `package.json` and
+both version fields of `package-lock.json` (and commits and tags nothing),
+`src-tauri/tauri.conf.json` and `src-tauri/Cargo.toml`'s `[workspace.package]`
+are bumped by hand, and the next cargo build updates `src-tauri/Cargo.lock`.
+`web/package.json` has a version of its own, not tied to releases; leave it.
+Then `npm run check:versions`, which release.yml's preflight also runs on the
+tag: v0.1.53 left `package-lock.json` at 0.1.52, and the fix rode in with
+an unrelated vite bump (#352). Before the commit, also run
+`npm run check:prices`: the team cost estimates come from a hand-copied
+table in `cmux-core/src/pricing.rs`, and nothing else notices when
+Anthropic ships a model or moves a price — a role on a new model just shows
+no cost, and a moved price shows a wrong one. It fetches Anthropic's
+pricing page and fails on any difference; fix the table, set
+`PRICES_CHECKED` to the day, and commit that before the release commit. It
+is not in CI on purpose: a docs page changing shape should not block a
+release build. Then a *draft* release with its notes, then the tag:
 
 ```bash
 gh release create vX.Y.Z --draft --title "vX.Y.Z — …" --notes-file notes.md
@@ -466,8 +497,9 @@ git tag vX.Y.Z && git push origin vX.Y.Z
 
 The tag push runs `release.yml`: it checks the tag matches
 `tauri.conf.json` and that the draft exists, builds both platforms, attaches
-everything, and publishes the draft last. Never publish it by hand — that
-reopens the window where `/releases/latest/` names a release with no
+everything, and publishes the draft last, then deploys the site from the
+tag. Never publish the draft by hand — that reopens the window where
+`/releases/latest/` names a release with no
 `latest-<target>-<arch>.json` and every running app's update check 404s,
 which is what the old publish-then-build order did. A failed build leaves
 an invisible draft; re-run the failed jobs.

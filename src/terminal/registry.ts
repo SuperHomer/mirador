@@ -4,12 +4,14 @@
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { SerializeAddon } from "@xterm/addon-serialize";
+import { SearchAddon } from "@xterm/addon-search";
 import { storeScrollback } from "../bindings";
 
 interface Entry {
   term: Terminal;
   serialize: SerializeAddon;
   fit: FitAddon;
+  search: SearchAddon;
   /** The pane's own container, where the terminal lives when not lent. */
   home: HTMLElement;
   /** The element the terminal is lent to, if it is. */
@@ -49,6 +51,7 @@ export function registerTerminal(
   term: Terminal,
   serialize: SerializeAddon,
   fit: FitAddon,
+  search: SearchAddon,
   home: HTMLElement,
   shown: boolean,
 ) {
@@ -56,6 +59,7 @@ export function registerTerminal(
     term,
     serialize,
     fit,
+    search,
     home,
     borrower: null,
     keepsSize: false,
@@ -78,6 +82,19 @@ export function unregisterTerminal(paneId: string, term: Terminal) {
 
 export function getTerminal(paneId: string): Terminal | undefined {
   return terminals.get(paneId)?.term;
+}
+
+export function getSearch(paneId: string): SearchAddon | undefined {
+  return terminals.get(paneId)?.search;
+}
+
+/**
+ * Where the pane's terminal is drawn right now: a wall tile that borrowed
+ * it, else its own pane. `watchTerminal` fires when that changes.
+ */
+export function terminalHost(paneId: string): HTMLElement | undefined {
+  const entry = terminals.get(paneId);
+  return entry ? (entry.borrower ?? entry.home) : undefined;
 }
 
 export function isLent(paneId: string): boolean {

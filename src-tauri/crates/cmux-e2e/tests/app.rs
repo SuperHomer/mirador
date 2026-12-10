@@ -192,11 +192,102 @@ fn a_role_pane_comes_back_resumed_with_its_model_and_limits() {
     assert_eq!(cmux_e2e::flag(&args, "--append-system-prompt-file"), None, "{args:?}");
 }
 
-/// The Codex thread the session file holds for a pane, once it is saved.
-fn saved_codex_thread(sb: &Sandbox) -> Option<String> {
+/// The pane's entry in the session file, once one is saved.
+fn saved_pane(sb: &Sandbox, pane: &str) -> Option<Value> {
     let file = ["Library/Application Support/Mirador", ".local/share/mirador"]
         .iter()
         .find_map(|d| std::fs::read_to_string(sb.home.join(d).join("session.json")).ok())?;
+    let file: Value = serde_json::from_str(&file).ok()?;
+    Some(file["panes"][pane].clone()).filter(Value::is_object)
+}
+
+/// The role of the agent in `pane`, as `agent list` shows it.
+fn listed_role(sb: &Sandbox, pane: &str) -> Option<String> {
+    let agents = sb.call(Request::AgentList)["agents"].as_array().cloned().unwrap_or_default();
+    agents.into_iter().find(|a| a["paneId"] == pane).and_then(|a| a["role"].as_str().map(String::from))
+}
+
+/// Claude Code exiting is reported by its `SessionEnd` hook, all Windows
+/// has to go by: its session is forgotten, role and all, so a restart does
+/// not bring it back. Not when it goes on in another session (`/clear`,
+/// `/resume`), nor for a session the pane has moved on from. The fake
+/// Claude keeps running throughout, so the process table never stands in
+/// for the hook.
+#[test]
+fn only_claude_exiting_forgets_its_session() {
+    e2e!();
+    let mut sb = Sandbox::new("sessionend");
+    sb.write(".mirador/roles/reviewer.md", "---\nmodel: haiku\n---\nYou review.\n");
+    sb.launch();
+    let first = sb.first_pane();
+    let pane = sb.call(Request::AgentNew {
+        role: Some("reviewer".into()),
+        harness: None,
+        title: None,
+        task: None,
+        target: None,
+        pane_id: Some(first),
+        host: None,
+        dir: None,
+        on: None,
+    })["paneId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let hooked = |sb: &Sandbox, n: usize| {
+        sb.wait_for(&format!("session hook #{n}"), LONG, || {
+            sb.events("hooked", &pane).into_iter().nth(n - 1).filter(|e| e["ok"] == true)
+        })["session"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    // The fake Claude sends it through the real `mira claude-hook`, from
+    // its own process in the pane, and logs it once the app has answered.
+    let end = |sb: &Sandbox, what: &str, n: usize| {
+        sb.type_into(&pane, &format!("!end {what}\r"));
+        let sent = sb.wait_for(&format!("SessionEnd #{n}"), LONG, || sb.events("session-end", &pane).into_iter().nth(n - 1));
+        assert_eq!(sent["ok"], true, "{sent}");
+    };
+    let session = hooked(&sb, 1);
+    // One turn first, as Claude Code writes a conversation's transcript only
+    // with its first message: a session with none is gone, and its restore
+    // starts a new conversation instead of resuming it.
+    sb.type_into(&pane, "hello\r");
+    let transcript = sb.home.join(".claude/projects/fake").join(format!("{session}.jsonl"));
+    sb.wait_for("the first turn's transcript", LONG, || transcript.is_file().then_some(()));
+
+    end(&sb, "clear", 1);
+    end(&sb, "resume", 2);
+    end(&sb, &format!("prompt_input_exit old-{session}"), 3);
+    assert_eq!(listed_role(&sb, &pane).as_deref(), Some("reviewer"));
+
+    // Kept, so a restart resumes it, on its role's model.
+    sb.quit();
+    sb.launch();
+    let args = sb.nth_start(&pane, 2);
+    assert_eq!(cmux_e2e::flag(&args, "--resume").as_deref(), Some(session.as_str()), "{args:?}");
+    assert_eq!(cmux_e2e::flag(&args, "--model").as_deref(), Some("haiku"), "{args:?}");
+    assert_eq!(hooked(&sb, 2), session);
+    let record = format!("claude-fg:{session}");
+    sb.wait_for("the record to be saved", LONG, || saved_pane(&sb, &pane).filter(|p| p["agent_session"] == record.as_str()));
+
+    // Its own exit: forgotten, though its process runs on.
+    end(&sb, "prompt_input_exit", 4);
+    assert_eq!(listed_role(&sb, &pane), None);
+    sb.wait_for("the record to be forgotten", LONG, || saved_pane(&sb, &pane).filter(|p| p["agent_session"].is_null()));
+}
+
+/// The session file, once there is one.
+fn session_file(sb: &Sandbox) -> Option<String> {
+    ["Library/Application Support/Mirador", ".local/share/mirador"]
+        .iter()
+        .find_map(|d| std::fs::read_to_string(sb.home.join(d).join("session.json")).ok())
+}
+
+/// The Codex thread the session file holds for a pane, once it is saved.
+fn saved_codex_thread(sb: &Sandbox) -> Option<String> {
+    let file = session_file(sb)?;
     let at = file.find("\"codex:")? + "\"codex:".len();
     Some(file[at..at + 36].to_string())
 }
@@ -206,7 +297,9 @@ fn saved_codex_thread(sb: &Sandbox) -> Option<String> {
 /// records its thread after a turn. It also reports the turn's end, as
 /// Claude Code's `stop` hook does: the pane idle, and its notification.
 /// The person's own notify, from their Codex config, still runs, with the
-/// same JSON.
+/// same JSON. Its first turn's thread is recorded: the one-turn session,
+/// saved before its notify. A notify of a thread Codex never saved leaves
+/// the record alone.
 #[test]
 fn a_codex_reports_its_turn_through_notify_and_keeps_the_persons_own() {
     e2e!();
@@ -260,6 +353,34 @@ fn a_codex_reports_its_turn_through_notify_and_keeps_the_persons_own() {
     let (code, _, err) = sb.mira(Some(&first), &["agent", "send", &pane, "--wait", "--timeout", "20", "again"]);
     assert_eq!(code, 0, "the second turn's end: {err}");
 
+    // A thread Codex never saved, under a home whose `sessions` it knows:
+    // the pane keeps its own. A tab opened after it is in the session
+    // file only from a save made after the report.
+    let unsaved = format!("{:08x}-0000-4000-8000-{:012x}", started["pid"].as_u64().unwrap(), 99);
+    sb.call(Request::AgentSession {
+        pane_id: Some(pane.clone()),
+        tty: None,
+        agent: "codex".into(),
+        session_id: Some(unsaved.clone()),
+        job: None,
+        event: Some("stop".into()),
+        source: None,
+        transcript_path: None,
+        notification_type: None,
+        message: None,
+        model: None,
+        context_tokens: None,
+        context_window: None,
+        config_dir: None,
+        reason: None,
+        input_messages: Vec::new(),
+        turn_id: None,
+        cwd: None,
+    });
+    let tab = sb.call(Request::NewTab { command: None })["tabId"].as_str().unwrap().to_string();
+    sb.wait_for("a save after the report", LONG, || session_file(&sb).filter(|f| f.contains(&tab)));
+    assert_eq!(saved_codex_thread(&sb), Some(thread.clone()), "an unsaved thread is not recorded");
+
     // A Codex's report never lands in a pane that runs none: its record
     // there would type `codex resume` into a shell on the next launch.
     let refused = sb.request(Request::AgentSession {
@@ -269,12 +390,17 @@ fn a_codex_reports_its_turn_through_notify_and_keeps_the_persons_own() {
         session_id: Some(thread.clone()),
         job: None,
         event: Some("stop".into()),
+        source: None,
         transcript_path: None,
         notification_type: None,
         message: None,
         model: None,
         context_tokens: None,
         context_window: None,
+        config_dir: None,
+        reason: None,
+        input_messages: Vec::new(),
+        turn_id: None,
         cwd: None,
     });
     assert!(refused.is_err(), "{refused:?}");
@@ -283,6 +409,111 @@ fn a_codex_reports_its_turn_through_notify_and_keeps_the_persons_own() {
     let theirs = sb.wait_for("the person's own notify", LONG, || std::fs::read_to_string(&marker).ok().filter(|t| !t.is_empty()));
     let payload: Value = serde_json::from_str(&theirs).unwrap();
     assert_eq!((payload["type"].as_str(), payload["thread-id"].as_str()), (Some("agent-turn-complete"), Some(thread.as_str())));
+}
+
+/// A Codex whose `CODEX_HOME` only its shell's `.zshrc` sets — the app,
+/// opened from the Finder, never sees it — has its thread recorded: its
+/// home is read from its own process, not taken to be the app's
+/// `~/.codex`, whose `sessions` has no rollout of it.
+#[test]
+fn a_codex_thread_is_recorded_from_the_codex_home_its_shell_sets() {
+    e2e!();
+    let mut sb = Sandbox::new("codexhome");
+    // No rollout held open: the thread is recorded only through the notify's gate.
+    sb.set_env("E2E_CODEX_NO_ROLLOUT", "1");
+    let theirs = sb.root.join("codex-home");
+    std::fs::write(sb.home.join(".zshrc"), format!("export CODEX_HOME='{}'\n", theirs.display())).unwrap();
+    std::fs::create_dir_all(sb.home.join(".codex/sessions")).unwrap();
+    sb.launch();
+    let first = sb.first_pane();
+    let (code, out, err) = sb.mira(Some(&first), &["agent", "new", "--harness", "codex"]);
+    assert_eq!(code, 0, "{err}");
+    let pane = out.trim().to_string();
+    let started = sb.wait_for("the codex to start", LONG, || sb.events("start", &pane).into_iter().next());
+    let thread = format!("{:08x}-0000-4000-8000-{:012x}", started["pid"].as_u64().unwrap(), 1);
+
+    // A send waits for the poller to have seen the Codex's process, so
+    // its notify finds the pid the home is read from.
+    let (code, _, err) = sb.mira(Some(&first), &["agent", "send", &pane, "--wait", "--timeout", "20", "hello"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(files_under(&theirs.join("sessions")).iter().any(|f| f.to_string_lossy().contains(&thread)), "saved in its own home");
+    let saved = sb.wait_for("the thread in the session file", LONG, || saved_codex_thread(&sb));
+    assert_eq!(saved, thread);
+}
+
+/// A Codex at work shows as working, read from the rollout it holds open
+/// — its notify tells only a turn's end — and idle once the turn ends.
+#[test]
+fn a_codex_at_work_is_working_until_its_turn_ends() {
+    e2e!();
+    let mut sb = Sandbox::new("codexworking");
+    sb.set_env("E2E_TURN_MS", "4000");
+    sb.launch();
+    let first = sb.first_pane();
+    let (code, out, err) = sb.mira(Some(&first), &["agent", "new", "--harness", "codex"]);
+    assert_eq!(code, 0, "{err}");
+    let pane = out.trim().to_string();
+    let started = sb.wait_for("the codex to start", LONG, || sb.events("start", &pane).into_iter().next());
+    let thread = format!("{:08x}-0000-4000-8000-{:012x}", started["pid"].as_u64().unwrap(), 1);
+    let status = || {
+        let agents = sb.call(Request::AgentList)["agents"].as_array().cloned().unwrap_or_default();
+        agents.iter().find(|a| a["paneId"] == pane.as_str()).map(|a| a["status"].clone())
+    };
+
+    let (code, _, err) = sb.mira(Some(&first), &["agent", "send", &pane, "hello"]);
+    assert_eq!(code, 0, "{err}");
+    sb.wait_for("it at work", LONG, || status().filter(|s| *s == "working"));
+    // The notify of a turn before this one, come late — as when a queued
+    // message's turn starts at once — leaves it at work.
+    let late = |turn: &str| Request::AgentSession {
+        pane_id: Some(pane.clone()),
+        tty: None,
+        agent: "codex".into(),
+        session_id: Some(thread.clone()),
+        job: None,
+        event: Some("stop".into()),
+        source: None,
+        transcript_path: None,
+        notification_type: None,
+        message: None,
+        model: None,
+        context_tokens: None,
+        context_window: None,
+        config_dir: None,
+        reason: None,
+        input_messages: Vec::new(),
+        turn_id: Some(turn.into()),
+        cwd: None,
+    };
+    sb.call(late("turn-0"));
+    assert_eq!(status(), Some(Value::from("working")));
+    sb.wait_for("it idle", LONG, || status().filter(|s| *s == "idle"));
+}
+
+/// A Codex whose rollout nothing follows — as on Windows, which lists no
+/// process's files — shows as working from its screen's
+/// status line, and idle once its turn ends.
+#[test]
+fn a_codex_with_no_rollout_is_working_from_its_screen() {
+    e2e!();
+    let mut sb = Sandbox::new("codexscreen");
+    sb.set_env("E2E_CODEX_NO_ROLLOUT", "1");
+    sb.set_env("E2E_TURN_MS", "4000");
+    sb.launch();
+    let first = sb.first_pane();
+    let (code, out, err) = sb.mira(Some(&first), &["agent", "new", "--harness", "codex"]);
+    assert_eq!(code, 0, "{err}");
+    let pane = out.trim().to_string();
+    sb.wait_for("the codex to start", LONG, || sb.events("start", &pane).into_iter().next());
+    let status = || {
+        let agents = sb.call(Request::AgentList)["agents"].as_array().cloned().unwrap_or_default();
+        agents.iter().find(|a| a["paneId"] == pane.as_str()).map(|a| a["status"].clone())
+    };
+
+    let (code, _, err) = sb.mira(Some(&first), &["agent", "send", &pane, "hello"]);
+    assert_eq!(code, 0, "{err}");
+    sb.wait_for("it at work", LONG, || status().filter(|s| *s == "working"));
+    sb.wait_for("it idle", LONG, || status().filter(|s| *s == "idle"));
 }
 
 /// A role's Codex pane whose Codex is gone at launch comes back resuming
@@ -327,6 +558,102 @@ fn a_codex_role_pane_comes_back_resuming_its_thread() {
     assert!(given.contains(&"default_permissions=\"mirador\""), "{args:?}");
     // Its task was the launch's, not the resume's.
     assert!(!args.iter().any(|a| a == "look at main"), "{args:?}");
+}
+
+/// The files under `dir`, at any depth.
+fn files_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .flat_map(|e| if e.path().is_dir() { files_under(&e.path()) } else { vec![e.path()] })
+        .collect()
+}
+
+/// A Codex pane whose thread Codex no longer keeps — its rollout gone —
+/// does not come back typing a `codex resume` that exits with "No saved
+/// session found" (#301): it starts that role's Codex afresh, saying so.
+#[test]
+fn a_codex_pane_whose_thread_is_gone_comes_back_as_a_new_one() {
+    e2e!();
+    let mut sb = Sandbox::new("codexgone");
+    sb.write(".mirador/roles/coder.md", "---\nharness: codex\nmodel: gpt-5\n---\nYou code.\n");
+    sb.launch();
+    let first = sb.first_pane();
+    let pane = sb.call(Request::AgentNew {
+        role: Some("coder".into()),
+        harness: None,
+        title: None,
+        task: Some("look at main".into()),
+        target: None,
+        pane_id: Some(first),
+        host: None,
+        dir: None,
+        on: None,
+    })["paneId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    sb.nth_start(&pane, 1);
+    let thread = sb.wait_for("the coder's thread in the session file", LONG, || saved_codex_thread(&sb));
+    sb.quit();
+
+    // Its rollout goes; the sessions directory stays, as Codex's would.
+    let sessions = sb.home.join(".codex/sessions");
+    let rollouts: Vec<_> = files_under(&sessions).into_iter().filter(|p| p.to_string_lossy().contains(&thread)).collect();
+    assert_eq!(rollouts.len(), 1, "the fake's rollout of {thread}: {:?}", files_under(&sessions));
+    std::fs::remove_file(&rollouts[0]).unwrap();
+    sb.launch();
+
+    let args = sb.nth_start(&pane, 2);
+    assert_ne!(args.first().map(String::as_str), Some("resume"), "{args:?}");
+    assert!(!args.contains(&thread), "{args:?}");
+    assert_eq!(cmux_e2e::flag(&args, "--model").as_deref(), Some("gpt-5"), "{args:?}");
+    let given: Vec<&str> = args.windows(2).filter(|w| w[0] == "-c").map(|w| w[1].as_str()).collect();
+    assert!(given.iter().any(|c| c.starts_with("developer_instructions=") && c.contains("You code.")), "{args:?}");
+    assert!(given.contains(&"default_permissions=\"mirador\""), "{args:?}");
+    assert!(!args.iter().any(|a| a == "look at main"), "{args:?}");
+    sb.wait_for_screen(&pane, "the notice", LONG, |s| s.contains("The previous Codex conversation was not found"));
+}
+
+/// A Claude Code pane that never had a turn has no transcript — Claude
+/// Code writes one with the first message — so `claude --resume` of its
+/// session would exit with "No conversation found" (#301). It comes back
+/// as a new Claude Code, saying so.
+#[test]
+fn a_claude_pane_with_no_conversation_comes_back_as_a_new_one() {
+    e2e!();
+    let mut sb = Sandbox::new("claudegone");
+    sb.launch();
+    let first = sb.first_pane();
+    let pane = sb.call(Request::AgentNew {
+        role: None,
+        harness: None,
+        title: None,
+        task: None,
+        target: None,
+        pane_id: Some(first),
+        host: None,
+        dir: None,
+        on: None,
+    })["paneId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    sb.nth_start(&pane, 1);
+    // Its hook reported a transcript not yet written, and it is saved.
+    sb.wait_for("the transcript in the session file", LONG, || {
+        ["Library/Application Support/Mirador", ".local/share/mirador"]
+            .iter()
+            .find_map(|d| std::fs::read_to_string(sb.home.join(d).join("session.json")).ok())
+            .filter(|f| f.contains("\"agent_transcript\"") && f.contains("\"claude-fg:"))
+    });
+    sb.quit();
+    sb.launch();
+
+    let args = sb.nth_start(&pane, 2);
+    assert!(!args.iter().any(|a| a == "--resume"), "{args:?}");
+    sb.wait_for_screen(&pane, "the notice", LONG, |s| s.contains("The previous Claude Code conversation was not found"));
 }
 
 /// Pi and OpenCode start plain from `mira agent new --harness`, each with
@@ -426,6 +753,66 @@ fn pi_and_opencode_panes_come_back_on_their_conversation() {
     let member = sb.wait_for("the pair resumed", LONG, || sb.member("builder").and_then(|m| m["pane"].as_str().map(String::from)));
     let args = sb.nth_start(&member, 1);
     assert_eq!(cmux_e2e::flag(&args, "--session-id").as_deref(), Some(id.as_str()), "{args:?}");
+}
+
+/// The `antigravity:` record the session file holds, as of now.
+fn saved_agy_conversation(sb: &Sandbox) -> Option<String> {
+    let file = ["Library/Application Support/Mirador", ".local/share/mirador"]
+        .iter()
+        .find_map(|d| std::fs::read_to_string(sb.home.join(d).join("session.json")).ok())?;
+    let at = file.find("\"antigravity:")? + "\"antigravity:".len();
+    Some(file[at..].split('"').next()?.to_string())
+}
+
+/// agy starts plain with its task as `-i`, and its hooks — as `mira hooks
+/// setup` wrote them, run as agy runs them — turn it working, then idle,
+/// and record its conversation. Its quota shows as an account. After a
+/// relaunch it comes back on that conversation (`--conversation`); with
+/// the conversation gone from agy's store, it starts afresh, saying so.
+#[test]
+fn a_plain_agy_reports_through_its_hooks_and_comes_back_on_its_conversation() {
+    e2e!();
+    let mut sb = Sandbox::new("agy");
+    sb.set_env("E2E_TURN_MS", "1500");
+    let (code, out, err) = sb.mira(None, &["hooks", "setup"]);
+    assert!(code == 0 && out.contains("set up Antigravity hooks"), "{out}{err}");
+    // As an installed agy has it: where its quota is asked for at all.
+    std::fs::create_dir_all(sb.home.join(".gemini/antigravity-cli")).unwrap();
+    sb.launch();
+    let first = sb.first_pane();
+    let (code, out, err) = sb.mira(Some(&first), &["agent", "new", "--harness", "agy", "do x"]);
+    assert_eq!(code, 0, "{err}");
+    let pane = out.trim().to_string();
+    assert_eq!(sb.nth_start(&pane, 1), ["-i", "do x"]);
+    let status = || {
+        let agents = sb.call(Request::AgentList)["agents"].as_array().cloned().unwrap_or_default();
+        agents.into_iter().find(|a| a["paneId"] == pane.as_str())
+    };
+    let agent = sb.wait_for("it at work", LONG, || status().filter(|a| a["status"] == "working"));
+    assert_eq!(agent["harness"], "antigravity", "{agent}");
+    sb.wait_for("it idle", LONG, || status().filter(|a| a["status"] == "idle"));
+    let session = sb.wait_for("its conversation", LONG, || sb.events("agy-session", &pane).into_iter().next());
+    let id = session["conversation"].as_str().unwrap().to_string();
+    sb.wait_for("its conversation in the session file", LONG, || saved_agy_conversation(&sb).filter(|c| *c == id));
+
+    // Its quota, asked of the fake `agy usage --json`.
+    let account = sb.wait_for("an Antigravity account", LONG, || {
+        let accounts = sb.call(Request::Usage)["accounts"].as_array().cloned().unwrap_or_default();
+        accounts.into_iter().find(|a| a["harness"] == "antigravity")
+    });
+    assert_eq!((account["limits"][0]["name"].as_str(), account["limits"][0]["usedPercent"].as_f64()), (Some("weekly"), Some(25.0)), "{account}");
+
+    sb.quit();
+    sb.launch();
+    assert_eq!(sb.nth_start(&pane, 2), ["--conversation", id.as_str()]);
+    sb.wait_for("it on its conversation", LONG, || sb.events("agy-session", &pane).into_iter().nth(1));
+
+    // Gone from agy's store: a new one, and the pane says why.
+    sb.quit();
+    std::fs::remove_file(sb.home.join(format!(".gemini/antigravity-cli/conversations/{id}.db"))).unwrap();
+    sb.launch();
+    assert_eq!(sb.nth_start(&pane, 3), Vec::<String>::new());
+    sb.wait_for_screen(&pane, "the notice", LONG, |s| s.contains("The previous Antigravity conversation was not found"));
 }
 
 /// The editor for role, way and team files opens beside the pane it is

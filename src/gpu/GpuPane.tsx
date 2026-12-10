@@ -90,7 +90,9 @@ function GpuCard({ gpu }: { gpu: Gpu }) {
   return (
     <section className="usage-card">
       <div className="usage-head">
-        <span className="usage-harness">{gpu.name || `GPU ${gpu.index}`}</span>
+        <span className="usage-harness">{gpu.name || gpu.label}</span>
+        {/* With several GPUs, the sidebar's "GPU 1" finds its card by this. */}
+        {gpu.label !== "GPU" && <span className="usage-login">{gpu.label}</span>}
         {memory && <span className="usage-login">{memory}</span>}
         {gpu.temperatureC !== null && (
           <span className="usage-login">{Math.round(gpu.temperatureC)}°C</span>

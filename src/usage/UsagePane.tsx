@@ -64,8 +64,9 @@ export function UsagePane({ paneId, focused }: Props) {
         {accounts === null && !error && <div className="usage-muted">Reading…</div>}
         {accounts?.map((a) => (
           <Account
-            key={a.harness}
+            key={`${a.harness}:${a.configDir ?? ""}`}
             account={a}
+            labelled={accounts.filter((b) => b.harness === a.harness).length > 1}
             onSetUpLimits={() => void useClaudeStore.getState().run().then(read)}
           />
         ))}
@@ -81,17 +82,36 @@ const LOGIN_LABEL = {
   none: "Not signed in",
 };
 
-function Account({ account, onSetUpLimits }: { account: AccountUsage; onSetUpLimits: () => void }) {
+/** One account. `labelled` when another of its harness is listed too:
+ *  its label and directory then say which this one is. */
+function Account({
+  account,
+  labelled,
+  onSetUpLimits,
+}: {
+  account: AccountUsage;
+  labelled: boolean;
+  onSetUpLimits: () => void;
+}) {
   const login = LOGIN_LABEL[account.login];
   const settingUp = useClaudeStore((s) => s.state === "running");
+  const label = labelled && account.label ? ` · ${account.label}` : "";
   return (
     <section className="usage-card">
       <div className="usage-head">
-        <span className="usage-harness">{HARNESS_LABEL[account.harness]}</span>
+        <span className="usage-harness">
+          {HARNESS_LABEL[account.harness]}
+          {label}
+        </span>
         <span className="usage-login">{account.plan ? `${login} · ${account.plan}` : login}</span>
         {account.email && (
           <span className="usage-email" title={account.email}>
             {account.email}
+          </span>
+        )}
+        {labelled && account.configDir && (
+          <span className="usage-muted" title={account.configDir}>
+            {account.configDir}
           </span>
         )}
         {account.provider && <span className="usage-muted">via {account.provider}</span>}

@@ -1,12 +1,12 @@
-import { Harness, HARNESS_LABEL, openAgent, openAgentEditor, startTeam, TabSnapshot, toggleAgentWall } from "../bindings";
+import { Harness, HARNESS_LABEL, LOCAL_ONLY, openAgent, openAgentEditor, startTeam, TabSnapshot, toggleAgentWall } from "../bindings";
 import { startHere } from "./startHere";
 import { roleLine, useRoleCatalog } from "./NewMenu";
 import { opensInTab } from "../state/configStore";
 
 /**
  * The wall of a tab with no agents yet (21d): the ways to start one — a
- * role of this repository, a whole team, or plain Claude Code, Codex, Pi or
- * OpenCode — or back to the splits.
+ * role of this repository, a whole team, or plain Claude Code, Codex, Pi,
+ * OpenCode or Antigravity — or back to the splits.
  */
 export function EmptyWall({ tab }: { tab: TabSnapshot }) {
   const pane = tab.focusedPane;
@@ -33,7 +33,9 @@ export function EmptyWall({ tab }: { tab: TabSnapshot }) {
               {roles.map((r) => (
                 <div key={r.name} className={`empty-wall-role${r.problem ? " problem" : ""}`}>
                   <span className="empty-wall-role-name">{r.name}</span>
-                  <span className="empty-wall-role-meta">{r.problem ?? roleLine(r)}</span>
+                  <span className="empty-wall-role-meta" title={r.remote ?? undefined}>
+                    {r.problem ?? roleLine(r)}
+                  </span>
                   <button
                     className="empty-wall-start"
                     disabled={!!r.problem}
@@ -53,8 +55,11 @@ export function EmptyWall({ tab }: { tab: TabSnapshot }) {
             {teams.map((t) => (
               <div key={t.name} className="empty-wall-team">
                 <span className="empty-wall-role-name">{t.name}</span>
-                <span className="empty-wall-role-meta">
-                  {t.problem ?? t.members.map((m) => (m.count > 1 ? `${m.role}×${m.count}` : m.role)).join(", ")}
+                <span className="empty-wall-role-meta" title={t.remote ?? undefined}>
+                  {t.problem ??
+                    [t.members.map((m) => (m.count > 1 ? `${m.role}×${m.count}` : m.role)).join(", "), t.remote ? LOCAL_ONLY : null]
+                      .filter(Boolean)
+                      .join(" · ")}
                 </span>
                 <button
                   className="empty-wall-link"
@@ -75,7 +80,7 @@ export function EmptyWall({ tab }: { tab: TabSnapshot }) {
           <button className="empty-wall-link" onClick={() => void start(null, "claude")}>
             Plain Claude Code
           </button>
-          {(["codex", "pi", "openCode"] as Harness[]).map((h) => (
+          {(["codex", "pi", "openCode", "antigravity"] as Harness[]).map((h) => (
             <button key={h} className="empty-wall-link" onClick={() => void start(null, h)}>
               Plain {HARNESS_LABEL[h]}
             </button>

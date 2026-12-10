@@ -14,6 +14,12 @@ use super::settings::set_config_value_in;
 pub const FONT_SIZE_MIN: f32 = 6.0;
 pub const FONT_SIZE_MAX: f32 = 72.0;
 
+/// The sizes the whole window can be drawn at (`uiScale`), 1 being the
+/// standard size. Below 3/4 the sidebar's text is unreadable; above 3/2 a
+/// laptop screen holds little more than the sidebar.
+pub const UI_SCALE_MIN: f64 = 0.75;
+pub const UI_SCALE_MAX: f64 = 1.5;
+
 /// `current` moved `steps` whole points, up for a positive count: a size
 /// between two whole points goes to the nearer one in that direction
 /// first, so 12.5 is 13 a step up and 12 a step down. Kept to

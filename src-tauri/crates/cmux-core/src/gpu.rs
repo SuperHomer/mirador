@@ -34,7 +34,7 @@ const MIB: f64 = 1024.0 * 1024.0;
 const DEADLINE: Duration = Duration::from_secs(5);
 
 pub fn read() -> GpuReport {
-    match nvidia() {
+    let mut report = match nvidia() {
         Some(report) => report,
         None if cfg!(target_os = "macos") => apple(),
         None => GpuReport {
@@ -42,6 +42,18 @@ pub fn read() -> GpuReport {
             gpus: Vec::new(),
             error: Some("No nvidia-smi was found on PATH.".into()),
         },
+    };
+    label(&mut report.gpus);
+    report
+}
+
+/// Names each GPU for the sidebar over the whole list, before `sidebar`
+/// leaves any out: a GPU left out for having no utilization must not turn
+/// its sibling's "GPU 1" into "GPU", which would no longer match the card.
+fn label(gpus: &mut [Gpu]) {
+    let only = gpus.len() == 1;
+    for gpu in gpus {
+        gpu.label = if only { "GPU".into() } else { format!("GPU {}", gpu.index) };
     }
 }
 
@@ -107,7 +119,7 @@ fn apple() -> GpuReport {
 /// deadline and was killed. Both pipes are read on threads of their own
 /// while it runs: ioreg writes tens of KB, near a pipe's buffer, and a
 /// pipe left unread would hold it up as surely as a hang.
-fn run(program: &str, args: &[&str], deadline: Duration) -> io::Result<String> {
+pub(crate) fn run(program: &str, args: &[&str], deadline: Duration) -> io::Result<String> {
     let mut child = command(program)
         .args(args)
         .stdin(Stdio::null())
@@ -170,6 +182,7 @@ pub fn parse_nvidia_gpus(csv: &str) -> Vec<(String, Gpu)> {
             let gpu = Gpu {
                 index: index.parse().ok()?,
                 name,
+                label: String::new(),
                 utilization_percent: number(util),
                 memory_used_bytes: mib(used),
                 memory_total_bytes: mib(total),
@@ -210,6 +223,7 @@ pub fn parse_apple(ioreg: &str) -> Vec<Gpu> {
                     .or_else(|| property(block, "IOClass"))
                     .map(|name| unquote(&name))
                     .unwrap_or_default(),
+                label: String::new(),
                 utilization_percent: stat(&stats, "Device Utilization %").and_then(number),
                 memory_used_bytes: stat(&stats, "In use system memory").and_then(|n| n.parse().ok()),
                 memory_total_bytes: None,
@@ -357,6 +371,7 @@ GPU-ffffffff-not-a-listed-gpu, 1, ghost, 10
             [Gpu {
                 index: 0,
                 name: "Apple M1".into(),
+                label: String::new(),
                 utilization_percent: Some(7.0),
                 memory_used_bytes: Some(481_558_528),
                 memory_total_bytes: None,
@@ -425,6 +440,7 @@ GPU-ffffffff-not-a-listed-gpu, 1, ghost, 10
         Gpu {
             index,
             name: format!("GPU {index}"),
+            label: String::new(),
             utilization_percent,
             memory_used_bytes: None,
             memory_total_bytes: None,
@@ -469,6 +485,32 @@ GPU-ffffffff-not-a-listed-gpu, 1, ghost, 10
         let gpus = sidebar(report(vec![gpu(0, Some(7.0), mixed)], None));
         let pids: Vec<u32> = gpus[0].processes.iter().map(|p| p.pid).collect();
         assert_eq!(pids, [2, 1, 3]);
+    }
+
+    fn labels(gpus: &[Gpu]) -> Vec<&str> {
+        gpus.iter().map(|g| g.label.as_str()).collect()
+    }
+
+    #[test]
+    fn a_lone_gpu_is_labelled_gpu() {
+        let mut gpus = vec![gpu(0, Some(7.0), Vec::new())];
+        label(&mut gpus);
+        assert_eq!(labels(&gpus), ["GPU"]);
+    }
+
+    #[test]
+    fn several_gpus_are_labelled_by_their_tools_index() {
+        let mut gpus = vec![gpu(0, Some(7.0), Vec::new()), gpu(1, Some(9.0), Vec::new())];
+        label(&mut gpus);
+        assert_eq!(labels(&gpus), ["GPU 0", "GPU 1"]);
+    }
+
+    #[test]
+    fn a_label_survives_the_sidebar_leaving_out_its_sibling() {
+        let mut gpus = vec![gpu(0, None, Vec::new()), gpu(1, Some(9.0), Vec::new())];
+        label(&mut gpus);
+        let shown = sidebar(report(gpus, None));
+        assert_eq!(labels(&shown), ["GPU 1"]);
     }
 
     #[test]

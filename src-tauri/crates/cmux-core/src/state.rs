@@ -45,6 +45,20 @@ pub struct PaneMeta {
     /// hooks), "codex:<thread>" for a Codex (from the rollout it holds
     /// open, found by the poller).
     pub agent_session: Option<String>,
+    /// The `CLAUDE_CONFIG_DIR` a Claude Code session ran under, as its
+    /// hooks report it with `agent_session`: where that session is kept,
+    /// so its resume sets it again. None for the default `~/.claude`.
+    pub agent_config_dir: Option<String>,
+    /// True when `agent_session` is a Claude Code session whose exit is
+    /// taken to be reported: its `SessionStart` hook came to this app,
+    /// which sets up the `SessionEnd` hook. Not proof: a Claude that
+    /// outlived an update in its holder read its hooks before there was a
+    /// `SessionEnd`, and a `/clear`, `/compact` or `/resume` in it still
+    /// marks it — it then comes back by itself once, and runs under the
+    /// hook from then on. A session recorded before Mirador heard
+    /// `SessionEnd` may have exited long ago, unseen where no process
+    /// table shows it (Windows), so it is not resumed by itself there.
+    pub agent_ends_reported: bool,
     /// True once the poller has seen that session's process in the pane
     /// this run. When it then disappears the session was exited, and is
     /// forgotten so a restart does not bring back a conversation you left.
@@ -77,8 +91,8 @@ pub struct PaneMeta {
     /// `claude` is first seen running; see `agents::forget_agent`.
     pub agent_started_at: Option<std::time::Instant>,
     /// The Claude Code session's transcript, as its hooks report it: where
-    /// its progress and its subagents are read from. Not persisted; the
-    /// next hook reports it again.
+    /// its progress and its subagents are read from. Persisted: a restore
+    /// tells by it whether the session is still there to resume.
     pub agent_transcript: Option<std::path::PathBuf>,
     /// The agent program the poller saw running in the pane — Claude Code,
     /// Codex, OpenCode, …: what makes a pane whose agent has no hooks an
@@ -86,6 +100,12 @@ pub struct PaneMeta {
     pub agent_harness: Option<cmux_protocol::Harness>,
     /// The pid of the agent process the poller saw on the pane's terminal.
     pub agent_pid: Option<u32>,
+    /// When that process began, at the latest, by the file system's clock:
+    /// what it wrote is no older. When Mirador started it (its
+    /// `agent_started_at`, typed at a start or a restore), else when the
+    /// poller first saw it, up to a tick late (one typed by hand). Not
+    /// persisted, as the pid.
+    pub agent_began_at: Option<std::time::SystemTime>,
     /// The Claude Code session's name, from its session file (what
     /// `claude agents` lists): one given with `--name` or `/rename`, or
     /// one Claude Code made up.
@@ -106,15 +126,27 @@ pub struct PaneMeta {
     /// Its role's effort, when the role sets one.
     pub agent_effort: Option<String>,
     /// What the agent's hooks last said it is doing (not persisted: a
-    /// restarted app has not heard from it yet).
+    /// restarted app has not heard from it yet). A NeedsYou the session file
+    /// says is over is dropped (`apply_claude_session`).
     pub agent_status: Option<cmux_protocol::AgentStatus>,
     /// The last Notification message from the agent's hooks.
     pub agent_message: Option<String>,
     /// The tool call it waits on a permission for, read from its
     /// transcript when the prompt came; gone once it stops waiting.
     pub agent_asking: Option<cmux_protocol::Asking>,
+    /// The shells it left running in the background, read from its
+    /// transcript when its turn ended; gone once it is busy again.
+    pub agent_background: Vec<cmux_protocol::BackgroundTask>,
+    /// Unix millis of the session's latest start (or resume), as its
+    /// `session-start` hook said: shells from before it died with the
+    /// Claude Code that ran them.
+    pub agent_session_started_ms: Option<u64>,
     /// Unix millis of the last `agent_status` change.
     pub agent_since_ms: Option<u64>,
+    /// Unix millis of the hooks' last NeedsYou, while it stands. A second
+    /// notice leaves `agent_since_ms` alone (the status did not change), so
+    /// only this says which notice a session file is newer than.
+    pub agent_needs_you_ms: Option<u64>,
     /// Agent-editor pane: the role, way and team files its directory sees,
     /// for editing.
     pub agent_editor: bool,
@@ -289,14 +321,15 @@ impl PaneMeta {
     }
 
     /// What it runs. A `codex:` session is a Codex's, a `pi:` or an
-    /// `opencode:` one a Pi's or an OpenCode's; otherwise the
+    /// `opencode:` one a Pi's or an OpenCode's, an `antigravity:` one an
+    /// agy's; otherwise the
     /// session, role and launch mark are Claude Code's, so an agent known
     /// only by them is a Claude Code one.
     pub fn harness(&self) -> Option<cmux_protocol::Harness> {
         use cmux_protocol::Harness;
         self.agent_harness.or_else(|| match self.agent_session.as_deref().map(crate::agents::session_harness) {
             // Its record says: a Codex's thread, a Pi's or an OpenCode's id.
-            Some(h @ (Harness::Codex | Harness::Pi | Harness::OpenCode)) => Some(h),
+            Some(h @ (Harness::Codex | Harness::Pi | Harness::OpenCode | Harness::Antigravity)) => Some(h),
             _ => self.claude_marked().then_some(Harness::Claude),
         })
     }
@@ -315,6 +348,8 @@ impl PaneMeta {
         self.agent_live = false;
         self.agent_started_at = None;
         self.agent_session = None;
+        self.agent_config_dir = None;
+        self.agent_ends_reported = false;
         self.agent_role = None;
         self.agent_settings = None;
         self.agent_prompt = None;
@@ -322,6 +357,7 @@ impl PaneMeta {
         self.agent_harness = None;
         self.agent_transcript = None;
         self.agent_pid = None;
+        self.agent_began_at = None;
         self.agent_name = None;
         self.agent_session_status = None;
         self.agent_model = None;
@@ -331,7 +367,48 @@ impl PaneMeta {
         self.agent_status = None;
         self.agent_message = None;
         self.agent_asking = None;
+        self.agent_background.clear();
+        self.agent_session_started_ms = None;
         self.agent_since_ms = None;
+        self.agent_needs_you_ms = None;
+    }
+
+    /// Takes the session a Claude Code hook reported, `record` (as
+    /// `agents::session_record` writes it), with whether the hook was its
+    /// `SessionStart`. A session that starts is one whose end will be
+    /// reported ([`Self::agent_ends_reported`]); any other hook naming a
+    /// new session says nothing of it, and the mark belongs to the record
+    /// it came with.
+    pub fn take_claude_session(&mut self, record: String, starts: bool) {
+        if starts {
+            self.agent_ends_reported = true;
+        } else if self.agent_session.as_deref() != Some(record.as_str()) {
+            self.agent_ends_reported = false;
+        }
+        self.agent_session = Some(record);
+    }
+
+    /// Takes a SessionEnd hook's report that the session `record` (as
+    /// `agents::session_record` writes it) ended for `reason`, and says
+    /// whether that forgot the agent, as the poller forgets one it sees go.
+    /// Only when Claude exited ([`crate::agents::session_end_exits`]), and
+    /// from the session the pane has: on `/clear` or `/resume` it goes on
+    /// in another, and with no reason — an older `mira`, which reports
+    /// every end — it may have. Another session is newer, its hook first
+    /// to arrive; none leaves nothing to forget.
+    pub fn end_session(&mut self, record: &str, reason: Option<&str>) -> bool {
+        if !crate::agents::session_end_exits(reason) || self.agent_session.as_deref() != Some(record) {
+            return false;
+        }
+        self.clear_agent();
+        true
+    }
+
+    /// The Claude Code config directory whose hooks this computer may
+    /// repair for the pane: its `agent_config_dir`, unless the pane is
+    /// remote, where that is a path on the other computer.
+    pub fn local_config_dir(&self) -> Option<&str> {
+        self.agent_config_dir.as_deref().filter(|_| self.remote_host.is_none())
     }
 
     /// Applies what the process table shows on the pane's terminal now —
@@ -382,6 +459,11 @@ impl PaneMeta {
         // agrees. Only for a process not seen before: one the same process
         // reported since (a Pi's or an OpenCode's model change) is newer than its command line.
         let started = self.agent_pid != Some(run.pid);
+        if started {
+            let now = std::time::SystemTime::now();
+            let typed = self.agent_started_at.and_then(|t| now.checked_sub(t.elapsed()));
+            self.agent_began_at = Some(typed.unwrap_or(now));
+        }
         self.agent_live = true;
         self.agent_started_at = None;
         self.agent_pid = Some(run.pid);
@@ -412,17 +494,120 @@ impl PaneMeta {
         before != (self.agent_model.clone(), self.agent_context_tokens, self.agent_context_window)
     }
 
+    /// Takes a Codex turn starting (`working`) or ending, as its rollout
+    /// tells, and says whether the status changed. Codex has no hooks to
+    /// say it is at work: its notify reports only a turn's end. Nor can it
+    /// be NeedsYou — nothing of Codex reports a prompt — so a start never
+    /// has one to leave alone.
+    pub fn apply_codex_turn(&mut self, working: bool, now_ms: u64) -> bool {
+        use cmux_protocol::AgentStatus::{Idle, Working};
+        let status = if working { Working } else { Idle };
+        if self.agent_status == Some(status) {
+            return false;
+        }
+        self.agent_status = Some(status);
+        self.agent_since_ms = Some(now_ms);
+        self.agent_message = None;
+        self.agent_asking = None;
+        if working {
+            self.agent_background.clear();
+        }
+        true
+    }
+
+    /// Takes what a Codex's `screen` shows, for one whose rollout is not
+    /// followed (Windows, a local lookup that failed), and says whether
+    /// the status changed. Its status line (`• Working (2s • esc to
+    /// interrupt)`) makes it Working; its input box without that line
+    /// makes a Working one Idle. Anything else — a menu, a screen still
+    /// drawing — says nothing, and a NeedsYou is left alone. Its notify
+    /// still makes it Idle at a turn's end.
+    pub fn apply_codex_screen(&mut self, screen: &str, now_ms: u64) -> bool {
+        use crate::handoff::{at_work_on_screen, showing_in, Showing};
+        use cmux_protocol::AgentStatus::{NeedsYou, Working};
+        let codex = Some(cmux_protocol::Harness::Codex);
+        if self.agent_status == Some(NeedsYou) {
+            return false;
+        }
+        if at_work_on_screen(screen, codex) {
+            self.apply_codex_turn(true, now_ms)
+        } else if self.agent_status == Some(Working) && showing_in(screen, codex) == Showing::Composer {
+            self.apply_codex_turn(false, now_ms)
+        } else {
+            false
+        }
+    }
+
     /// Takes the name and status from the Claude Code session file found
     /// for this pane (`agents::find_claude_session`), and says whether
-    /// either changed. None found leaves the last ones: a file being
+    /// anything changed. None found leaves the last ones: a file being
     /// rewritten can be missed for a tick.
+    ///
+    /// The file also ends a wait on the person that no hook ends. A dialog
+    /// answered without a turn (Claude Code's own setup and review screens)
+    /// fires nothing after its Notification, so the hooks' NeedsYou stood
+    /// for good. Claude Code rewrites the file whenever it starts or stops
+    /// waiting: written after the hooks' last NeedsYou, with nothing waited
+    /// for, the wait is over, and the file's status shows again. A file
+    /// read before a newer notice came is older than it, and leaves it. A
+    /// file that does not say when it was written leaves the hooks' word
+    /// standing.
     pub fn apply_claude_session(&mut self, found: Option<&crate::agents::ClaudeSession>) -> bool {
         let Some(found) = found else { return false };
-        let changed =
+        let mut changed =
             self.agent_name != found.name || self.agent_session_status != found.status;
         self.agent_name = found.name.clone();
         self.agent_session_status = found.status;
+        let wait_over = self.agent_status == Some(cmux_protocol::AgentStatus::NeedsYou)
+            && found.waiting_for.is_none()
+            && found.status_updated_ms.zip(self.agent_needs_you_ms).is_some_and(|(file, hook)| file > hook);
+        if wait_over {
+            // With what the hook said it waited on, as a hook's own move
+            // away from NeedsYou drops it.
+            self.agent_status = None;
+            self.agent_message = None;
+            self.agent_asking = None;
+            self.agent_needs_you_ms = None;
+            self.agent_since_ms = found.status_updated_ms;
+            changed = true;
+        }
         changed
+    }
+
+    /// Applies the status a hook event says (`agents::hook_status`), at
+    /// `now_ms`, with the hook's message. `None` leaves the status as it was.
+    pub fn apply_hook_status(
+        &mut self,
+        event: Option<&str>,
+        status: Option<cmux_protocol::AgentStatus>,
+        message: Option<String>,
+        now_ms: u64,
+    ) {
+        use cmux_protocol::AgentStatus::NeedsYou;
+        let Some(status) = status else { return };
+        // A turn's end is news even with the status unchanged: a
+        // Codex reports only that, Idle again each turn, and
+        // `agent wait` ends on a status newer than its start.
+        let turn_ended = matches!(event, Some("stop" | "stop-failure"));
+        if self.agent_status != Some(status) || turn_ended {
+            self.agent_status = Some(status);
+            self.agent_since_ms = Some(now_ms);
+        }
+        // Every notice counts, not only the first: a session file must be
+        // newer than the latest to end the wait (`apply_claude_session`).
+        self.agent_needs_you_ms = (status == NeedsYou).then_some(now_ms);
+        // A message describes what the agent is blocked on; once
+        // it moves on, the message is stale.
+        self.agent_message = match status {
+            NeedsYou => message,
+            _ => None,
+        };
+        if status != NeedsYou {
+            self.agent_asking = None;
+        }
+        if status != cmux_protocol::AgentStatus::Idle {
+            self.agent_background.clear();
+        }
     }
 
     /// Applies the poller's read of the pane's directory and its git
@@ -467,7 +652,9 @@ impl PaneMeta {
         match self.harness() {
             Some(cmux_protocol::Harness::Claude) => self.agent_transcript.is_some(),
             Some(cmux_protocol::Harness::Codex) => rollout_known,
-            Some(cmux_protocol::Harness::Pi | cmux_protocol::Harness::OpenCode) => self.reported_summary().is_some(),
+            Some(
+                cmux_protocol::Harness::Pi | cmux_protocol::Harness::OpenCode | cmux_protocol::Harness::Antigravity,
+            ) => self.reported_summary().is_some(),
             _ => false,
         }
     }
@@ -1443,6 +1630,93 @@ mod tests {
         assert_eq!((m.agent_name, m.agent_session_status, m.agent_pid), (None, None, None));
     }
 
+    /// What `mira claude-hook <event>` does to a pane's status, at `at`.
+    fn hook(m: &mut PaneMeta, event: &str, notification_type: Option<&str>, message: Option<&str>, at: u64) {
+        let status = crate::agents::hook_status(event, notification_type, message);
+        m.apply_hook_status(Some(event), status, message.map(String::from), at);
+    }
+
+    /// A Claude Code session file saying idle, written at `updated`.
+    fn idle_file(waiting_for: Option<&str>, updated: Option<u64>) -> crate::agents::ClaudeSession {
+        crate::agents::ClaudeSession {
+            pid: 42,
+            status: Some(cmux_protocol::AgentStatus::Idle),
+            waiting_for: waiting_for.map(String::from),
+            status_updated_ms: updated,
+            ..Default::default()
+        }
+    }
+
+    const REVIEW: &str = "Auto mode setup is ready for review";
+
+    #[test]
+    fn a_session_file_ends_a_wait_on_the_person_that_no_hook_ends() {
+        use cmux_protocol::AgentStatus;
+        // A Notification hook said it needs the person at 1000.
+        let asked = || {
+            let mut m = PaneMeta::default();
+            hook(&mut m, "notification", Some("elicitation_dialog"), Some(REVIEW), 1_000);
+            m
+        };
+
+        // Rewritten after it, waiting on nothing: the dialog was answered,
+        // and what the file says shows, from when it said so.
+        let mut m = asked();
+        assert_eq!(m.status(), Some(AgentStatus::NeedsYou));
+        assert!(m.apply_claude_session(Some(&idle_file(None, Some(2_000)))));
+        assert_eq!(m.status(), Some(AgentStatus::Idle));
+        assert_eq!((m.agent_message, m.agent_since_ms), (None, Some(2_000)));
+
+        // Still waiting on something: it needs the person yet.
+        let mut m = asked();
+        m.apply_claude_session(Some(&idle_file(Some("dialog open"), Some(2_000))));
+        assert_eq!(m.status(), Some(AgentStatus::NeedsYou));
+
+        // Written before the hook spoke: it says nothing about this wait.
+        let mut m = asked();
+        m.apply_claude_session(Some(&idle_file(None, Some(900))));
+        assert_eq!(m.status(), Some(AgentStatus::NeedsYou));
+
+        // An older Claude Code does not say when it wrote the file.
+        let mut m = asked();
+        m.apply_claude_session(Some(&idle_file(None, None)));
+        assert_eq!(m.status(), Some(AgentStatus::NeedsYou));
+        assert_eq!(m.agent_message.as_deref(), Some(REVIEW));
+
+        // A hook's other statuses are its own to change.
+        let mut m = PaneMeta::default();
+        hook(&mut m, "prompt-submit", None, None, 1_000);
+        m.apply_claude_session(Some(&idle_file(None, Some(2_000))));
+        assert_eq!(m.status(), Some(AgentStatus::Working));
+    }
+
+    /// The poller reads the session files, then applies them: a notice can
+    /// come in between. A second notice does not change the status, so it
+    /// leaves `agent_since_ms` at the first; measured from that, a file
+    /// read before the second ended it, and a message meant for the next
+    /// prompt went into it.
+    #[test]
+    fn a_session_file_read_before_a_second_notice_leaves_that_notice_standing() {
+        use cmux_protocol::{AgentStatus, Asking};
+        let bash = "Claude needs your permission to use Bash";
+        let mut m = PaneMeta::default();
+        hook(&mut m, "notification", Some("elicitation_dialog"), Some(REVIEW), 1_000);
+        // The first notice is answered; the poller reads the file it leaves...
+        let read = idle_file(None, Some(2_000));
+        // ...and a second notice comes before the poller applies it.
+        hook(&mut m, "notification", Some("permission_prompt"), Some(bash), 3_000);
+        let asking = Asking { tool: "Bash".into(), summary: "cargo test".into() };
+        m.agent_asking = Some(asking.clone());
+        m.apply_claude_session(Some(&read));
+        assert_eq!(m.status(), Some(AgentStatus::NeedsYou));
+        assert_eq!(m.agent_message.as_deref(), Some(bash));
+        assert_eq!(m.agent_asking, Some(asking));
+        // A file written after the second ends it.
+        assert!(m.apply_claude_session(Some(&idle_file(None, Some(4_000)))));
+        assert_eq!(m.status(), Some(AgentStatus::Idle));
+        assert_eq!((m.agent_message, m.agent_asking), (None, None));
+    }
+
     #[test]
     fn any_harness_seen_running_makes_an_agent() {
         use cmux_protocol::Harness;
@@ -1450,16 +1724,87 @@ mod tests {
         assert!(!m.observe_agent(None, true));
         assert!(!m.is_agent());
 
+        let before = std::time::SystemTime::now();
         assert!(m.observe_agent(Some(&running(Harness::Codex, "codex -m gpt-5-codex")), true));
         assert!(m.is_agent());
         assert_eq!(m.harness(), Some(Harness::Codex));
         assert_eq!(m.agent_model.as_deref(), Some("gpt-5-codex"));
-        // Seen again: nothing new.
+        // Typed by hand: it began by when it was first seen, what its
+        // rollout holds from before not its own.
+        let began = m.agent_began_at.expect("began");
+        assert!(began >= before);
+        // Seen again: nothing new, nor a later beginning.
         assert!(!m.observe_agent(Some(&running(Harness::Codex, "codex -m gpt-5-codex")), true));
+        assert_eq!(m.agent_began_at, Some(began));
         // Exited: forgotten.
         assert!(m.observe_agent(None, true));
         assert!(!m.is_agent());
-        assert_eq!(m.agent_model, None);
+        assert_eq!((m.agent_model.as_deref(), m.agent_began_at), (None, None));
+
+        // Started by Mirador some seconds before it is first seen: it began
+        // by its start, which its first turn, begun with its task, may
+        // have written before that sight.
+        let ago = std::time::Duration::from_secs(5);
+        m.agent_started_at = std::time::Instant::now().checked_sub(ago);
+        let before = std::time::SystemTime::now();
+        m.observe_agent(Some(&running(Harness::Codex, "codex")), true);
+        let began = m.agent_began_at.expect("began");
+        // Within a second of the start, either side: `began` is the system
+        // clock less an `Instant`'s elapsed time, and the two differ in
+        // resolution (a CI runner's clock is in µs), so it can land a hair
+        // after `before - ago`. A stamp from the first sight would be
+        // some five seconds later.
+        let start = before - ago;
+        let off = began.duration_since(start).or_else(|_| start.duration_since(began)).expect("ordered");
+        assert!(off < std::time::Duration::from_secs(1), "{began:?} vs {before:?}");
+    }
+
+    #[test]
+    fn a_codex_turn_makes_it_working_until_it_ends() {
+        use cmux_protocol::AgentStatus::{Idle, Working};
+        let mut m = PaneMeta::default();
+        m.observe_agent(Some(&running(cmux_protocol::Harness::Codex, "codex")), true);
+        assert_eq!(m.status(), None);
+
+        assert!(m.apply_codex_turn(true, 100));
+        assert_eq!((m.status(), m.agent_since_ms), (Some(Working), Some(100)));
+        // Told again (a start read twice): no change, the same since.
+        assert!(!m.apply_codex_turn(true, 200));
+        assert_eq!(m.agent_since_ms, Some(100));
+
+        assert!(m.apply_codex_turn(false, 300));
+        assert_eq!((m.status(), m.agent_since_ms), (Some(Idle), Some(300)));
+        // Its notify already said so: nothing new.
+        assert!(!m.apply_codex_turn(false, 400));
+        assert_eq!(m.agent_since_ms, Some(300));
+    }
+
+    #[test]
+    fn a_codex_s_screen_makes_it_working_until_its_input_box_shows_alone() {
+        use cmux_protocol::AgentStatus::{Idle, NeedsYou, Working};
+        let working = "• I'll look at it.\n\n• Working (2s • esc to interrupt)\n\n\n› Ask Codex to do anything\n";
+        let idle = "• Done.\n\n  Worked for 50s • 12:53\n\n\n› Ask Codex to do anything\n";
+        let menu = "  Update available!\n› 1. Update now\n  2. Skip\n";
+        let mut m = PaneMeta::default();
+
+        // Idle on screen, and nothing said yet: nothing to change.
+        assert!(!m.apply_codex_screen(idle, 100));
+        assert_eq!(m.status(), None);
+        assert!(m.apply_codex_screen(working, 200));
+        assert_eq!((m.status(), m.agent_since_ms), (Some(Working), Some(200)));
+        assert!(!m.apply_codex_screen(working, 300));
+        // A menu, or a screen still drawing, says nothing.
+        assert!(!m.apply_codex_screen(menu, 400));
+        assert!(!m.apply_codex_screen("", 400));
+        assert_eq!((m.status(), m.agent_since_ms), (Some(Working), Some(200)));
+        assert!(m.apply_codex_screen(idle, 500));
+        assert_eq!((m.status(), m.agent_since_ms), (Some(Idle), Some(500)));
+
+        // Waiting on a person is not undone by its screen.
+        m.agent_status = Some(NeedsYou);
+        assert!(!m.apply_codex_screen(working, 600));
+        assert!(!m.apply_codex_screen(idle, 600));
+        assert_eq!(m.status(), Some(NeedsYou));
     }
 
     #[test]
@@ -1559,11 +1904,83 @@ mod tests {
         assert_eq!(seen.harness(), Some(Harness::Codex));
     }
 
+    /// Claude exiting forgets its session, and everything that made the
+    /// pane its agent — only an exit, and only from the session the pane
+    /// has: a newer one's hook may have come first.
+    #[test]
+    fn an_ended_session_is_forgotten_only_if_claude_exited_from_the_panes() {
+        let agent = || PaneMeta {
+            agent_session: Some("claude-fg:s2".into()),
+            agent_config_dir: Some("/home/me/.claude-miro".into()),
+            agent_role: Some("reviewer".into()),
+            agent_settings: Some("/data/prompts/reviewer-1.settings.json".into()),
+            agent_status: Some(cmux_protocol::AgentStatus::Idle),
+            ..Default::default()
+        };
+        let mut m = agent();
+        assert!(m.end_session("claude-fg:s2", Some("prompt_input_exit")));
+        assert!(!m.is_agent());
+        assert_eq!(m.status(), None);
+        assert_eq!((m.agent_session, m.agent_config_dir, m.agent_role, m.agent_settings), (None, None, None, None));
+
+        // Going on in another session, or an older `mira` that does not
+        // say why: the record stays, role and all.
+        for reason in [Some("clear"), Some("resume"), None] {
+            let mut m = agent();
+            assert!(!m.end_session("claude-fg:s2", reason), "{reason:?}");
+            assert_eq!(m.agent_session.as_deref(), Some("claude-fg:s2"), "{reason:?}");
+            assert_eq!(m.agent_role.as_deref(), Some("reviewer"), "{reason:?}");
+        }
+
+        let mut m = agent();
+        assert!(!m.end_session("claude-fg:s1", Some("prompt_input_exit")), "an older session's end");
+        assert_eq!(m.agent_session.as_deref(), Some("claude-fg:s2"));
+        assert_eq!(m.agent_role.as_deref(), Some("reviewer"));
+
+        let mut shell = PaneMeta { cwd: Some("/tmp".into()), ..Default::default() };
+        assert!(!shell.end_session("claude-fg:s2", Some("prompt_input_exit")));
+        assert_eq!(shell.cwd.as_deref(), Some("/tmp"));
+    }
+
+    /// A Claude Code session's exit is known to be reported once its
+    /// `SessionStart` came here; another hook naming a new session carries
+    /// no such news, and the mark goes with the session it came with.
+    #[test]
+    fn a_claude_session_is_marked_as_reporting_its_exit_by_its_start() {
+        let mut m = PaneMeta::default();
+        m.take_claude_session("claude-fg:s1".into(), false);
+        assert!(!m.agent_ends_reported, "first heard of mid-session");
+        m.take_claude_session("claude-fg:s1".into(), true);
+        assert!(m.agent_ends_reported);
+        m.take_claude_session("claude-fg:s1".into(), false);
+        assert!(m.agent_ends_reported, "the same session's other hooks keep it");
+        m.take_claude_session("claude-fg:s2".into(), false);
+        assert_eq!((m.agent_session.as_deref(), m.agent_ends_reported), (Some("claude-fg:s2"), false));
+        m.take_claude_session("claude-fg:s3".into(), true);
+        assert_eq!((m.agent_session.as_deref(), m.agent_ends_reported), (Some("claude-fg:s3"), true));
+        m.clear_agent();
+        assert!(!m.agent_ends_reported);
+    }
+
+    /// A remote pane's config directory is a path on the remote: this
+    /// computer never repairs hooks there.
+    #[test]
+    fn only_a_local_panes_config_dir_is_repaired_here() {
+        let dir = std::env::temp_dir().join(".claude-miro").to_string_lossy().into_owned();
+        let local = PaneMeta { agent_config_dir: Some(dir.clone()), ..Default::default() };
+        assert_eq!(local.local_config_dir(), Some(dir.as_str()));
+        let remote = PaneMeta { remote_host: Some("devbox".into()), ..local.clone() };
+        assert_eq!(remote.local_config_dir(), None);
+        assert_eq!(remote.agent_config_dir.as_deref(), Some(dir.as_str()), "still recorded");
+        assert_eq!(PaneMeta::default().local_config_dir(), None);
+    }
+
     #[test]
     fn another_harness_replaces_the_claude_session() {
         use cmux_protocol::Harness;
         let mut m = PaneMeta {
             agent_session: Some("claude-fg:s1".into()),
+            agent_config_dir: Some("/home/me/.claude-miro".into()),
             agent_role: Some("reviewer".into()),
             agent_model: Some("opus".into()),
             agent_effort: Some("high".into()),
@@ -1574,6 +1991,7 @@ mod tests {
         assert_eq!(m.harness(), Some(Harness::OpenCode));
         // Nothing of the Claude agent is left to resume or show.
         assert_eq!(m.agent_session, None);
+        assert_eq!(m.agent_config_dir, None);
         assert_eq!(m.agent_role, None);
         assert_eq!(m.agent_model, None);
         assert_eq!(m.agent_effort, None);

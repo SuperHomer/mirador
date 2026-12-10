@@ -243,9 +243,9 @@ function ViewSwitch({
 
 /**
  * The mark each harness draws for itself, in the row's neutral color — so
- * no harness's colour competes with a status's: OpenCode's
- * and Pi's logos (from their favicons), Codex's `>_` prompt — it has no
- * logo of its own apart from OpenAI's. Claude Code keeps its spark; the
+ * no harness's colour competes with a status's: OpenCode's, Pi's and
+ * Antigravity's logos (from their favicons), Codex's `>_` prompt — it has
+ * no logo of its own apart from OpenAI's. Claude Code keeps its spark; the
  * rest share one.
  */
 function HarnessMark({ harness }: { harness: Harness }) {
@@ -281,6 +281,13 @@ function HarnessMark({ harness }: { harness: Harness }) {
           <path d="M420 280H280V140H0V0H420V280Z" />
           <path d="M560 560H420V280H560V560Z" />
           <path d="M140 560H0V140H140V280H280V420H140V560Z" />
+        </svg>
+      );
+    case "antigravity":
+      // Antigravity's arch, from its favicon.
+      return (
+        <svg viewBox="13 14 85 85" fill="currentColor">
+          <path d="M89.6992 93.695C94.3659 97.195 101.366 94.8617 94.9492 88.445C75.6992 69.7783 79.7825 18.445 55.8659 18.445C31.9492 18.445 36.0325 69.7783 16.7825 88.445C9.78251 95.445 17.3658 97.195 22.0325 93.695C40.1159 81.445 38.9492 59.8617 55.8659 59.8617C72.7825 59.8617 71.6159 81.445 89.6992 93.695Z" />
         </svg>
       );
     default:
@@ -336,7 +343,9 @@ const total = (t: TokenTotals) => t.input + t.cacheWrite + t.cacheRead + t.outpu
  */
 function UsageSection({ pane }: { pane: string | null }) {
   const [accounts, setAccounts] = useState<AccountUsage[] | null>(null);
-  const [open, setOpen] = useState<Harness[]>([]);
+  // Open rows by account: a harness and its config directory, since two
+  // Claude Code accounts are two rows.
+  const [open, setOpen] = useState<string[]>([]);
   const showGpus = useConfigStore((s) => s.config?.sidebarGpu ?? true);
   const [gpus, setGpus] = useState<Gpu[]>([]);
   const [openGpus, setOpenGpus] = useState<number[]>([]);
@@ -381,17 +390,19 @@ function UsageSection({ pane }: { pane: string | null }) {
   }, []);
   const shown = (accounts ?? []).filter((a) => a.inUse);
   if (shown.length === 0 && gpus.length === 0) return null;
-  const toggle = (h: Harness) =>
-    setOpen((o) => (o.includes(h) ? o.filter((x) => x !== h) : [...o, h]));
+  const toggle = (k: string) =>
+    setOpen((o) => (o.includes(k) ? o.filter((x) => x !== k) : [...o, k]));
+  const rowKey = (a: AccountUsage) => `${a.harness}:${a.configDir ?? ""}`;
   return (
     <div className="usage-section">
       <div className="usage-section-head">Usage</div>
       {shown.map((a) => (
         <UsageRow
-          key={a.harness}
+          key={rowKey(a)}
           account={a}
-          open={open.includes(a.harness)}
-          onToggle={() => toggle(a.harness)}
+          labelled={shown.filter((b) => b.harness === a.harness).length > 1}
+          open={open.includes(rowKey(a))}
+          onToggle={() => toggle(rowKey(a))}
           onOpenPane={() => void openUsage(pane, opensInTab("editor"))}
           onSetUpLimits={() =>
             void useClaudeStore
@@ -420,8 +431,9 @@ function UsageSection({ pane }: { pane: string | null }) {
   );
 }
 
-/** One GPU: its name and how busy it is, as an account shows its most
- *  used window. Opens to its memory and its biggest processes. */
+/** One GPU: its label and how busy it is, as an account shows its most
+ *  used window, with the model name in the tooltip. Opens to its memory
+ *  and its biggest processes. */
 function GpuRow({
   gpu,
   open,
@@ -435,15 +447,14 @@ function GpuRow({
 }) {
   // gpu::sidebar leaves out a GPU with no reading.
   const util = gpu.utilizationPercent ?? 0;
-  const name = gpu.name || `GPU ${gpu.index}`;
   return (
     <div className={`usage-row${open ? " open" : ""}`}>
       <button className="usage-row-line" onClick={onToggle} aria-expanded={open}>
         <span className="tab-harness" aria-hidden="true">
           <GpuMark />
         </span>
-        <span className="usage-row-name gpu" title={name}>
-          {name}
+        <span className="usage-row-name gpu" title={gpu.name || gpu.label}>
+          {gpu.label}
         </span>
         <span className={`agent-bar-meter usage-row-meter ${fullness(util)}`}>
           <span style={{ "--fill": `${Math.min(100, util)}%` } as React.CSSProperties} />
@@ -489,12 +500,15 @@ function memory(bytes: number): string {
  *  account with none its tokens in the last five hours. Opens to the rest. */
 function UsageRow({
   account: a,
+  labelled,
   open,
   onToggle,
   onOpenPane,
   onSetUpLimits,
 }: {
   account: AccountUsage;
+  /** Another account of its harness is shown too: its label says which. */
+  labelled: boolean;
   open: boolean;
   onToggle: () => void;
   onOpenPane: () => void;
@@ -509,7 +523,9 @@ function UsageRow({
         <span className="tab-harness" aria-hidden="true">
           <HarnessMark harness={a.harness} />
         </span>
-        <span className="usage-row-name">{HARNESS_LABEL[a.harness]}</span>
+        <span className="usage-row-name" title={labelled ? (a.configDir ?? undefined) : undefined}>
+          {labelled && a.label ? a.label : HARNESS_LABEL[a.harness]}
+        </span>
         {a.login === "none" ? (
           <span className="usage-row-value muted">not signed in</span>
         ) : worst ? (
@@ -707,7 +723,7 @@ function AgentRow({
     >
       <div className="agent-line">
         <span className="agent-mark">
-          <StatusMark status={status} small />
+          <StatusMark status={status} background={agent.background} small />
         </span>
         <span className={`agent-name${unread ? " has-unread" : ""}`}>
           {agentLabel(agent)}

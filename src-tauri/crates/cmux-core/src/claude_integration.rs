@@ -1,8 +1,9 @@
-//! The Claude Code integration: the hooks in `~/.claude/settings.json` that
-//! light up Mirador tabs, the `/mira-diff` and `mira` skills beside them,
-//! and putting `mira` on PATH. Both the CLI (`mira hooks setup`, `mira
-//! install`) and the app (its first-launch offer, and the repair when the
-//! app has moved) do this, so it lives here and reports what it did instead
+//! The Claude Code integration: the hooks in `~/.claude/settings.json`
+//! (and every other account's config directory) that light up Mirador
+//! tabs, the `/mira-diff` and `mira` skills beside them, and putting
+//! `mira` on PATH. Both the CLI (`mira hooks setup`, `mira install`) and
+//! the app (its first-launch offer, and the repair when the app has
+//! moved) do this, so it lives here and reports what it did instead
 //! of printing.
 //!
 //! Hooks call `mira` by its absolute path, so they work whether or not
@@ -20,7 +21,9 @@ use std::path::{Path, PathBuf};
 /// ended on an API error, which `Stop` does not report — without it a
 /// failed turn would read as working forever. The tool hooks fire on every
 /// tool call, so the app answers them without looking anything up unless
-/// some pane is waiting on the human.
+/// some pane is waiting on the human. `SessionEnd`: Claude exited, so its
+/// conversation is not resumed — what tells Windows, which lists no
+/// processes.
 const HOOK_EVENTS: &[(&str, &str)] = &[
     ("Notification", "notification"),
     ("Stop", "stop"),
@@ -29,6 +32,7 @@ const HOOK_EVENTS: &[(&str, &str)] = &[
     ("PostToolUse", "post-tool"),
     ("PostToolUseFailure", "post-tool"),
     ("StopFailure", "stop-failure"),
+    ("SessionEnd", "session-end"),
 ];
 
 /// `~/.claude`, where Claude Code keeps its settings and skills.
@@ -155,11 +159,61 @@ fn status_at(claude: &Path) -> Status {
 /// The `mira` the installed hooks call by path, when that still runs:
 /// adding the events a newer version wants keeps them calling the same one.
 pub fn installed_mira() -> Option<PathBuf> {
-    let settings = read_settings(&claude_dir()?.join("settings.json")).ok()?;
+    installed_mira_in(&claude_dir()?)
+}
+
+/// [`installed_mira`] for the Claude Code config directory `claude`.
+fn installed_mira_in(claude: &Path) -> Option<PathBuf> {
+    let settings = read_settings(&claude.join("settings.json")).ok()?;
     our_commands(&settings)
         .iter()
         .filter_map(|c| quoted_executable(c))
         .find(|exe| runnable(exe))
+}
+
+/// The `CLAUDE_CONFIG_DIR` a hook reported, kept only when absolute.
+/// Claude resolved a relative one against the directory it started in,
+/// which the pane may since have left, so typed again on a resume it would
+/// name another place; the resume goes without, as `shell::with_env` goes
+/// without a value it cannot type as itself.
+pub fn absolute_config_dir(dir: Option<String>) -> Option<String> {
+    dir.filter(|d| Path::new(d).is_absolute())
+}
+
+/// Whether a Claude Code session that starts under `config_dir` (its
+/// `CLAUDE_CONFIG_DIR`, None for `~/.claude`) read hooks this run had
+/// already brought up to date, `SessionEnd` included: `~/.claude`'s are
+/// repaired at launch, another directory's once it is in `repaired`.
+/// A directory first heard of at this start is repaired after Claude read
+/// its hooks, so this session's exit is not reported; the next one's is.
+/// A relative one, never kept ([`absolute_config_dir`]), is never repaired:
+/// pass the directory as reported, not as kept.
+pub fn hooks_were_ready(config_dir: Option<&str>, repaired: &std::collections::HashSet<String>) -> bool {
+    config_dir.is_none_or(|dir| repaired.contains(dir))
+}
+
+/// Brings Mirador's hooks in the Claude Code config directory `claude` —
+/// one a Claude ran under with `CLAUDE_CONFIG_DIR`, which reads its hooks
+/// from there — up to this version, as the app does `~/.claude`'s. Only
+/// hooks that are already ours: calling a `mira` that is gone, pointed at
+/// `mira` (this build's); installing fewer events, given the rest calling
+/// the one they call, else `mira`. Where none are ours it installs none:
+/// that is the person's decision. The hooks only; the skills are
+/// `~/.claude`'s. Refuses a directory that is not absolute or not there.
+/// What it did, a line per change: nothing when there was nothing to do.
+pub fn repair_hooks_in(claude: &Path, mira: Option<&Path>) -> Result<Vec<String>, String> {
+    if !claude.is_absolute() || !claude.is_dir() {
+        return Err(format!("not a Claude Code config directory: {}", claude.display()));
+    }
+    let mira = match status_at(claude).hooks {
+        HookState::Broken => mira.map(Path::to_path_buf),
+        HookState::Outdated => installed_mira_in(claude).or_else(|| mira.map(Path::to_path_buf)),
+        HookState::Missing | HookState::Installed => None,
+    };
+    match mira {
+        Some(mira) => hooks_at(&claude.join("settings.json"), Action::Repair, &mira),
+        None => Ok(Vec::new()),
+    }
 }
 
 fn read_settings(path: &Path) -> Result<serde_json::Value, String> {
@@ -180,28 +234,85 @@ pub enum Action {
     Repair,
 }
 
-/// Installs (or removes) the hooks and the skills under `~/.claude`, the
-/// hooks calling `mira` at `mira`. Returns what it did, a line per change.
-pub fn hooks(action: Action, mira: &Path) -> Result<Vec<String>, String> {
+/// Installs (or removes) the hooks and the skills in every Claude Code
+/// account's config directory ([`account_dirs`]), the hooks calling `mira`
+/// at `mira`, and in each of `seen` too, the config directories agents
+/// were seen running with. Returns what it did, a line per change.
+pub fn hooks(action: Action, mira: &Path, seen: &[PathBuf]) -> Result<Vec<String>, String> {
     let claude = claude_dir().ok_or("could not find your home directory")?;
-    hooks_in(&claude, action, mira)
+    let env = std::env::var("CLAUDE_CONFIG_DIR").ok();
+    let configured = crate::config::claude_accounts_in(&crate::config::load().0);
+    hooks_in_each(&account_dirs(&claude, env.as_deref(), &configured, seen), action, mira)
+}
+
+/// The config directories of every Claude Code account here, each once:
+/// `default` (`~/.claude`) first, always, since it is the one [`status`]
+/// and the app's offer read; then `env_dir`, `CLAUDE_CONFIG_DIR` as this
+/// process has it; then each of `configured`; then each of `seen`. Each
+/// has its own settings.json, so its own hooks and status line: without
+/// them an agent on that account lights nothing up, and its limits are
+/// never kept.
+pub fn account_dirs(
+    default: &Path,
+    env_dir: Option<&str>,
+    configured: &[crate::config::ClaudeAccount],
+    seen: &[PathBuf],
+) -> Vec<PathBuf> {
+    let env_dir = env_dir.and_then(|d| crate::config::expand_tilde(d.trim())).map(PathBuf::from);
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let all = std::iter::once(default.to_path_buf())
+        .chain(env_dir)
+        .chain(configured.iter().map(|a| PathBuf::from(&a.config_dir)))
+        .chain(seen.iter().cloned());
+    for dir in all {
+        if !dirs.iter().any(|d| crate::usage::same_dir(d, &dir)) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+/// [`hooks_in`] for each of `dirs`, the default first. Only the default's
+/// failing is an error, as only Claude Code's is in [`all_hooks`]: a
+/// broken settings.json in another account is no reason to leave the rest
+/// undone. Another account's directory that is not there yet is left
+/// alone rather than made, so a mistyped one creates nothing. With more
+/// than one, each line says which directory it was done in.
+fn hooks_in_each(dirs: &[PathBuf], action: Action, mira: &Path) -> Result<Vec<String>, String> {
+    let named = |dir: &Path, line: String| {
+        if dirs.len() > 1 { format!("{}: {line}", dir.display()) } else { line }
+    };
+    let mut done = Vec::new();
+    for (i, dir) in dirs.iter().enumerate() {
+        if i > 0 && !dir.is_dir() {
+            done.push(named(dir, "skipped, no such directory".into()));
+            continue;
+        }
+        match hooks_in(dir, action, mira) {
+            Ok(lines) => done.extend(lines.into_iter().map(|l| named(dir, l))),
+            Err(e) if i == 0 => return Err(e),
+            Err(e) => done.push(named(dir, e)),
+        }
+    }
+    Ok(done)
 }
 
 /// Every harness's hooks: Claude Code's, then Codex's notify, Pi's
-/// extension and OpenCode's plugin, each only where that harness is
-/// installed. What `mira hooks setup` and the app's Set up both do — the
+/// extension, OpenCode's plugin and Antigravity's hooks, each only where
+/// that harness is installed. What `mira hooks setup` and the app's Set up both do — the
 /// app once did Claude Code's alone, so a Pi set up from the app never
 /// reported its context (#277).
 ///
 /// Only Claude Code's failing is an error. Another's is a line of what was
 /// done, and the rest still go: a broken Codex config is no reason to
 /// leave Pi without its extension, nor to hide what was already done.
-pub fn all_hooks(action: Action, mira: &Path) -> Result<Vec<String>, String> {
-    let mut done = hooks(action, mira)?;
+pub fn all_hooks(action: Action, mira: &Path, seen: &[PathBuf]) -> Result<Vec<String>, String> {
+    let mut done = hooks(action, mira, seen)?;
     for (name, result) in [
         ("Codex", crate::codex_integration::notify(action, mira)),
         ("Pi", crate::pi_integration::extension_setup(action, mira)),
         ("OpenCode", crate::opencode_integration::plugin_setup(action, mira)),
+        ("Antigravity", crate::antigravity_integration::hooks_setup(action, mira)),
     ] {
         match result {
             Ok(lines) => done.extend(lines),
@@ -517,18 +628,13 @@ pub fn install_on_path(mira: &Path) -> Result<Vec<String>, String> {
     ])
 }
 
-#[cfg(windows)]
-pub fn install_on_path(mira: &Path) -> Result<Vec<String>, String> {
-    let dir = mira
-        .parent()
-        .ok_or("could not determine the install directory")?
-        .to_string_lossy()
-        .into_owned();
-
-    // Read/modify/write the *user* PATH through PowerShell: `setx` truncates
-    // at 1024 characters, which would quietly destroy a long PATH.
-    let script = format!(
-        "$dir = '{}'; \
+/// The PowerShell that adds `dir` to the *user* PATH, saying `already` or
+/// `added`. Read/modify/write through PowerShell: `setx` truncates at 1024
+/// characters, which would quietly destroy a long PATH.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn add_to_path_script(dir: &str) -> String {
+    format!(
+        "$dir = {}; \
          $path = [Environment]::GetEnvironmentVariable('Path', 'User'); \
          if ($null -eq $path) {{ $path = '' }} \
          if (($path -split ';') -contains $dir) {{ 'already' }} \
@@ -536,10 +642,19 @@ pub fn install_on_path(mira: &Path) -> Result<Vec<String>, String> {
            $new = if ($path.TrimEnd(';')) {{ $path.TrimEnd(';') + ';' + $dir }} else {{ $dir }}; \
            [Environment]::SetEnvironmentVariable('Path', $new, 'User'); 'added' \
          }}",
-        dir.replace('\'', "''")
-    );
+        crate::pty::shell::quote_for(crate::pty::shell::Kind::PowerShell, dir)
+    )
+}
+
+#[cfg(windows)]
+pub fn install_on_path(mira: &Path) -> Result<Vec<String>, String> {
+    let dir = mira
+        .parent()
+        .ok_or("could not determine the install directory")?
+        .to_string_lossy()
+        .into_owned();
     let output = crate::proc::command("powershell.exe")
-        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &script])
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &add_to_path_script(&dir)])
         .output()
         .map_err(|e| format!("could not update PATH: {e}"))?;
     if !output.status.success() {
@@ -587,6 +702,37 @@ pub fn should_offer(status: &Status, answered: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A session that starts in a config directory this run has not yet
+    /// repaired read hooks without `SessionEnd`: its exit is not taken as
+    /// reported. Once the directory is repaired, the next start's is.
+    #[test]
+    fn a_session_starting_before_its_directorys_hooks_are_repaired_is_not_marked() {
+        let dir = std::env::temp_dir().join(".claude-miro").to_string_lossy().into_owned();
+        let mut repaired = std::collections::HashSet::new();
+        let mut m = crate::state::PaneMeta::default();
+        m.take_claude_session("claude-fg:s1".into(), hooks_were_ready(Some(&dir), &repaired));
+        assert!(!m.agent_ends_reported);
+        repaired.insert(dir.clone());
+        m.take_claude_session("claude-fg:s2".into(), hooks_were_ready(Some(&dir), &repaired));
+        assert!(m.agent_ends_reported);
+        // `~/.claude`'s are repaired at launch.
+        assert!(hooks_were_ready(None, &Default::default()));
+    }
+
+    /// A relative `CLAUDE_CONFIG_DIR` was Claude's start directory's, which
+    /// a resume may not be in: not kept. Nor is its session taken to report
+    /// its exit, though kept as None it reads like the default directory:
+    /// its hooks are in a directory this app never repaired.
+    #[test]
+    fn a_relative_config_dir_is_not_kept_nor_its_session_marked() {
+        let absolute = std::env::temp_dir().join(".claude-miro").to_string_lossy().into_owned();
+        assert_eq!(absolute_config_dir(Some(absolute.clone())), Some(absolute));
+        assert_eq!(absolute_config_dir(None), None);
+        let relative = ".claude-miro".to_string();
+        assert_eq!(absolute_config_dir(Some(relative.clone())), None);
+        assert!(!hooks_were_ready(Some(&relative), &Default::default()));
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("mira-claude-{}-{name}", std::process::id()));
@@ -645,6 +791,15 @@ mod tests {
         assert_eq!(String::from_utf8(out.stdout).unwrap(), THEIR_LINE);
         assert_eq!(sh_unquote(&quoted).as_deref(), Some(THEIR_LINE));
         assert_eq!(sh_unquote("'a'b'"), None, "not one of ours");
+    }
+
+    /// The install directory reaches PowerShell as one string: a home
+    /// named with a curly quote (O’Brien) ended the old one there.
+    #[test]
+    fn the_install_directory_stays_one_string_in_the_path_script() {
+        let q = '\u{2019}';
+        let script = add_to_path_script(&format!(r"C:\Users\O{q}Brien\AppData\Local\Mirador"));
+        assert!(script.starts_with(&format!(r"$dir = 'C:\Users\O{q}{q}Brien\AppData\Local\Mirador'; ")), "{script}");
     }
 
     #[test]
@@ -887,6 +1042,86 @@ mod tests {
         assert!(!status_at(&nowhere).claude_present);
     }
 
+    /// Claude exiting is what keeps a restart from resuming its
+    /// conversation on Windows: an install from before it is short, and
+    /// setup adds it.
+    #[test]
+    fn an_install_without_the_session_end_hook_is_outdated() {
+        assert!(HOOK_EVENTS.contains(&("SessionEnd", "session-end")));
+        let claude = temp_dir("sessionend");
+        let path = claude.join("settings.json");
+        let mira = fake_mira(&claude);
+        install_before_session_end(&claude, &mira);
+        assert_eq!(status_at(&claude).hooks, HookState::Outdated);
+        hooks_at(&path, Action::Setup, &mira).unwrap();
+        assert_eq!(status_at(&claude).hooks, HookState::Installed);
+        assert_eq!(read(&path)["hooks"]["SessionEnd"][0]["hooks"][0]["command"], hook_command(&mira, "session-end"));
+    }
+
+    /// Mirador's hooks in `claude` as a version before `SessionEnd`
+    /// installed them, calling `mira`.
+    fn install_before_session_end(claude: &Path, mira: &Path) {
+        let path = claude.join("settings.json");
+        hooks_at(&path, Action::Setup, mira).unwrap();
+        let mut settings = read(&path);
+        settings["hooks"].as_object_mut().unwrap().remove("SessionEnd").unwrap();
+        std::fs::write(&path, settings.to_string()).unwrap();
+    }
+
+    /// A Claude run under `CLAUDE_CONFIG_DIR` reads its hooks from there:
+    /// ours there, from before `SessionEnd`, get it, still calling the
+    /// `mira` they call — and nothing is written anywhere else, the
+    /// default directory included.
+    #[test]
+    fn another_config_dirs_hooks_are_repaired_there_only() {
+        let default = temp_dir("repair-default");
+        let other = temp_dir("repair-other");
+        let this = fake_mira(&default);
+        let theirs = fake_mira(&other);
+        install_before_session_end(&default, &this);
+        install_before_session_end(&other, &theirs);
+        let untouched = std::fs::read(default.join("settings.json")).unwrap();
+
+        assert!(!repair_hooks_in(&other, Some(&this)).unwrap().is_empty());
+        assert_eq!(status_at(&other).hooks, HookState::Installed);
+        let hooks = &read(&other.join("settings.json"))["hooks"];
+        assert_eq!(hooks["SessionEnd"][0]["hooks"][0]["command"], hook_command(&theirs, "session-end"));
+        assert_eq!(hooks["Stop"][0]["hooks"][0]["command"], hook_command(&theirs, "stop"));
+        assert_eq!(std::fs::read(default.join("settings.json")).unwrap(), untouched);
+        assert_eq!(repair_hooks_in(&other, Some(&this)), Ok(Vec::new()), "up to date");
+
+        // The `mira` they call gone, the app moved: pointed at this one.
+        std::fs::remove_file(&theirs).unwrap();
+        assert_eq!(status_at(&other).hooks, HookState::Broken);
+        repair_hooks_in(&other, Some(&this)).unwrap();
+        let hooks = &read(&other.join("settings.json"))["hooks"];
+        assert_eq!(hooks["SessionEnd"][0]["hooks"][0]["command"], hook_command(&this, "session-end"));
+        assert_eq!(std::fs::read(default.join("settings.json")).unwrap(), untouched);
+    }
+
+    /// Hooks the person never set up there are not a repair's to install.
+    #[test]
+    fn a_config_dir_without_our_hooks_is_left_alone() {
+        let other = temp_dir("repair-missing");
+        let this = fake_mira(&other);
+        let path = other.join("settings.json");
+        std::fs::write(&path, r#"{"model":"opus"}"#).unwrap();
+        assert_eq!(repair_hooks_in(&other, Some(&this)), Ok(Vec::new()));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), r#"{"model":"opus"}"#);
+        let bare = temp_dir("repair-bare");
+        assert_eq!(repair_hooks_in(&bare, Some(&this)), Ok(Vec::new()));
+        assert!(!bare.join("settings.json").exists());
+    }
+
+    #[test]
+    fn a_relative_or_missing_config_dir_is_refused() {
+        let this = fake_mira(&temp_dir("repair-refused"));
+        assert!(repair_hooks_in(Path::new(".claude-miro"), Some(&this)).is_err());
+        let gone = std::env::temp_dir().join(format!("mira-claude-gone-{}", std::process::id()));
+        assert!(repair_hooks_in(&gone, Some(&this)).is_err());
+        assert!(!gone.exists());
+    }
+
     #[test]
     fn hooks_calling_mira_by_a_verbatim_path_are_broken_though_it_exists() {
         let claude = temp_dir("verbatim");
@@ -1004,6 +1239,59 @@ mod tests {
             assert!(skill_at(&skills, skill, Action::Remove).unwrap().is_empty());
             assert!(!skill_path(&skills, skill).exists());
         }
+    }
+
+    #[test]
+    fn setup_wraps_the_status_line_of_every_account() {
+        let root = temp_dir("accounts");
+        let mira = fake_mira(&root);
+        let (work, mine, missing) = (root.join("work"), root.join("mine"), root.join("typo"));
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&mine).unwrap();
+        with_line(&mine.join("settings.json"), serde_json::json!({ "type": "command", "command": "~/bin/mine" }));
+        let dirs = [work.clone(), mine.clone(), missing.clone()];
+        let done = hooks_in_each(&dirs, Action::Setup, &mira).unwrap();
+        assert!(done.contains(&format!("{}: installed statusLine", work.display())), "{done:?}");
+        assert!(done.contains(&format!("{}: wrapped statusLine", mine.display())), "{done:?}");
+        assert!(done.contains(&format!("{}: skipped, no such directory", missing.display())), "{done:?}");
+        for dir in [&work, &mine] {
+            assert!(status_line_installed(&dir.join("settings.json")), "{}", dir.display());
+            assert_eq!(status_at(dir).hooks, HookState::Installed);
+        }
+        assert!(!missing.exists(), "a directory not there is not made");
+
+        // Another account's broken settings are a line; the default's an error.
+        std::fs::write(mine.join("settings.json"), "{not json").unwrap();
+        let done = hooks_in_each(&dirs, Action::Remove, &mira).unwrap();
+        assert!(done.iter().any(|l| l.starts_with(&format!("{}: ", mine.display())) && l.contains("settings.json")), "{done:?}");
+        assert!(!status_line_installed(&work.join("settings.json")));
+        assert!(hooks_in_each(&[mine.clone(), work.clone()], Action::Setup, &mira).is_err());
+    }
+
+    #[test]
+    fn setup_covers_each_account_directory_once() {
+        let root = std::env::temp_dir().join("mira-setup-dirs");
+        let default = root.join(".claude");
+        let work = root.join("work");
+        let account = |dir: &Path| crate::config::ClaudeAccount { name: "".into(), config_dir: dir.display().to_string() };
+        let configured = [account(&work), account(&default), account(&root.join("work/"))];
+        assert_eq!(account_dirs(&default, None, &configured, &[]), [default.clone(), work.clone()]);
+        // CLAUDE_CONFIG_DIR, when set, comes after ~/.claude, still first.
+        let side = root.join("side");
+        let configured = [account(&work), account(&default)];
+        assert_eq!(
+            account_dirs(&default, Some(&side.display().to_string()), &configured, &[]),
+            [default.clone(), side.clone(), work.clone()]
+        );
+        let env = format!("{}/", work.display());
+        assert_eq!(account_dirs(&default, Some(&env), &configured, &[]), [default.clone(), PathBuf::from(&env)]);
+        // The directories agents run with, which the app's setup adds.
+        let seen = [side.clone(), root.join("seen")];
+        assert_eq!(
+            account_dirs(&default, None, &configured, &seen),
+            [default.clone(), work.clone(), side.clone(), root.join("seen")]
+        );
+        assert_eq!(account_dirs(&default, Some(""), &[], &[]), [default]);
     }
 
     #[test]

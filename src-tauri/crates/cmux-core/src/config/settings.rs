@@ -8,7 +8,7 @@ use std::path::Path;
 use cmux_protocol::{ChoiceOption, SettingKind, SettingRow};
 use serde_json::{json, Value};
 
-use super::zoom::{FONT_SIZE_MAX, FONT_SIZE_MIN};
+use super::zoom::{FONT_SIZE_MAX, FONT_SIZE_MIN, UI_SCALE_MAX, UI_SCALE_MIN};
 use super::{config_path, default_font_family, Computer, Config, FOCUS_RAIL_WIDTH, SIDEBAR_WIDTH, SIDEBAR_WIDTH_DEFAULT};
 use crate::pty::conpty;
 
@@ -95,7 +95,7 @@ fn conpty_view_options(mut options: Vec<ChoiceOption>, value: Option<&Value>, pa
 
 /// Every key of [`Config`], in the order the Settings pane shows them.
 pub fn settings() -> Vec<Setting> {
-    use SettingKind::{Bool, Number, ReadOnly, Text};
+    use SettingKind::{Bool, Number, ReadOnly, Slider, Text};
     let shell = if cfg!(windows) { "PowerShell 7, Windows PowerShell or cmd.exe" } else { "$SHELL" };
     vec![
         setting("themeSource", "Appearance", choice(&theme_sources()), "auto",
@@ -105,6 +105,8 @@ pub fn settings() -> Vec<Setting> {
         setting("fontFamily", "Appearance", Text, default_font_family(), "The terminal font, as a CSS font list."),
         setting("fontSize", "Appearance", Number { min: f64::from(FONT_SIZE_MIN), max: f64::from(FONT_SIZE_MAX) }, "13",
             "The terminal font size, in points. Zooming the terminals (View: Zoom Terminals In / Out, or Ctrl + wheel over one) sets it; resetting their zoom clears it."),
+        setting("uiScale", "Appearance", Slider { min: UI_SCALE_MIN, max: UI_SCALE_MAX, step: 0.05, low: "Small".into(), high: "Large".into() }, "1",
+            "The size of the whole window (sidebar, panes, terminals), as a browser's page zoom: 1 is the standard size. Zooming the terminals still works on top of it."),
         setting("colors", "Appearance", ReadOnly, "the theme's",
             "Colors that override the theme's: background, foreground, cursor, selection, palette."),
         setting("sidebarWidth", "Appearance", pixels(&SIDEBAR_WIDTH), &SIDEBAR_WIDTH_DEFAULT.to_string(),
@@ -120,14 +122,16 @@ pub fn settings() -> Vec<Setting> {
             "Where a new tab's first pane starts; splits inherit their pane's directory."),
         setting("persistSessions", "Terminal", Bool, "true",
             "Keep terminals running when Mirador quits, and reattach to them next launch. Applies to new panes."),
-        setting("conpty", "Terminal", choice(&["auto", "system"]), "auto",
-            "Windows only: the ConPTY panes run under. auto loads the first conpty.dll Windows finds, one on PATH included; system is Windows' own; or a folder with conpty.dll and OpenConsole.exe. Applies to new panes; with persistSessions off, after a restart."),
+        setting("conpty", "Terminal", choice(&["auto", "system"]), "system",
+            "Windows only: the ConPTY panes run under. system is Windows' own; auto loads the first conpty.dll Windows finds, one on PATH included, such as WezTerm's; or a folder with conpty.dll and OpenConsole.exe. Applies to new panes; with persistSessions off, after a restart."),
         setting("agentsPerTab", "Agents", SettingKind::Choice { options: vec![option(json!(4)), option(json!(6)), option(json!(9))] }, "4",
             "How many agents a page of the wall's Grid layout holds."),
         setting("focusRailPosition", "Agents", choice(&["right", "top", "bottom"]), "right",
             "Where Focus shows the wall's other agents and tools: a column on the right, tabs in the header of the one shown large, or a row of tabs under it."),
         setting("focusRailWidth", "Agents", pixels(&FOCUS_RAIL_WIDTH), "a third of the wall",
             "The width of Focus's column beside the agent shown large, in pixels. Dragging its edge sets it; a double-click on the edge clears it."),
+        setting("agentMessageColor", "Agents", Text, super::AGENT_MESSAGE_COLOR,
+            "The color of messages agents send each other with mira agent send, in an agent's pane: a CSS hex color (#8b5cf6), or none to leave them as the agent draws them."),
         setting("teamCostWarnUsd", "Agents", Number { min: f64::MIN_POSITIVE, max: f64::MAX }, "0.5",
             "What starting a team may cost, in US dollars, before its weight in the editor warns."),
         setting("agentClick", "Agents", choice(&["wall", "pane"]), "wall",
@@ -136,9 +140,15 @@ pub fn settings() -> Vec<Setting> {
             "Named ways to start a Claude Code agent, each with its own model and system prompt."),
         setting("computers", "Agents", ReadOnly, "none",
             "Computers agents can work on over SSH: a name, an ssh host and the directory there. Added, changed and removed in the Computers pane or with mira computer."),
+        setting("claudeAccounts", "Agents", ReadOnly, "none",
+            "Claude Code accounts whose usage always shows, each a name and its config directory (what CLAUDE_CONFIG_DIR names): [{ \"name\": \"Work\", \"configDir\": \"~/.claude-work\" }]. An account an agent runs on shows without one."),
         setting("editorOpensIn", "Panes", choice(&["tab", "split"]), "tab", "Where the roles, ways and teams editor opens."),
         setting("diffOpensIn", "Panes", choice(&["tab", "split"]), "split", "Where a diff opens."),
         setting("graphOpensIn", "Panes", choice(&["tab", "split"]), "split", "Where the commit graph opens."),
+        setting("markdownClick", "Panes", choice(&["reveal", "view"]), "reveal",
+            "What a click on a Markdown file a terminal prints does: reveal shows it in Finder or Explorer, view opens it in a Markdown pane."),
+        setting("markdownOpensIn", "Panes", choice(&["tab", "split"]), "split",
+            "Where a Markdown file clicked in a terminal opens, when markdownClick is view."),
         setting("externalEditor", "Panes", Text, crate::external_editor::DEFAULT,
             "The editor a pane's Open in Editor opens its directory in: a command on your PATH, with arguments if it needs them (subl -n). The directory goes last."),
         setting("keybindings", "Advanced", ReadOnly, "the built-in bindings",
@@ -160,7 +170,9 @@ fn accepts(setting: &Setting, value: &Value) -> bool {
         }
         SettingKind::Choice { options } => options.iter().any(|o| o.value == *value),
         SettingKind::Bool => value.is_boolean(),
-        SettingKind::Number { min, max } => value.as_f64().is_some_and(|n| n >= *min && n <= *max),
+        SettingKind::Number { min, max } | SettingKind::Slider { min, max, .. } => {
+            value.as_f64().is_some_and(|n| n >= *min && n <= *max)
+        }
         SettingKind::Text => value.is_string(),
         SettingKind::ReadOnly => true,
     };
@@ -197,6 +209,11 @@ fn settings_view_in(path: &Path, ghostty: &Path, wezterm_colors: Option<&Path>) 
     let obj = read_object(path)?;
     Ok(settings()
         .into_iter()
+        // Where a Markdown file opens means nothing while a click reveals
+        // it, so the pane shows that row only once the click views it. The
+        // view alone: the key is still accepted and written whatever
+        // markdownClick says, by the CLI as by the file.
+        .filter(|s| s.key != "markdownOpensIn" || obj.get("markdownClick") == Some(&json!("view")))
         .map(|s| {
             let value = obj.get(s.key).cloned();
             let kind = match s.kind.clone() {
@@ -214,6 +231,7 @@ fn settings_view_in(path: &Path, ghostty: &Path, wezterm_colors: Option<&Path>) 
                 set: obj.contains_key(s.key),
                 valid: value.as_ref().is_none_or(|v| accepts(&s, v)),
                 key: s.key.into(),
+                label: label(s.key),
                 group: s.group.into(),
                 kind,
                 default: s.default,
@@ -222,6 +240,37 @@ fn settings_view_in(path: &Path, ghostty: &Path, wezterm_colors: Option<&Path>) 
             }
         })
         .collect())
+}
+
+/// `key` as words a person reads: "fontSize" is "Font size".
+fn label(key: &str) -> String {
+    let mut words = String::new();
+    for c in key.chars() {
+        if c.is_uppercase() && !words.is_empty() {
+            words.push(' ');
+        }
+        words.extend(c.to_lowercase());
+    }
+    // An initialism stays one: "UI scale", not "Ui scale".
+    if let Some(rest) = words.strip_prefix("ui ") {
+        return format!("UI {rest}");
+    }
+    let mut chars = words.chars();
+    chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
+/// Whether `row` is one a search for `query` finds: every word of it is in
+/// the key, the label, the description or the group, whatever the case. A
+/// blank query finds every row. Words, not a fuzzy subsequence: a long
+/// description holds the letters of almost anything in order. The pane
+/// and the palette both find settings with it, so one found in one is
+/// found in the other.
+pub fn matches(row: &SettingRow, query: &str) -> bool {
+    let haystack = [&row.key, &row.label, &row.description, &row.group].map(|s| s.to_lowercase());
+    query.split_whitespace().all(|word| {
+        let word = word.to_lowercase();
+        haystack.iter().any(|field| field.contains(&word))
+    })
 }
 
 /// themeSource's options as the pane offers them, from the file and the
@@ -302,6 +351,50 @@ pub(super) fn set_config_value_in(path: &Path, key: &str, value: Option<Value>) 
         }
     }
     write_object(path, obj)
+}
+
+/// Sets `key` in mirador.json to what `text` reads as, or removes it when
+/// `text` is blank.
+pub fn set_config_text(key: &str, text: &str) -> Result<(), String> {
+    set_config_text_in(&config_path(), key, text)
+}
+
+/// Sets `key` in the file at `path` to the value `text` reads as for the
+/// key's kind, through [`set_config_value_in`], so a value out of range or
+/// not offered is refused as it refuses it. Blank text removes the key: the
+/// default is back. A number is read as one (a whole one as an integer,
+/// which a `u32` key reads), a bool as true or false, a choice as the
+/// option written as `text` (so "6" is agentsPerTab's number 6), and text
+/// as it is.
+pub(super) fn set_config_text_in(path: &Path, key: &str, text: &str) -> Result<(), String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return set_config_value_in(path, key, None);
+    }
+    let kind = settings().into_iter().find(|s| s.key == key).map(|s| s.kind);
+    let value = match kind {
+        Some(SettingKind::Number { .. } | SettingKind::Slider { .. }) => {
+            let number = trimmed
+                .parse::<i64>()
+                .map(Value::from)
+                .ok()
+                .or_else(|| trimmed.parse::<f64>().ok().and_then(serde_json::Number::from_f64).map(Value::Number));
+            number.ok_or_else(|| format!("{key} takes a number, not {trimmed}"))?
+        }
+        Some(SettingKind::Bool) => match trimmed {
+            "true" => Value::Bool(true),
+            "false" => Value::Bool(false),
+            _ => return Err(format!("{key} takes true or false, not {trimmed}")),
+        },
+        Some(SettingKind::Choice { options }) => options
+            .into_iter()
+            .map(|o| o.value)
+            .find(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string) == trimmed)
+            .unwrap_or_else(|| json!(trimmed)),
+        // Text as typed; an unknown or read-only key is refused below.
+        _ => json!(text),
+    };
+    set_config_value_in(path, key, Some(value))
 }
 
 fn write_object(path: &Path, obj: serde_json::Map<String, Value>) -> Result<(), String> {
@@ -725,9 +818,10 @@ mod tests {
     #[test]
     fn the_view_shows_what_the_file_sets_and_whether_it_is_valid() {
         let path = temp_config("view");
-        // No file: every setting, none set.
+        // No file: every setting but where a viewed Markdown file opens,
+        // none set.
         let rows = settings_view_in(&path, &no_ghostty(&path), Some(&wezterm_colors(&path))).unwrap();
-        assert_eq!(rows.len(), settings().len());
+        assert_eq!(rows.len(), settings().len() - 1);
         assert!(rows.iter().all(|r| r.value.is_none() && r.valid));
 
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -746,6 +840,50 @@ mod tests {
     }
 
     #[test]
+    fn ui_scale_is_a_slider_from_small_to_large_and_shows_a_value_out_of_it_invalid() {
+        let path = temp_config("slider");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{ "uiScale": 2 }"#).unwrap();
+        let rows = settings_view_in(&path, &no_ghostty(&path), Some(&wezterm_colors(&path))).unwrap();
+        let row = rows.iter().find(|r| r.key == "uiScale").unwrap();
+        assert_eq!(
+            row.kind,
+            SettingKind::Slider { min: 0.75, max: 1.5, step: 0.05, low: "Small".into(), high: "Large".into() }
+        );
+        assert_eq!((row.value.clone(), row.set, row.valid), (Some(json!(2)), true, false));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn where_a_markdown_file_opens_shows_only_once_a_click_views_it() {
+        let path = temp_config("markdown");
+        let shown = |path: &Path| {
+            let rows = settings_view_in(path, &no_ghostty(path), Some(&wezterm_colors(path))).unwrap();
+            assert!(rows.iter().any(|r| r.key == "markdownClick"));
+            rows.iter().any(|r| r.key == "markdownOpensIn")
+        };
+        assert!(!shown(&path), "no file: a click reveals");
+
+        // Written with markdownClick unset: accepted, and still not shown.
+        set_config_value_in(&path, "markdownOpensIn", Some(json!("tab"))).unwrap();
+        assert_eq!(read(&path), json!({ "markdownOpensIn": "tab" }));
+        assert!(!shown(&path));
+
+        set_config_value_in(&path, "markdownClick", Some(json!("reveal"))).unwrap();
+        assert!(!shown(&path));
+        set_config_value_in(&path, "markdownClick", Some(json!("view"))).unwrap();
+        assert!(shown(&path));
+        set_config_value_in(&path, "markdownClick", None).unwrap();
+        assert!(!shown(&path));
+
+        // Nor is a bad markdownClick a view.
+        set_config_value_in(&path, "markdownOpensIn", None).unwrap();
+        std::fs::write(&path, r#"{ "markdownClick": "View" }"#).unwrap();
+        assert!(!shown(&path));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
     fn a_key_set_to_null_is_set_invalid_and_removable() {
         let path = temp_config("null");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -758,6 +896,92 @@ mod tests {
 
         set_config_value_in(&path, "fontSize", None).unwrap();
         assert_eq!(read(&path), json!({ "zeta": 1 }));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn a_label_is_the_key_as_words() {
+        assert_eq!(label("fontSize"), "Font size");
+        assert_eq!(label("macOptionIsMeta"), "Mac option is meta");
+        assert_eq!(label("teamCostWarnUsd"), "Team cost warn usd");
+        assert_eq!(label("shell"), "Shell");
+        assert_eq!(label("uiScale"), "UI scale");
+    }
+
+    /// The keys a search finds, in the pane's order.
+    fn found(query: &str) -> Vec<String> {
+        let path = temp_config("search");
+        let rows = settings_view_in(&path, &no_ghostty(&path), Some(&wezterm_colors(&path))).unwrap();
+        rows.into_iter().filter(|r| matches(r, query)).map(|r| r.key).collect()
+    }
+
+    #[test]
+    fn a_search_finds_a_setting_by_key_label_description_or_group() {
+        assert_eq!(found("fontsize"), ["fontSize"], "the key, whatever the case");
+        assert_eq!(found("Font size"), ["fontSize"], "the label's words");
+        assert!(found("ConPTY").contains(&"conpty".to_string()), "a word of the description");
+        let agents = found("agents");
+        for s in settings().iter().filter(|s| s.group == "Agents") {
+            assert!(agents.contains(&s.key.to_string()), "the group finds {}", s.key);
+        }
+        assert_eq!(found("sidebar width"), ["sidebarWidth"], "every word, not any");
+        assert!(found("sidebar nothing-like-this").is_empty());
+        assert!(found("zzzz").is_empty());
+        // Every row the view shows: all but markdownOpensIn, with nothing set.
+        assert_eq!(found("").len(), settings().len() - 1, "a blank query finds every row");
+        assert_eq!(found("  \t ").len(), settings().len() - 1);
+    }
+
+    #[test]
+    fn a_search_finds_a_setting_of_every_kind() {
+        for (query, key) in [
+            ("rail position", "focusRailPosition"), // choice
+            ("option meta", "macOptionIsMeta"),     // bool
+            ("scrollback", "scrollback"),           // number
+            ("external editor", "externalEditor"),  // text
+            ("keybindings", "keybindings"),         // read-only
+        ] {
+            assert!(found(query).contains(&key.to_string()), "{query} finds {key}");
+        }
+    }
+
+    #[test]
+    fn typed_text_is_written_as_its_kind_or_refused_with_why() {
+        let path = temp_config("text");
+        for (key, text, written) in [
+            ("focusRailPosition", "top", json!("top")),
+            ("agentsPerTab", " 6 ", json!(6)), // a choice of numbers
+            ("persistSessions", "false", json!(false)),
+            ("fontSize", "14", json!(14)),
+            ("teamCostWarnUsd", "1.25", json!(1.25)),
+            ("uiScale", "1.25", json!(1.25)), // a slider, typed
+            ("externalEditor", "subl -n", json!("subl -n")),
+        ] {
+            set_config_text_in(&path, key, text).unwrap();
+            assert_eq!(read(&path)[key], written, "{key} = {text:?}");
+        }
+        let before = std::fs::read_to_string(&path).unwrap();
+        for (key, text, says) in [
+            ("focusRailPosition", "left", "focusRailPosition does not take \"left\""),
+            ("agentsPerTab", "5", "agentsPerTab does not take \"5\""),
+            ("persistSessions", "yes", "persistSessions takes true or false, not yes"),
+            ("fontSize", "abc", "fontSize takes a number, not abc"),
+            ("uiScale", "big", "uiScale takes a number, not big"),
+            ("uiScale", "2", "uiScale does not take 2"),
+            ("fontSize", "200", "fontSize does not take 200"),
+            ("scrollback", "1.5", "scrollback does not take 1.5"),
+            ("keybindings", "{}", "keybindings is edited in mirador.json itself"),
+            ("noSuchKey", "1", "mirador.json has no setting noSuchKey"),
+        ] {
+            assert_eq!(set_config_text_in(&path, key, text).unwrap_err(), says, "{key} = {text:?}");
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before, "a refused value changes nothing");
+
+        for key in ["focusRailPosition", "agentsPerTab", "persistSessions", "fontSize", "uiScale", "externalEditor"] {
+            set_config_text_in(&path, key, "  ").unwrap();
+            assert!(read(&path).get(key).is_none(), "blank text removes {key}");
+        }
+        assert_eq!(read(&path), json!({ "teamCostWarnUsd": 1.25 }));
         let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 

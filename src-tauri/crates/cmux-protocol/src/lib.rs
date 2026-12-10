@@ -362,8 +362,20 @@ pub struct StartWhere {
 #[serde(rename_all = "camelCase")]
 pub struct StartPlaces {
     pub here: Option<String>,
+    /// The person's `defaultCwd` folder, offered first on this computer,
+    /// when it is not `here`.
+    pub default_dir: Option<String>,
     pub computers: Vec<StartWhere>,
     pub pane_remote: Option<StartWhere>,
+    /// Why no remote can run this start, when none can: the places are
+    /// still listed, to be shown and not picked, so the person sees why
+    /// it runs here.
+    #[serde(default)]
+    pub unavailable: Option<String>,
+    /// Why mirador.json cannot be read, when it cannot: no computers are
+    /// listed then.
+    #[serde(default)]
+    pub config_problem: Option<String>,
 }
 
 /// Where the person chose that a start from the app runs. Never a host:
@@ -397,6 +409,9 @@ pub struct RemotePane {
 
 /// Automation socket request. One JSON object per line; `pane_id: None`
 /// targets the focused pane of the active tab.
+// One is read per socket line and handled at once, never stored in bulk,
+// so a large variant costs nothing worth boxing every hook's fields for.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
@@ -601,6 +616,10 @@ pub enum Request {
         /// Absent from older CLIs, which then only record the session.
         #[serde(default)]
         event: Option<String>,
+        /// Why a `session-start` came (Claude Code's `source`: "startup",
+        /// "resume", "clear", "compact"); absent from older CLIs.
+        #[serde(default)]
+        source: Option<String>,
         /// The session's transcript (`transcript_path` in the hook's
         /// payload): where its subagents' transcripts are found.
         #[serde(default)]
@@ -621,6 +640,26 @@ pub enum Request {
         context_tokens: Option<u64>,
         #[serde(default)]
         context_window: Option<u64>,
+        /// The `CLAUDE_CONFIG_DIR` the session runs under, when one is set:
+        /// its conversations are kept there, so a resume must set it again.
+        /// Absent for the default (`~/.claude`) and from older CLIs.
+        #[serde(default)]
+        config_dir: Option<String>,
+        /// A SessionEnd hook's `reason` ("prompt_input_exit", "clear", …):
+        /// only an exit forgets the session. Absent from older CLIs, whose
+        /// session ends then forget nothing.
+        #[serde(default)]
+        reason: Option<String>,
+        /// The user messages of the turn a stop ends, from a harness that
+        /// says (a Codex's notify `input-messages`): how a message handed
+        /// to it with `codex queue` is known to have run. Absent from
+        /// older CLIs.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        input_messages: Vec<String>,
+        /// The turn a stop ends, from a harness that names it (a Codex's
+        /// notify `turn-id`). Absent from older CLIs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
         /// The directory Claude Code started in, sent with its SessionStart
         /// on a startup or a resume (`agents::claude_launch_cwd`): the
         /// agent pane's own, which its shell, busy running Claude, never
@@ -719,6 +758,13 @@ pub enum Request {
         pane_id: Option<String>,
         #[serde(default)]
         force: bool,
+        /// Into the turn at work, rather than after it: a working Codex is
+        /// typed into at once (its steer), and a working Claude Code is
+        /// pressed its send-now key after the message, which it would
+        /// otherwise hold until its current step ends. Refused for any
+        /// other harness. Unlike `force`, it answers no permission prompt.
+        #[serde(default)]
+        now: bool,
         /// A card written by hand the message is for, by id or a prefix of
         /// one: it is logged on that card rather than on one of its own.
         #[serde(default)]
@@ -738,6 +784,15 @@ pub enum Request {
         pane_id: Option<String>,
         #[serde(default)]
         force: bool,
+    },
+    /// Types the messages `AgentSend` queued for `to` (found as it finds
+    /// it) now, past the person's draft and the agent's work, but not past
+    /// a question asked of the person; a working Claude Code is pressed
+    /// its send-now after each. Refused when none are queued.
+    AgentSendQueued {
+        to: String,
+        #[serde(default)]
+        pane_id: Option<String>,
     },
     /// Where a message `AgentSend` queued is, by the `queued.id` it answered with:
     /// `ahead` of it while still queued, `deliveredMs` once typed, neither
@@ -912,6 +967,19 @@ pub enum Request {
     /// Opens the team save `name` in a tab of its own, each member
     /// resuming its conversation.
     TeamResume { name: String },
+    /// Where a start from `pane_id` — of `role`, of the plain `harness`,
+    /// or of `team` — could run besides this computer, and why none can
+    /// when none can: what the app's palette asks *Where* from.
+    StartPlaces {
+        #[serde(default)]
+        pane_id: Option<String>,
+        #[serde(default)]
+        role: Option<String>,
+        #[serde(default)]
+        harness: Option<Harness>,
+        #[serde(default)]
+        team: Option<String>,
+    },
     /// What team `team` — the one `pane_id`'s directory sees — tells its
     /// members, in tokens, and the least that costs each turn.
     TeamCost {
@@ -1315,6 +1383,7 @@ pub enum Harness {
     Qwen,
     Crush,
     Droid,
+    Antigravity,
 }
 
 impl Harness {
@@ -1334,6 +1403,7 @@ impl Harness {
             Harness::Qwen => "Qwen Code",
             Harness::Crush => "Crush",
             Harness::Droid => "Droid",
+            Harness::Antigravity => "Antigravity",
         }
     }
 }
@@ -1389,9 +1459,9 @@ pub struct AgentInfo {
     /// The one place that rule lives (`PaneMeta::has_activity`).
     #[serde(default)]
     pub has_activity: bool,
-    /// A Pi or OpenCode agent on this computer with no activity because
-    /// the extension or plugin that reports it is not installed: what the
-    /// setup fixes, so the app offers it.
+    /// A Pi, OpenCode or Antigravity agent on this computer with no
+    /// activity because the extension, plugin or hooks that report it are
+    /// not installed: what the setup fixes, so the app offers it.
     #[serde(default)]
     pub integration_missing: bool,
     /// The session's name, as `claude agents` lists it: one given with
@@ -1415,6 +1485,11 @@ pub struct AgentInfo {
     /// from its transcript when it started waiting; absent otherwise.
     #[serde(default)]
     pub asking: Option<Asking>,
+    /// The shells a Claude Code agent left running in the background when
+    /// its turn ended and has not heard the end of; empty unless it is
+    /// idle.
+    #[serde(default)]
+    pub background: Vec<BackgroundTask>,
     /// What its own terminal title says it is on — the session's name or a
     /// task summary — when that adds to the role (`agents::title_topic`).
     #[serde(default)]
@@ -1431,6 +1506,15 @@ pub struct AgentInfo {
     /// or cleared.
     #[serde(default)]
     pub queued: u32,
+    /// The Claude Code account it runs on, as its usage row is labelled
+    /// (`AccountUsage::label`); None for another harness or a remote.
+    #[serde(default)]
+    pub account: Option<String>,
+    /// That account's config directory, its process's `CLAUDE_CONFIG_DIR`
+    /// or else the one its transcript is under; None on the default
+    /// account (the app's own `CLAUDE_CONFIG_DIR`, else `~/.claude`).
+    #[serde(default)]
+    pub claude_config_dir: Option<String>,
 }
 
 /// How far an agent is through the task list it keeps (`TaskCreate` /
@@ -1487,6 +1571,18 @@ pub struct TelegramBridge {
 pub struct Asking {
     pub tool: String,
     pub summary: String,
+}
+
+/// A shell an agent started in the background and has not yet heard the
+/// end of: Claude Code's id for it, what it runs in a line (its
+/// description, else its command), and when the call that started it was
+/// made.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundTask {
+    pub id: String,
+    pub summary: String,
+    pub started_ms: Option<u64>,
 }
 
 /// What one transcript adds up to: the model, the tokens, the tasks.
@@ -1689,6 +1785,10 @@ pub struct AgentRole {
     pub skills: Option<Vec<String>>,
     /// Permission rules, in Claude Code's own syntax (`Bash(git push *)`).
     pub tools: Option<ToolRules>,
+    /// Whether Mirador's default allow rules for `mira` apply (Claude
+    /// Code only); absent is yes. `false` leaves every `mira` behind
+    /// Claude Code's permission prompt.
+    pub mira: Option<bool>,
     /// Where it was defined. Set by whoever loads it, never read from it.
     #[serde(skip_deserializing)]
     pub source: RoleSource,
@@ -1700,6 +1800,10 @@ pub struct AgentRole {
     /// role you wrote — so this says what to fix.
     #[serde(skip_deserializing)]
     pub problem: Option<String>,
+    /// Why it can only run on this computer, when a remote cannot run it;
+    /// none when one can, or when it has a `problem`.
+    #[serde(skip_deserializing)]
+    pub remote: Option<String>,
 }
 
 /// A role's permission rules: what it may do without asking, and what it
@@ -1740,6 +1844,10 @@ pub struct AgentTeam {
     pub path: String,
     /// Why it cannot start, when it cannot.
     pub problem: Option<String>,
+    /// Why it can only run on this computer, when a remote cannot run one
+    /// of its members; none when one can, or when it has a `problem`.
+    #[serde(default)]
+    pub remote: Option<String>,
 }
 
 /// One line of a team's `members`: a role, how many of it, and what to
@@ -2173,6 +2281,8 @@ pub struct RoleGrant {
     pub profile: Option<String>,
     pub tools_allow: Vec<String>,
     pub tools_deny: Vec<String>,
+    /// `false` when it turns off Mirador's default `mira` rules.
+    pub mira: Option<bool>,
     pub mcp: Option<Vec<String>>,
     pub plugins: Option<Vec<String>>,
     pub skills: Option<Vec<String>>,
@@ -2466,6 +2576,11 @@ pub struct UiColors {
     pub tint_info: String,
     pub tint_warn: String,
     pub tint_error_row: String,
+    /// A find match's background in a terminal, and the current match's:
+    /// the background toward warn's yellow, as far as the text stays
+    /// readable on it.
+    pub find_match: String,
+    pub find_active_match: String,
     /// Ink on a needs-you fill: the needs-you mark, the board's Open.
     pub on_needs_you: String,
     /// Eight hues told apart from one another, for things that are only
@@ -2480,6 +2595,9 @@ pub struct UiColors {
 pub struct ResolvedConfig {
     pub font_family: String,
     pub font_size: f32,
+    /// The size of the whole host window, 1 being the standard size: the
+    /// host webview's zoom. Its CSS pixels are logical ones times this.
+    pub ui_scale: f64,
     pub scrollback: u32,
     pub mac_option_is_meta: bool,
     pub colors: ResolvedColors,
@@ -2497,6 +2615,10 @@ pub struct ResolvedConfig {
     pub editor_opens_in: OpensIn,
     pub diff_opens_in: OpensIn,
     pub graph_opens_in: OpensIn,
+    /// What a click on a Markdown file's path in a terminal does, and
+    /// where its Markdown pane opens when that is to view it.
+    pub markdown_click: MarkdownClick,
+    pub markdown_opens_in: OpensIn,
     /// The command that opens a pane's directory in the person's editor:
     /// mirador.json's `externalEditor`, else "code".
     pub external_editor: String,
@@ -2509,6 +2631,10 @@ pub struct ResolvedConfig {
     /// default, about a third of the wall.
     pub focus_rail_width: Option<u32>,
     pub focus_rail_position: RailPosition,
+    /// The color of messages agents send each other with `mira agent
+    /// send`, in the receiving agent's pane, as `#rrggbb`; `None` to leave
+    /// them as the agent draws them.
+    pub agent_message_color: Option<String>,
 }
 
 /// Where Focus shows the wall's agents and tools other than the one it
@@ -2542,6 +2668,17 @@ pub enum AgentClick {
     Pane,
 }
 
+/// What a click on a Markdown file's path a terminal prints does: reveal
+/// it in Finder or Explorer, as any other file, or open it in a Markdown
+/// pane, as `mira md` does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MarkdownClick {
+    #[default]
+    Reveal,
+    View,
+}
+
 /// What a mirador.json setting holds, and so how it can be edited.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -2550,6 +2687,10 @@ pub enum SettingKind {
     Choice { options: Vec<ChoiceOption> },
     Bool,
     Number { min: f64, max: f64 },
+    /// A number set by dragging, in steps of `step`, between the words
+    /// `low` and `high` at its two ends ("Small", "Large"): typed, it is
+    /// a Number.
+    Slider { min: f64, max: f64, step: f64, low: String, high: String },
     Text,
     /// Shown, but edited in the file: lists and maps a form cannot hold.
     ReadOnly,
@@ -2575,6 +2716,8 @@ pub struct ChoiceOption {
 pub struct SettingRow {
     /// The key in mirador.json ("fontSize").
     pub key: String,
+    /// The key as words, for a person to read and search ("Font size").
+    pub label: String,
     /// "Appearance", "Terminal", "Agents", "Panes" or "Advanced".
     pub group: String,
     pub kind: SettingKind,
@@ -2754,6 +2897,43 @@ pub struct FileTreePane {
     pub root: String,
 }
 
+/// A row of a terminal's buffer, as the page reads it: its text with the
+/// trailing blanks trimmed, whether xterm wrapped the row before onto it,
+/// and how many blank cells are left between its text and the right edge.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TerminalRow {
+    pub text: String,
+    pub wrapped: bool,
+    pub gap: usize,
+}
+
+/// A char of one of the rows sent: `col` counts chars of that row's text.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TerminalRowPos {
+    pub row: usize,
+    pub col: usize,
+}
+
+/// Part of a message an agent received through `mira agent send`, in one
+/// of the rows sent: chars `start..end` of row `row`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TerminalMessageSpan {
+    pub row: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// A path in a terminal's output that exists on this computer: the first
+/// and last char of it (`last` included, maybe on a later row), the word
+/// as printed with its rows joined, and the path it names.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TerminalPathLink {
+    pub start: TerminalRowPos,
+    pub last: TerminalRowPos,
+    pub text: String,
+    pub path: String,
+}
+
 /// The files under a directory: a repository's root, or the directory
 /// itself outside one. `truncated` when there were more than a tree shows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2916,6 +3096,16 @@ pub struct AccountUsage {
     /// The plan as the harness names it (`claude_max`, `plus`).
     pub plan: Option<String>,
     pub email: Option<String>,
+    /// What tells this account from another of the same harness: for
+    /// Claude Code, the name given it in `claudeAccounts`, else its
+    /// organization or email domain, else its directory's name — never
+    /// the whole email. None for a harness with one account.
+    #[serde(default)]
+    pub label: Option<String>,
+    /// The directory the account's files are in: Claude Code's config
+    /// directory (`CLAUDE_CONFIG_DIR`, else `~/.claude`).
+    #[serde(default)]
+    pub config_dir: Option<String>,
     /// What else the login says: "API key in env, declined".
     #[serde(default)]
     pub note: Option<String>,
@@ -2968,6 +3158,11 @@ pub struct GpuReport {
 pub struct Gpu {
     pub index: u32,
     pub name: String,
+    /// What the sidebar calls it: "GPU" when this computer has one, else
+    /// "GPU <index>", the tool's own 0-based index that `mira gpu` and
+    /// nvidia-smi show, so a row and its card match.
+    #[serde(default)]
+    pub label: String,
     pub utilization_percent: Option<f64>,
     pub memory_used_bytes: Option<u64>,
     /// None on Apple silicon: its memory is the system's, shared.
