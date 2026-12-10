@@ -2564,6 +2564,32 @@ mod tests {
         assert_eq!(remote.remote_cwd.as_deref(), Some("/srv/app"));
     }
 
+    /// A directory Claude reports on a remote reaches a shell there: a
+    /// split of its pane starts in it (`split_remote`, then the split's
+    /// `remote_dir`, then `ssh::shell_in`). It is the agent's to report,
+    /// so whatever it holds is one quoted word to `cd`, nothing expanded.
+    /// One that is not absolute there — `-` for `$OLDPWD`, `~` for the
+    /// home — never gets that far.
+    #[test]
+    fn a_directory_claude_reports_on_a_remote_reaches_its_shell_quoted() {
+        let mut agent = PaneMeta {
+            remote_host: Some("box".into()),
+            remote_command: Some("claude".into()),
+            remote_dir: Some("~/work".into()),
+            ..Default::default()
+        };
+        agent.observe_agent_cwd("/srv/it's $(touch x)");
+        let (host, dir) = agent.split_remote().unwrap();
+        assert_eq!((host.as_str(), dir.as_deref()), ("box", Some("/srv/it's $(touch x)")));
+        let start = crate::ssh::shell_in(&dir.unwrap());
+        assert!(start.ends_with(r#"; cd '/srv/it'\''s $(touch x)'; exec "$SHELL" -l"#), "{start}");
+
+        for not_absolute in ["-", "-rf", "~", "~/other"] {
+            agent.observe_agent_cwd(not_absolute);
+            assert_eq!(agent.split_remote().unwrap().1.as_deref(), Some("/srv/it's $(touch x)"), "{not_absolute}");
+        }
+    }
+
     #[test]
     fn an_agent_from_a_remote_pane_starts_in_its_directory_or_the_home() {
         assert_eq!(PaneMeta::default().start_remote(), None, "a local pane: no remote to offer");
