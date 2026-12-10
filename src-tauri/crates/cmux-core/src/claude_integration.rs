@@ -171,12 +171,23 @@ fn installed_mira_in(claude: &Path) -> Option<PathBuf> {
         .find(|exe| runnable(exe))
 }
 
+/// The `CLAUDE_CONFIG_DIR` a hook reported, kept only when absolute.
+/// Claude resolved a relative one against the directory it started in,
+/// which the pane may since have left, so typed again on a resume it would
+/// name another place; the resume goes without, as `shell::with_env` goes
+/// without a value it cannot type as itself.
+pub fn absolute_config_dir(dir: Option<String>) -> Option<String> {
+    dir.filter(|d| Path::new(d).is_absolute())
+}
+
 /// Whether a Claude Code session that starts under `config_dir` (its
 /// `CLAUDE_CONFIG_DIR`, None for `~/.claude`) read hooks this run had
 /// already brought up to date, `SessionEnd` included: `~/.claude`'s are
 /// repaired at launch, another directory's once it is in `repaired`.
 /// A directory first heard of at this start is repaired after Claude read
 /// its hooks, so this session's exit is not reported; the next one's is.
+/// A relative one, never kept ([`absolute_config_dir`]), is never repaired:
+/// pass the directory as reported, not as kept.
 pub fn hooks_were_ready(config_dir: Option<&str>, repaired: &std::collections::HashSet<String>) -> bool {
     config_dir.is_none_or(|dir| repaired.contains(dir))
 }
@@ -707,6 +718,20 @@ mod tests {
         assert!(m.agent_ends_reported);
         // `~/.claude`'s are repaired at launch.
         assert!(hooks_were_ready(None, &Default::default()));
+    }
+
+    /// A relative `CLAUDE_CONFIG_DIR` was Claude's start directory's, which
+    /// a resume may not be in: not kept. Nor is its session taken to report
+    /// its exit, though kept as None it reads like the default directory:
+    /// its hooks are in a directory this app never repaired.
+    #[test]
+    fn a_relative_config_dir_is_not_kept_nor_its_session_marked() {
+        let absolute = std::env::temp_dir().join(".claude-miro").to_string_lossy().into_owned();
+        assert_eq!(absolute_config_dir(Some(absolute.clone())), Some(absolute));
+        assert_eq!(absolute_config_dir(None), None);
+        let relative = ".claude-miro".to_string();
+        assert_eq!(absolute_config_dir(Some(relative.clone())), None);
+        assert!(!hooks_were_ready(Some(&relative), &Default::default()));
     }
 
     fn temp_dir(name: &str) -> PathBuf {

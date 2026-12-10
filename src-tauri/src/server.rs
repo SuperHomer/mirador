@@ -448,7 +448,8 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
             let status = status.filter(|_| !late);
             // A start marks its session's exit as reported only if the hooks
             // it read had `SessionEnd`: not those of a config directory first
-            // heard of now, which are repaired below, after Claude read them.
+            // heard of now, which are repaired below, after Claude read them,
+            // nor a relative one, never repaired: asked of the one reported.
             let marks = starts && cmux_core::claude_integration::hooks_were_ready(config_dir.as_deref(), &state.repaired_claude_dirs.lock().unwrap());
             let turn = {
                 let mut meta = state.meta.lock().unwrap();
@@ -466,9 +467,10 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
                 }
                 // Claude Code's, which every hook of its says, so none means
                 // the default directory: a record kept with another session's
-                // would resume this one where it is not.
+                // would resume this one where it is not. A relative one is
+                // not kept: it named a place from where Claude started.
                 if harness == cmux_protocol::Harness::Claude {
-                    entry.agent_config_dir = config_dir;
+                    entry.agent_config_dir = cmux_core::claude_integration::absolute_config_dir(config_dir);
                 }
                 // Only Claude Code's: the trail reads it as one of its own.
                 if let Some(path) = transcript_path
