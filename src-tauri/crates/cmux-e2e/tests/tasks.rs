@@ -103,6 +103,8 @@ fn tasks_are_logged_as_agents_work() {
         context_window: None,
         config_dir: None,
         reason: None,
+        input_messages: Vec::new(),
+        turn_id: None,
     });
     let board = mira(&sb, &planner, &["task", "list"]);
     assert_eq!(column_of(&board, "!ask may I run the tests").as_deref(), Some("Doing"), "{board}");

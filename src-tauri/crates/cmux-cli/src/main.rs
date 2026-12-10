@@ -1328,12 +1328,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 let Some(id) = queued.and_then(|q| q["id"].as_u64()) else {
                     return agent_wait(&to, &pane, started, timeout);
                 };
-                // Its turn is the one it starts once typed, not the one the
-                // person's own prompt starts meanwhile.
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
-                let delivered = wait_delivered(&to, id, deadline, timeout)?;
-                let left = deadline.saturating_duration_since(std::time::Instant::now()).as_secs();
-                return agent_wait(&to, &pane, delivered, left);
+                return wait_queued(&to, &pane, id, started, timeout);
             }
             AgentAction::SendQueued { name } => Request::AgentSendQueued { to: name, pane_id: own_pane() },
             AgentAction::Clear { name, pane, force } => Request::AgentClear {
@@ -2286,16 +2281,52 @@ fn now_ms() -> u64 {
 /// Polls `pane`'s agent until it has worked and stopped since `started`,
 /// then exits with what happened: 0 idle, 2 needs a person, 3 exited, 124
 /// timed out.
-/// Waits for a message `agent send` queued for `name` to be typed, and
-/// says when (ms since the epoch). Exits as `agent_wait` does: 3 when it
-/// was dropped with its pane's queue — the pane closed, or its agent
-/// gone — and 124, saying it is still queued, at `deadline`.
-fn wait_delivered(name: &str, id: u64, deadline: std::time::Instant, timeout: u64) -> Result<u64, String> {
+/// Waits for a message `agent send` queued for `name` (`pane`), sent at
+/// `sent_ms`, to be worked on, as long as `timeout` seconds in all. Typed,
+/// its turn is the one it starts, not one the person's own prompt starts
+/// meanwhile: once typed, as `agent_wait` from then. Handed to Codex, its
+/// turn is the one that carried it, which the app matches by turn and
+/// content: done when that turn ended, whatever other turns do
+/// (`handoff::handed_wait`). Which it is can be known only once the
+/// message's turn in the queue comes, so each look asks again. Exits as
+/// `agent_wait` does: 3 when the message was dropped — the pane closed, or
+/// its agent gone — and 124 at the timeout.
+fn wait_queued(name: &str, pane: &str, id: u64, sent_ms: u64, timeout: u64) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
     loop {
         let resp = send_request(Request::AgentQueued { message_id: id })?;
         let data = resp.data.unwrap_or_default();
+        if let Some(failed) = data["failed"].as_str() {
+            eprintln!("{name}: {failed}");
+            std::process::exit(1);
+        }
+        if data["handed"].as_bool() == Some(true) {
+            let (status, since) = agent_status(pane)?;
+            let end = cmux_core::handoff::handed_wait(
+                data["finishedMs"].is_u64(),
+                data["dropped"].as_bool() == Some(true),
+                status,
+                since,
+                sent_ms,
+            );
+            let (code, what) = match end {
+                Some(cmux_core::handoff::WaitEnd::Idle) => (0, "finished".to_string()),
+                Some(cmux_core::handoff::WaitEnd::NeedsYou) => (2, "is waiting on a person".to_string()),
+                Some(cmux_core::handoff::WaitEnd::Exited) => (3, "stopped: Codex exited before it finished the message".to_string()),
+                None if std::time::Instant::now() >= deadline => {
+                    (124, format!("still not done with the message after {timeout}s"))
+                }
+                None => {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    continue;
+                }
+            };
+            eprintln!("{name} {what}");
+            std::process::exit(code);
+        }
         if let Some(at) = data["deliveredMs"].as_u64() {
-            return Ok(at);
+            let left = deadline.saturating_duration_since(std::time::Instant::now()).as_secs();
+            return agent_wait(name, pane, at, left);
         }
         if data["ahead"].is_null() {
             eprintln!("{name} is gone: the message was dropped before it went in");
@@ -2307,6 +2338,15 @@ fn wait_delivered(name: &str, id: u64, deadline: std::time::Instant, timeout: u6
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
+}
+
+/// `pane`'s agent's status, and since when (ms since the epoch); none
+/// when it runs no agent.
+fn agent_status(pane: &str) -> Result<(Option<cmux_protocol::AgentStatus>, Option<u64>), String> {
+    let resp = send_request(Request::AgentList)?;
+    let agents = resp.data.as_ref().and_then(|d| d["agents"].as_array().cloned()).unwrap_or_default();
+    let me = agents.iter().find(|a| a["paneId"].as_str() == Some(pane));
+    Ok((me.and_then(|a| serde_json::from_value(a["status"].clone()).ok()), me.and_then(|a| a["sinceMs"].as_u64())))
 }
 
 fn agent_wait(name: &str, pane: &str, started: u64, timeout: u64) -> Result<(), String> {
@@ -3411,14 +3451,21 @@ fn own_job() -> Option<String> {
 /// a failure to read, parse or save is silent, and the user's command
 /// runs whatever happened. No socket, no network: one file write, to the
 /// snapshot of the account Claude Code runs on: the `CLAUDE_CONFIG_DIR` it
-/// runs us with, as its child.
+/// runs us with, as its child — and only when the session drawing is on
+/// the account that directory is signed in to now.
 fn claude_statusline(run: Option<&str>) -> ! {
     use std::io::Read;
     let mut input = Vec::new();
     let _ = std::io::stdin().read_to_end(&mut input);
     let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(std::path::PathBuf::from);
-    let snapshot = cmux_core::usage::claude_limits_path_for(config_dir.as_deref());
-    let _ = cmux_core::usage::save_claude_limits(&snapshot, &input, now_ms());
+    let dir = config_dir.as_deref();
+    let _ = cmux_core::usage::save_statusline_limits(
+        &cmux_core::usage::claude_limits_path_for(dir),
+        &cmux_core::usage::claude_json_for(dir),
+        &cmux_core::usage::claude_sessions_dir_for(dir),
+        &input,
+        now_ms(),
+    );
     std::process::exit(run.map_or(0, |command| run_statusline(command, &input)))
 }
 
@@ -3454,6 +3501,19 @@ fn claude_hook(event: &str) -> Result<(), String> {
     // record the ended session, from hearing of the rest.
     let goes_on = event == "session-end" && !cmux_core::agents::session_end_exits(payload["reason"].as_str());
 
+    if event == "session-start" {
+        // Which account the session runs on, for its status line: a file
+        // of its own, as `claude_statusline` finds it.
+        let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(std::path::PathBuf::from);
+        let dir = config_dir.as_deref();
+        let _ = cmux_core::usage::tie_started_session(
+            &cmux_core::usage::claude_json_for(dir),
+            &cmux_core::usage::claude_sessions_dir_for(dir),
+            input.as_bytes(),
+            now_ms(),
+        );
+    }
+
     if let Some(session_id) = payload["session_id"].as_str().filter(|_| !goes_on) {
         let _ = send_request(Request::AgentSession {
             pane_id: pane.clone(),
@@ -3473,6 +3533,8 @@ fn claude_hook(event: &str) -> Result<(), String> {
             // CLAUDE_JOB_DIR: a wrapper may have set it.
             config_dir: std::env::var("CLAUDE_CONFIG_DIR").ok().filter(|d| !d.is_empty()),
             reason: payload["reason"].as_str().map(String::from),
+            input_messages: Vec::new(),
+            turn_id: None,
         });
     }
 
@@ -3515,6 +3577,9 @@ fn claude_hook(event: &str) -> Result<(), String> {
 struct Report {
     /// A Codex's last reply.
     message: Option<String>,
+    /// The user messages of the turn a Codex's stop ends, and that turn.
+    input_messages: Vec<String>,
+    turn_id: Option<String>,
     model: Option<String>,
     context_tokens: Option<u64>,
     context_window: Option<u64>,
@@ -3531,7 +3596,7 @@ struct Report {
 /// and a `Notify` with no pane goes to the focused one, which would light
 /// the wrong tab for an agent in another terminal.
 fn agent_hook(harness: cmux_protocol::Harness, event: &str, session_id: Option<String>, report: Report) {
-    let Report { message, model, context_tokens, context_window } = report;
+    let Report { message, input_messages, turn_id, model, context_tokens, context_window } = report;
     let Some(pane) = own_pane() else { return };
     let (pane, tty) = (Some(pane), own_tty());
     let _ = send_request(Request::AgentSession {
@@ -3551,6 +3616,8 @@ fn agent_hook(harness: cmux_protocol::Harness, event: &str, session_id: Option<S
         // Claude Code's alone.
         config_dir: None,
         reason: None,
+        input_messages,
+        turn_id,
     });
     let body = match event {
         "stop" => "finished responding",
@@ -3610,7 +3677,11 @@ fn codex_notify(args: &[String]) {
     // The turn's last reply rides along as the message, for a Telegram
     // bridge to pass on: a stop's status ignores it.
     let message = cmux_core::codex_trail::notify_last_message(payload);
-    let report = Report { message, ..Report::default() };
+    // And what it ran on: a message handed over with `codex queue` is
+    // delivered by now, though no rollout of it is read (a remote Codex).
+    let input_messages = cmux_core::codex_trail::notify_input_messages(payload);
+    let turn_id = cmux_core::codex_trail::notify_turn(payload);
+    let report = Report { message, input_messages, turn_id, ..Report::default() };
     agent_hook(cmux_protocol::Harness::Codex, "stop", cmux_core::codex_trail::notify_thread(payload), report);
 }
 

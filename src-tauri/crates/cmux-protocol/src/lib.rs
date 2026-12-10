@@ -362,6 +362,9 @@ pub struct StartWhere {
 #[serde(rename_all = "camelCase")]
 pub struct StartPlaces {
     pub here: Option<String>,
+    /// The person's `defaultCwd` folder, offered first on this computer,
+    /// when it is not `here`.
+    pub default_dir: Option<String>,
     pub computers: Vec<StartWhere>,
     pub pane_remote: Option<StartWhere>,
     /// Why no remote can run this start, when none can: the places are
@@ -644,6 +647,16 @@ pub enum Request {
         /// session ends then forget nothing.
         #[serde(default)]
         reason: Option<String>,
+        /// The user messages of the turn a stop ends, from a harness that
+        /// says (a Codex's notify `input-messages`): how a message handed
+        /// to it with `codex queue` is known to have run. Absent from
+        /// older CLIs.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        input_messages: Vec<String>,
+        /// The turn a stop ends, from a harness that names it (a Codex's
+        /// notify `turn-id`). Absent from older CLIs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
     },
     /// Starts an agent in a new pane (a split of the calling pane, or a new
     /// tab): plain Claude Code, or a role's harness, model and prompt.

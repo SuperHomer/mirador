@@ -3,34 +3,50 @@
 //! it was saved as. An SSH pane's program cannot read this computer's
 //! files, so there the file goes to the remote first and the path typed is
 //! the remote's. Which one a pane gets is decided here, from the pane,
-//! never by the page.
+//! never by the page, and so is how it is quoted: for the shell the pane
+//! types into, since a name is anyone's to choose and must never run as
+//! code there (see [`shell::quote_path`]).
 
 use std::time::SystemTime;
 
 use cmux_core::paste;
+use cmux_core::pty::shell;
 
 use crate::AppState;
 
-/// The path to type into `pane` for a pasted image.
+/// The text to type into `pane` for a pasted image: its path, quoted.
 pub fn image(state: &AppState, pane: &str, bytes: &[u8]) -> Result<String, String> {
     match remote_host(state, pane)? {
         None => {
-            let path = paste::save(&paste::local_dir(), bytes, SystemTime::now())?;
-            Ok(path.to_string_lossy().into_owned())
+            // The name is Mirador's own and quotes anywhere, so a shell
+            // that cannot take the path refuses it for the directory:
+            // refused here, before anything is saved.
+            let dir = paste::local_dir();
+            shell::quote_path(&dir.to_string_lossy(), false)?;
+            let path = paste::save(&dir, bytes, SystemTime::now())?;
+            typed(&[path.to_string_lossy().into_owned()], false)
         }
         Some(host) => {
             let name = paste::image_name(paste::image_ext(bytes)?, SystemTime::now());
-            upload(&host, vec![(name, bytes.to_vec())]).map(|mut paths| paths.remove(0))
+            typed(&upload(&host, vec![(name, bytes.to_vec())])?, true)
         }
     }
 }
 
-/// The paths to type into `pane` for `files`, in their order. A local
-/// pane gets them as they are; an SSH pane, the copies made on its remote,
-/// all of them checked before any is sent.
-pub fn files(state: &AppState, pane: &str, files: Vec<String>) -> Result<Vec<String>, String> {
+/// Files sent to a pane: the paths they have where it runs, and the text
+/// that types them there.
+pub struct Sent {
+    pub paths: Vec<String>,
+    pub text: String,
+}
+
+/// What to type into `pane` for `files`, in their order. A local pane gets
+/// them as they are; an SSH pane, the copies made on its remote, all of
+/// them checked before any is sent.
+pub fn files(state: &AppState, pane: &str, files: Vec<String>) -> Result<Sent, String> {
     let Some(host) = remote_host(state, pane)? else {
-        return Ok(files);
+        let text = typed(&files, false)?;
+        return Ok(Sent { paths: files, text });
     };
     let mut uploads = Vec::new();
     for file in &files {
@@ -42,7 +58,18 @@ pub fn files(state: &AppState, pane: &str, files: Vec<String>) -> Result<Vec<Str
         let original = std::path::Path::new(file).file_name().and_then(|n| n.to_str()).unwrap_or("");
         uploads.push((paste::sent_file_name(original, SystemTime::now()), std::fs::read(file).map_err(|e| format!("{file}: {e}"))?));
     }
-    upload(&host, uploads)
+    let paths = upload(&host, uploads)?;
+    // A remote's shell is POSIX, which quotes anything: nothing is
+    // refused after the upload.
+    let text = typed(&paths, true)?;
+    Ok(Sent { paths, text })
+}
+
+/// `paths` quoted and joined as typed into a pane, with a space after, so
+/// what is typed next is a word of its own.
+fn typed(paths: &[String], remote: bool) -> Result<String, String> {
+    let quoted = paths.iter().map(|p| shell::quote_path(p, remote)).collect::<Result<Vec<_>, _>>()?;
+    Ok(quoted.join(" ") + " ")
 }
 
 /// The remote `pane` is on, if it is an SSH pane; refused when the app has

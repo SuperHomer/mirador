@@ -297,14 +297,13 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
         }
         Request::SendFile { pane_id, paths } => {
             let pane = pane_id.unwrap_or_else(|| focused_pane(&state));
-            let typed = crate::send_files::files(&state, &pane, paths)?;
+            let sent = crate::send_files::files(&state, &pane, paths)?;
             // Typing into the pane, as `SendInput` is.
             state.typed_at.lock().unwrap().insert(pane.clone(), std::time::Instant::now());
             // Typed by the pane's terminal, as a drop is: xterm brackets
             // the paste only when the program asked for that.
-            let text = typed.iter().map(|p| cmux_core::paste::quote_path(p)).collect::<Vec<_>>().join(" ") + " ";
-            app.emit("paste-into-pane", json!({ "paneId": pane, "text": text })).map_err(|e| e.to_string())?;
-            Ok(json!({ "paneId": pane, "paths": typed }))
+            app.emit("paste-into-pane", json!({ "paneId": pane, "text": sent.text })).map_err(|e| e.to_string())?;
+            Ok(json!({ "paneId": pane, "paths": sent.paths }))
         }
         Request::ReadScreen { pane_id, lines } => {
             let pane = pane_id.unwrap_or_else(|| focused_pane(&state));
@@ -353,6 +352,8 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
             context_window,
             config_dir,
             reason,
+            input_messages,
+            turn_id,
         } => {
             use cmux_core::agents::{hook_fits, hook_harness, hook_record};
             let harness = hook_harness(&agent).ok_or_else(|| format!("unknown agent `{agent}`"))?;
@@ -402,8 +403,49 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
                 }
                 return Ok(json!({ "paneId": pane }));
             }
+            // A Codex thread becomes the pane's record unless its Codex home
+            // is known to lack it: a turn's end is reported for threads
+            // Codex never saves too. That home is the pane's own CODEX_HOME,
+            // which a `.zshrc` can set where the app's is not; a remote
+            // pane's rollouts are on the remote, so there is nothing to
+            // look in. Walked without the meta lock held.
+            let record = match (record, session_id.as_deref()) {
+                (Some(record), Some(id)) if harness == cmux_protocol::Harness::Codex => {
+                    let (remote, pid) = state
+                        .meta
+                        .lock()
+                        .unwrap()
+                        .get(&pane)
+                        .map(|m| (m.remote_host.is_some(), m.agent_pid))
+                        .unwrap_or_default();
+                    let home = (!remote)
+                        .then(|| {
+                            pid.and_then(|pid| cmux_core::proc_env::process_env_var(pid, "CODEX_HOME"))
+                                .filter(|h| !h.is_empty())
+                                .map(std::path::PathBuf::from)
+                                .or_else(cmux_core::codex_integration::codex_dir)
+                        })
+                        .flatten();
+                    cmux_core::agents::records_session(harness, id, home.as_deref()).then_some(record)
+                }
+                (record, _) => record,
+            };
             let turn_ended = matches!(event.as_deref(), Some("stop" | "stop-failure"));
             let starts = event.as_deref() == Some("session-start");
+            // The messages handed to Codex that this stop's turn carried
+            // are finished, and delivered if the rollout did not say so
+            // first (`handoff::turn_ended`; with no inputs, from an older
+            // remote `mira`, the oldest ran).
+            if harness == cmux_protocol::Harness::Codex && turn_ended {
+                crate::handoff::turn_ended(app, &pane, turn_id.as_deref(), Some(&input_messages), crate::runs::now_ms());
+            }
+            // A Codex's notify can come after its rollout told the next
+            // turn's start, when a queued message ran at once: it is about
+            // the turn before, and must not make this one idle. A Codex
+            // with no rollout followed (remote, Windows) has only this.
+            let late = harness == cmux_protocol::Harness::Codex
+                && state.codex_tails.lock().unwrap().get(&pane).is_some_and(|t| !t.notify_is_current(turn_id.as_deref()));
+            let status = status.filter(|_| !late);
             let turn = {
                 let mut meta = state.meta.lock().unwrap();
                 if !hook_fits(harness, meta.get(&pane).and_then(|m| m.harness())) {
@@ -429,32 +471,16 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
                     entry.agent_transcript = Some(path);
                 }
                 entry.apply_agent_report(model, context_tokens, context_window);
-                // A turn's end is news even with the status unchanged: a
-                // Codex reports only that, Idle again each turn, and
-                // `agent wait` ends on a status newer than its start.
-                if let Some(status) = status {
-                    if entry.agent_status != Some(status) || turn_ended {
-                        entry.agent_status = Some(status);
-                        entry.agent_since_ms = Some(crate::runs::now_ms());
-                    }
-                    // A message describes what the agent is blocked on; once
-                    // it moves on, the message is stale.
-                    entry.agent_message = match status {
-                        cmux_protocol::AgentStatus::NeedsYou => message.clone(),
-                        _ => None,
-                    };
-                    if status != cmux_protocol::AgentStatus::NeedsYou {
-                        entry.agent_asking = None;
-                    }
-                    if status != cmux_protocol::AgentStatus::Idle {
-                        entry.agent_background.clear();
-                    }
-                }
+                entry.apply_hook_status(event.as_deref(), status, message.clone(), crate::runs::now_ms());
                 if event.as_deref().is_some_and(|e| cmux_core::agents::marks_session_start(e, source.as_deref())) {
                     entry.agent_session_started_ms = Some(crate::runs::now_ms());
                     entry.agent_background.clear();
                 }
+                // A Codex's turn end is recorded from its rollout
+                // (`intel::codex_turn_ends`), which may have made it
+                // Working: its notify's Idle would record the end twice.
                 cmux_core::tasks::status_event(&pane, before, entry.status())
+                    .filter(|_| harness != cmux_protocol::Harness::Codex)
             };
             // A permission prompt is about a tool call, which the transcript
             // has: read once, as the prompt comes, not on every poll, and
@@ -586,8 +612,15 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
             Ok(json!({ "paneId": pane, "pushed": pushed }))
         }
         Request::AgentQueued { message_id: id } => {
-            let (ahead, delivered) = crate::handoff::queued(&state, id);
-            Ok(json!({ "ahead": ahead, "deliveredMs": delivered }))
+            let q = crate::handoff::queued(&state, id);
+            Ok(json!({
+                "ahead": q.ahead,
+                "deliveredMs": q.delivered,
+                "handed": q.handed,
+                "finishedMs": q.finished,
+                "dropped": q.dropped,
+                "failed": q.failed,
+            }))
         }
         Request::AgentClear { name, pane_id, force } => {
             let pane = crate::handoff::clear(app, name.as_deref(), pane_id, force)?;

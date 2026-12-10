@@ -648,7 +648,8 @@ fn a_team_notifies_only_when_it_needs_the_person_or_has_stopped() {
     // A member that needs the person is heard.
     send(&lead, "dev", "please !ask before you push", false);
     sb.wait_for("the dev to need you", LONG, || sb.member("dev").filter(|m| m["status"] == "needsYou"));
-    assert_eq!(notices(&sb), (1, vec![dev.clone()]));
+    // Its notification is the hook's request after the status's.
+    sb.wait_for("the dev's notification", LONG, || (notices(&sb) == (1, vec![dev.clone()])).then_some(()));
 
     // Released, its turn is silent again.
     send(&lead, "dev", "yes, go ahead", true);

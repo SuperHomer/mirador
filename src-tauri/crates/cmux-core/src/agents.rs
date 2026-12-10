@@ -290,6 +290,12 @@ pub struct ClaudeSession {
     pub name: Option<String>,
     /// `busy` or `idle`, as Claude Code last wrote it.
     pub status: Option<AgentStatus>,
+    /// What it waits on the person for ("dialog open", "input needed", …),
+    /// while it does: Claude Code leaves it out once it stops waiting.
+    pub waiting_for: Option<String>,
+    /// When Claude Code last wrote `status` or `waiting_for`, in Unix
+    /// millis. An older Claude Code writes neither.
+    pub status_updated_ms: Option<u64>,
 }
 
 /// One session file. Not a documented format: every field is optional,
@@ -312,6 +318,8 @@ pub fn parse_claude_session(json: &str) -> Option<ClaudeSession> {
             Some("idle") => Some(AgentStatus::Idle),
             _ => None,
         },
+        waiting_for: text("waitingFor"),
+        status_updated_ms: v["statusUpdatedAt"].as_u64(),
     })
 }
 
@@ -991,6 +999,22 @@ pub fn hook_record(harness: Harness, id: &str, job: Option<&str>) -> Option<Stri
     }
 }
 
+/// Whether a hook's session `id` may become its pane's record. Any
+/// harness's may, and a Codex's too unless the Codex home it can be
+/// looked for in, `codex_home`, is known to lack it
+/// ([`crate::codex_trail::thread_gone`]): a `notify` also comes for
+/// threads Codex never saves, and a pane that recorded one came back
+/// typing a `codex resume` Codex answered with "No saved session found".
+/// A thread that may not leaves the pane's record as it was.
+///
+/// Only a known absence refuses. A home with no `sessions` may not be the
+/// one the pane's Codex uses, and `None` — no home here to look in, the
+/// pane's Codex running on a remote, whose rollouts are on the remote —
+/// tells nothing either: both record, as every thread did before.
+pub fn records_session(harness: Harness, id: &str, codex_home: Option<&std::path::Path>) -> bool {
+    harness != Harness::Codex || codex_home.is_none_or(|home| !crate::codex_trail::thread_gone(home, id))
+}
+
 /// Whether a hook of `harness` may write into a pane running `running`.
 /// Claude Code's may into any — its hooks are how a pane is known to run
 /// it. Any other's only into a pane known to run that harness: its record
@@ -1411,6 +1435,69 @@ mod tests {
         assert_eq!(harness("python3 -c print(1)"), None);
         assert_eq!(harness("node"), None);
         assert_eq!(harness("pip install aider"), None);
+    }
+
+    /// A Codex notify's thread becomes the pane's record unless the Codex
+    /// home it would be saved in has no rollout of it; a thread it never
+    /// saved leaves the record as it was (the socket replaces a record only
+    /// with one this allows). With no home to look in (a remote pane) or a
+    /// home with no `sessions`, nothing is known, and it is recorded. Other
+    /// harnesses' sessions are recorded as before, with nothing looked up.
+    #[test]
+    fn a_codex_thread_is_recorded_unless_known_unsaved() {
+        let root = std::env::temp_dir().join(format!("mira-records-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("codex");
+        let saved = "01a230aa-2cc5-7ce1-8596-f1d59df7d66c";
+        let resaved = "01a23111-0000-7000-8000-000000000001";
+        let unsaved = "01a2320b-55dc-7813-8ab9-8e9653bade75";
+        let day = home.join("sessions/2026/12/01");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(day.join(format!("rollout-2026-12-01T09-13-08-{saved}.jsonl")), "").unwrap();
+        std::fs::write(day.join(format!("rollout-2026-12-01T10-00-00-{resaved}_01a23122-0000-7000-8000-000000000002.jsonl")), "").unwrap();
+
+        assert!(records_session(Harness::Codex, saved, Some(&home)));
+        assert!(records_session(Harness::Codex, resaved, Some(&home)), "one of several rollouts of a thread");
+        assert!(!records_session(Harness::Codex, unsaved, Some(&home)));
+        assert!(records_session(Harness::Codex, unsaved, None), "on a remote: nothing to look in here");
+        let bare = root.join("bare");
+        std::fs::create_dir_all(&bare).unwrap();
+        assert!(records_session(Harness::Codex, unsaved, Some(&bare)), "no sessions: maybe not its home");
+
+        // What the pane keeps, as the socket applies it: an unsaved
+        // thread's report leaves the saved one; a saved one replaces it.
+        let mut record = Some(format!("codex:{saved}"));
+        for (id, expected) in [(unsaved, saved), (resaved, resaved)] {
+            let report = hook_record(Harness::Codex, id, None).filter(|_| records_session(Harness::Codex, id, Some(&home)));
+            if report.is_some() {
+                record = report;
+            }
+            assert_eq!(record, Some(format!("codex:{expected}")), "after {id}");
+        }
+
+        for harness in [Harness::Claude, Harness::Pi, Harness::OpenCode] {
+            assert!(records_session(harness, "abc-1", Some(&home)), "{harness:?}");
+            assert!(records_session(harness, "abc-1", None), "{harness:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A rollout Codex names after its thread and one of several rollouts
+    /// of it (`_<rollout>`), compressed or not, records the thread, never
+    /// the rollout's own id: `codex resume` takes the thread.
+    #[test]
+    fn a_rollout_records_its_thread_not_its_own_id() {
+        let thread = "01a230aa-2cc5-7ce1-8596-f1d59df7d66c";
+        let rollout = "01a2320b-55dc-7813-8ab9-8e9653bade75";
+        let day = std::env::temp_dir().join("sessions").join("2026").join("12").join("01");
+        for name in [
+            format!("rollout-2026-12-01T09-13-08-{thread}.jsonl"),
+            format!("rollout-2026-12-01T09-13-08-{thread}.jsonl.zst"),
+            format!("rollout-2026-12-01T09-13-08-{thread}_{rollout}.jsonl"),
+            format!("rollout-2026-12-01T09-13-08-{thread}_{rollout}.jsonl.zst"),
+        ] {
+            assert_eq!(codex_record(&day.join(&name)), Some(format!("codex:{thread}")), "{name}");
+        }
     }
 
     #[test]
@@ -2315,6 +2402,21 @@ mod tests {
         assert_eq!(parse_claude_session(r#"{"pid":1,"status":"thinking"}"#).unwrap().status, None);
         assert_eq!(parse_claude_session(r#"{"name":"no pid"}"#), None);
         assert_eq!(parse_claude_session("not json"), None);
+    }
+
+    #[test]
+    fn reads_what_a_session_waits_for_and_when_that_last_changed() {
+        let waiting = parse_claude_session(
+            r#"{"pid":36824,"status":"busy","waitingFor":"dialog open","statusUpdatedAt":1796044292000}"#,
+        )
+        .unwrap();
+        assert_eq!(waiting.waiting_for.as_deref(), Some("dialog open"));
+        assert_eq!(waiting.status_updated_ms, Some(1_796_044_292_000));
+        let done = parse_claude_session(r#"{"pid":36824,"status":"idle","statusUpdatedAt":1796044344002}"#).unwrap();
+        assert_eq!((done.waiting_for, done.status_updated_ms), (None, Some(1_796_044_344_002)));
+        // An older Claude Code writes neither.
+        let old = parse_claude_session(r#"{"pid":1,"status":"idle"}"#).unwrap();
+        assert_eq!((old.waiting_for, old.status_updated_ms), (None, None));
     }
 
     #[test]
