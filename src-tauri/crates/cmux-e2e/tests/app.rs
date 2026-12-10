@@ -327,6 +327,7 @@ fn a_codex_reports_its_turn_through_notify_and_keeps_the_persons_own() {
 fn a_codex_thread_is_recorded_from_the_codex_home_its_shell_sets() {
     e2e!();
     let mut sb = Sandbox::new("codexhome");
+    // No rollout held open: the thread is recorded only through the notify's gate.
     sb.set_env("E2E_CODEX_NO_ROLLOUT", "1");
     let theirs = sb.root.join("codex-home");
     std::fs::write(sb.home.join(".zshrc"), format!("export CODEX_HOME='{}'\n", theirs.display())).unwrap();
