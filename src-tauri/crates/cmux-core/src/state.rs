@@ -42,6 +42,16 @@ pub struct PaneMeta {
     /// hooks report it with `agent_session`: where that session is kept,
     /// so its resume sets it again. None for the default `~/.claude`.
     pub agent_config_dir: Option<String>,
+    /// True when `agent_session` is a Claude Code session whose exit is
+    /// taken to be reported: its `SessionStart` hook came to this app,
+    /// which sets up the `SessionEnd` hook. Not proof: a Claude that
+    /// outlived an update in its holder read its hooks before there was a
+    /// `SessionEnd`, and a `/clear`, `/compact` or `/resume` in it still
+    /// marks it — it then comes back by itself once, and runs under the
+    /// hook from then on. A session recorded before Mirador heard
+    /// `SessionEnd` may have exited long ago, unseen where no process
+    /// table shows it (Windows), so it is not resumed by itself there.
+    pub agent_ends_reported: bool,
     /// True once the poller has seen that session's process in the pane
     /// this run. When it then disappears the session was exited, and is
     /// forgotten so a restart does not bring back a conversation you left.
@@ -279,6 +289,7 @@ impl PaneMeta {
         self.agent_started_at = None;
         self.agent_session = None;
         self.agent_config_dir = None;
+        self.agent_ends_reported = false;
         self.agent_role = None;
         self.agent_settings = None;
         self.agent_prompt = None;
@@ -300,6 +311,21 @@ impl PaneMeta {
         self.agent_session_started_ms = None;
         self.agent_since_ms = None;
         self.agent_needs_you_ms = None;
+    }
+
+    /// Takes the session a Claude Code hook reported, `record` (as
+    /// `agents::session_record` writes it), with whether the hook was its
+    /// `SessionStart`. A session that starts is one whose end will be
+    /// reported ([`Self::agent_ends_reported`]); any other hook naming a
+    /// new session says nothing of it, and the mark belongs to the record
+    /// it came with.
+    pub fn take_claude_session(&mut self, record: String, starts: bool) {
+        if starts {
+            self.agent_ends_reported = true;
+        } else if self.agent_session.as_deref() != Some(record.as_str()) {
+            self.agent_ends_reported = false;
+        }
+        self.agent_session = Some(record);
     }
 
     /// Takes a SessionEnd hook's report that the session `record` (as
@@ -1820,6 +1846,26 @@ mod tests {
         let mut shell = PaneMeta { cwd: Some("/tmp".into()), ..Default::default() };
         assert!(!shell.end_session("claude-fg:s2", Some("prompt_input_exit")));
         assert_eq!(shell.cwd.as_deref(), Some("/tmp"));
+    }
+
+    /// A Claude Code session's exit is known to be reported once its
+    /// `SessionStart` came here; another hook naming a new session carries
+    /// no such news, and the mark goes with the session it came with.
+    #[test]
+    fn a_claude_session_is_marked_as_reporting_its_exit_by_its_start() {
+        let mut m = PaneMeta::default();
+        m.take_claude_session("claude-fg:s1".into(), false);
+        assert!(!m.agent_ends_reported, "first heard of mid-session");
+        m.take_claude_session("claude-fg:s1".into(), true);
+        assert!(m.agent_ends_reported);
+        m.take_claude_session("claude-fg:s1".into(), false);
+        assert!(m.agent_ends_reported, "the same session's other hooks keep it");
+        m.take_claude_session("claude-fg:s2".into(), false);
+        assert_eq!((m.agent_session.as_deref(), m.agent_ends_reported), (Some("claude-fg:s2"), false));
+        m.take_claude_session("claude-fg:s3".into(), true);
+        assert_eq!((m.agent_session.as_deref(), m.agent_ends_reported), (Some("claude-fg:s3"), true));
+        m.clear_agent();
+        assert!(!m.agent_ends_reported);
     }
 
     /// A remote pane's config directory is a path on the remote: this

@@ -119,7 +119,10 @@ and `/exit` leaves you at a prompt, on every platform. A session you exited
 before quitting is forgotten, so it does not come back: its `SessionEnd`
 hook says so. A Claude Code started with `CLAUDE_CONFIG_DIR` resumes with
 it set again, for that command only. On Windows, which cannot see a Codex,
-Pi or OpenCode exit, their panes wait for a keypress instead.
+Pi or OpenCode exit, their panes wait for a keypress instead — and so does
+a Claude Code session that started before Mirador heard its `SessionEnd`
+(saved by an older version), which may have ended unseen; once resumed,
+it starts under the hook and comes back by itself after that.
 
 **Codex, Pi, OpenCode and Antigravity.** Setup also wires each of these that is
 installed — its directory exists; none is created — so a turn's end

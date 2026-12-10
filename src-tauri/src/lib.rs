@@ -210,9 +210,10 @@ pub fn run() {
     // offering to run it again. The one exception
     // to restored panes waiting for a keypress: resuming a conversation
     // runs nothing until you type into it. A Claude Code's on every
-    // platform, since its `SessionEnd` hook says when it exits; a Codex's,
-    // Pi's, OpenCode's or Antigravity's not on Windows, which cannot see
-    // one exit and so would resume closed conversations forever — see
+    // platform once its `SessionEnd` hook is known to say when it exits
+    // (`agent_ends_reported`); one recorded before, a Codex's, Pi's,
+    // OpenCode's or Antigravity's not on Windows, which cannot see one exit
+    // and so would resume closed conversations forever — see
     // `cmux_core::agents::AUTO_RESUME`.
     // A role's pane resumes on the role's model and effort — looked up
     // where the pane works, never taken from the session file, which only
@@ -333,6 +334,7 @@ pub fn run() {
                 launch: launch.as_deref(),
             },
             gone_notice.as_deref(),
+            m.agent_ends_reported,
             cmux_core::agents::AUTO_RESUME,
         );
         m.command = restored.command;

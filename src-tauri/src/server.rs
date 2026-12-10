@@ -453,8 +453,12 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
                 }
                 let entry = meta.entry(pane.clone()).or_default();
                 let before = entry.status();
-                if record.is_some() {
-                    entry.agent_session = record;
+                if let Some(record) = record {
+                    if harness == cmux_protocol::Harness::Claude {
+                        entry.take_claude_session(record, starts);
+                    } else {
+                        entry.agent_session = Some(record);
+                    }
                 }
                 // Claude Code's, which every hook of its says, so none means
                 // the default directory: a record kept with another session's

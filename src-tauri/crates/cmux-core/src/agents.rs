@@ -1112,8 +1112,10 @@ pub fn legacy_resume_command(agent_session: &str) -> Option<String> {
 /// bring back on every launch a conversation you closed long ago. Windows
 /// lists no processes here, so those panes wait for a keypress as they
 /// always did.
-/// A Claude Code pane resumes by itself everywhere: its `SessionEnd` hook
-/// says when it exits.
+/// A Claude Code pane resumes by itself everywhere once its session's
+/// `SessionEnd` hook is known to report it exiting
+/// (`PaneMeta::agent_ends_reported`); one recorded before that waits for a
+/// keypress on Windows too, as it always did.
 pub const AUTO_RESUME: bool = cfg!(unix);
 
 /// How a pane comes back from the session file.
@@ -1166,7 +1168,8 @@ pub fn claude_job_gone(transcript: Option<&std::path::Path>, job: &str) -> bool 
 /// [`restore_command`]), what to say first when the harness has lost the
 /// conversation of a `codex:`, `antigravity:`, `claude-fg:` or `claude-bg:` record (None
 /// while it keeps it, or cannot tell; [`conversation_gone`] as the pane's
-/// shell says it), and [`AUTO_RESUME`] (parameters so neither the real
+/// shell says it), whether a Claude Code session's exit gets reported
+/// (`PaneMeta::agent_ends_reported`), and [`AUTO_RESUME`] (parameters so neither the real
 /// config directories nor the platform decide what tests see).
 pub fn restore_pane(
     command: Option<&str>,
@@ -1174,6 +1177,7 @@ pub fn restore_pane(
     agent_session: Option<&str>,
     flags: ResumeFlags,
     gone_notice: Option<&str>,
+    ends_reported: bool,
     auto_resume: bool,
 ) -> Restored {
     // A resume this app put there, saved back as a command pane — by an
@@ -1207,9 +1211,10 @@ pub fn restore_pane(
         _ => resume,
     });
     if let Some(input) = input {
-        // A Claude Code's hooks report it exiting, on every platform;
-        // another harness's exit only the process table shows.
-        if auto_resume || session_harness(session) == Harness::Claude {
+        // A Claude Code's hooks report it exiting, on every platform, once
+        // it started under them; another harness's exit only the process
+        // table shows.
+        if auto_resume || (ends_reported && session_harness(session) == Harness::Claude) {
             Restored { command: None, startup_input: Some(input) }
         } else {
             Restored { command: Some(input), startup_input: None }
@@ -1575,29 +1580,56 @@ mod tests {
         }
     }
 
-    /// Typed into the shell on every platform: its `SessionEnd` hook says
-    /// when it exits, so an exited one is not brought back, and exiting a
-    /// resumed one leaves a prompt.
+    /// Typed into the shell on every platform once its `SessionEnd` hook
+    /// is known to report it exiting, so an exited one is not brought back,
+    /// and exiting a resumed one leaves a prompt.
     #[test]
-    fn restores_claude_panes_typed_on_every_platform() {
+    fn restores_a_claude_pane_whose_exit_is_reported_typed_on_every_platform() {
         let typed = |s: &str| Restored { command: None, startup_input: Some(s.into()) };
         for auto in [true, false] {
-            assert_eq!(restore_pane(None, false, Some("claude-fg:a1"), ResumeFlags::default(), None, auto), typed("claude --resume a1"));
-            assert_eq!(restore_pane(None, false, Some("claude-bg:j9"), ResumeFlags::default(), None, auto), typed("claude attach j9"));
+            assert_eq!(restore_pane(None, false, Some("claude-fg:a1"), ResumeFlags::default(), None, true, auto), typed("claude --resume a1"));
+            assert_eq!(restore_pane(None, false, Some("claude-bg:j9"), ResumeFlags::default(), None, true, auto), typed("claude attach j9"));
             // What an older Windows version saved back as a command pane is
             // derived again, typed now; once the session is gone the pane is
             // a plain shell.
             assert_eq!(
-                restore_pane(Some("claude --resume a1"), false, Some("claude-fg:a1"), ResumeFlags::default(), None, auto),
+                restore_pane(Some("claude --resume a1"), false, Some("claude-fg:a1"), ResumeFlags::default(), None, true, auto),
                 typed("claude --resume a1")
             );
             assert_eq!(
-                restore_pane(Some("claude attach j9"), false, Some("claude-bg:j9"), ResumeFlags::default(), None, auto),
+                restore_pane(Some("claude attach j9"), false, Some("claude-bg:j9"), ResumeFlags::default(), None, true, auto),
                 typed("claude attach j9")
             );
-            assert_eq!(restore_pane(Some("claude attach j9"), false, None, ResumeFlags::default(), None, auto), Restored::default());
-            assert_eq!(restore_pane(Some("claude --resume a1"), false, None, ResumeFlags::default(), None, auto), Restored::default());
+            assert_eq!(restore_pane(Some("claude attach j9"), false, None, ResumeFlags::default(), None, true, auto), Restored::default());
+            assert_eq!(restore_pane(Some("claude --resume a1"), false, None, ResumeFlags::default(), None, true, auto), Restored::default());
         }
+    }
+
+    /// A Claude Code session recorded before its exit was reported may have
+    /// ended long ago: typed in only where the process table shows its
+    /// exit (unix), idle on Windows, where a keypress resumes it.
+    #[test]
+    fn restores_a_claude_pane_whose_exit_is_not_reported_by_platform() {
+        let typed = |s: &str| Restored { command: None, startup_input: Some(s.into()) };
+        let idle = |s: &str| Restored { command: Some(s.into()), startup_input: None };
+
+        assert_eq!(restore_pane(None, false, Some("claude-fg:a1"), ResumeFlags::default(), None, false, true), typed("claude --resume a1"));
+        assert_eq!(restore_pane(None, false, Some("claude-bg:j9"), ResumeFlags::default(), None, false, true), typed("claude attach j9"));
+        assert_eq!(restore_pane(None, false, Some("claude-fg:a1"), ResumeFlags::default(), None, false, false), idle("claude --resume a1"));
+        assert_eq!(restore_pane(None, false, Some("claude-bg:j9"), ResumeFlags::default(), None, false, false), idle("claude attach j9"));
+        // The command Windows saved back is derived again, not kept: once the
+        // session is gone the pane is a plain shell.
+        assert_eq!(
+            restore_pane(Some("claude attach j9"), false, Some("claude-bg:j9"), ResumeFlags::default(), None, false, false),
+            idle("claude attach j9")
+        );
+        assert_eq!(restore_pane(Some("claude attach j9"), false, None, ResumeFlags::default(), None, false, false), Restored::default());
+        assert_eq!(restore_pane(Some("claude --resume a1"), false, None, ResumeFlags::default(), None, false, true), Restored::default());
+        // The mark is Claude Code's alone: a Codex on Windows still waits.
+        assert_eq!(
+            restore_pane(None, false, Some("codex:t1"), ResumeFlags::default(), None, true, false),
+            idle("codex resume t1")
+        );
     }
 
     #[test]
@@ -1605,19 +1637,19 @@ mod tests {
         // Legacy records are offered on a keypress on every platform.
         for auto in [true, false] {
             assert_eq!(
-                restore_pane(Some("claude --resume old"), false, Some("claude:old"), ResumeFlags::default(), None, auto),
+                restore_pane(Some("claude --resume old"), false, Some("claude:old"), ResumeFlags::default(), None, false, auto),
                 Restored { command: Some("claude --resume old".into()), startup_input: None }
             );
         }
         // A real command pane and an SSH pane keep what they had.
         assert_eq!(
-            restore_pane(Some("npm test"), false, Some("claude-fg:a1"), ResumeFlags::default(), None, true),
+            restore_pane(Some("npm test"), false, Some("claude-fg:a1"), ResumeFlags::default(), None, false, true),
             Restored { command: Some("npm test".into()), startup_input: None }
         );
-        assert_eq!(restore_pane(None, true, Some("claude-fg:a1"), ResumeFlags::default(), None, true), Restored::default());
+        assert_eq!(restore_pane(None, true, Some("claude-fg:a1"), ResumeFlags::default(), None, false, true), Restored::default());
         // A plain shell, and a record that is not ours.
-        assert_eq!(restore_pane(None, false, None, ResumeFlags::default(), None, true), Restored::default());
-        assert_eq!(restore_pane(None, false, Some("claude-fg:a;b"), ResumeFlags::default(), None, true), Restored::default());
+        assert_eq!(restore_pane(None, false, None, ResumeFlags::default(), None, false, true), Restored::default());
+        assert_eq!(restore_pane(None, false, Some("claude-fg:a;b"), ResumeFlags::default(), None, false, true), Restored::default());
     }
 
     #[test]
@@ -1631,7 +1663,7 @@ mod tests {
     #[test]
     fn restores_a_role_pane_on_its_model() {
         assert_eq!(
-            restore_pane(None, false, Some("claude-fg:a1"), ResumeFlags { model: Some("'opus'"), ..Default::default() }, None, true),
+            restore_pane(None, false, Some("claude-fg:a1"), ResumeFlags { model: Some("'opus'"), ..Default::default() }, None, false, true),
             Restored { command: None, startup_input: Some("claude --resume a1 --model 'opus'".into()) }
         );
         assert_eq!(
@@ -1641,6 +1673,7 @@ mod tests {
                 Some("claude-fg:a1"),
                 ResumeFlags { model: Some("'opus'"), effort: Some("'xhigh'"), prompt: Some("'/p/r.md'"), ..Default::default() },
                 None,
+                false,
                 true
             ),
             Restored {
@@ -1727,11 +1760,11 @@ mod tests {
         let flags = ResumeFlags { launch: Some(&fresh), ..Default::default() };
         let resume = restore_command("pi:a1", flags).unwrap();
         assert_eq!(resume, launch_command(Some(&role), Harness::Claude, None, Some(file), None, None, None, None, Some("a1"), q));
-        assert_eq!(restore_pane(None, false, Some("pi:a1"), flags, None, true), typed(&resume));
+        assert_eq!(restore_pane(None, false, Some("pi:a1"), flags, None, false, true), typed(&resume));
         // Windows sees neither exit: offered on a keypress, as before.
         let idle = |s: &str| Restored { command: Some(s.into()), startup_input: None };
-        assert_eq!(restore_pane(None, false, Some("pi:a1"), flags, None, false), idle(&resume));
-        assert_eq!(restore_pane(None, false, Some("opencode:ses_a1"), ResumeFlags::default(), None, false), idle("opencode --session ses_a1"));
+        assert_eq!(restore_pane(None, false, Some("pi:a1"), flags, None, false, false), idle(&resume));
+        assert_eq!(restore_pane(None, false, Some("opencode:ses_a1"), ResumeFlags::default(), None, false, false), idle("opencode --session ses_a1"));
         assert_eq!(restore_command("opencode:ses_a1", ResumeFlags::default()).as_deref(), Some("opencode --session ses_a1"));
         let oc_role = AgentRole { name: "helper".into(), harness: Harness::OpenCode, ..Default::default() };
         let oc_fresh = launch_command(Some(&oc_role), Harness::Claude, None, Some(file), None, None, None, None, None, q);
@@ -1740,7 +1773,7 @@ mod tests {
         // A resume saved back as a command pane is derived again, not kept
         // once the record is gone (cleared).
         for resume in [resume.as_str(), oc_resume.as_str(), "opencode --session ses_a1"] {
-            assert_eq!(restore_pane(Some(resume), false, None, flags, None, false), Restored::default(), "{resume}");
+            assert_eq!(restore_pane(Some(resume), false, None, flags, None, false, false), Restored::default(), "{resume}");
         }
         assert_eq!(restore_command("pi:$(id)", flags), None);
     }
@@ -1753,7 +1786,7 @@ mod tests {
         let idle = |s: String| Restored { command: Some(s), startup_input: None };
         // Plain: nothing but the resume.
         assert_eq!(restore_command(&record, ResumeFlags::default()), Some(format!("codex resume {THREAD}")));
-        assert_eq!(restore_pane(None, false, Some(&record), ResumeFlags::default(), None, true), typed(format!("codex resume {THREAD}")));
+        assert_eq!(restore_pane(None, false, Some(&record), ResumeFlags::default(), None, false, true), typed(format!("codex resume {THREAD}")));
         // A role's model, effort, prompt file and Mirador's socket come
         // back, from the same line a launch types.
         let role = AgentRole {
@@ -1774,12 +1807,12 @@ mod tests {
              -c 'permissions.mirador.network.unix_sockets={{\"/tmp/mira.sock\"=\"allow\"}}' \
              -c 'permissions.mirador.network.enabled=true' -c 'features.network_proxy=true'"
         );
-        assert_eq!(restore_pane(None, false, Some(&record), flags, None, true), typed(resume.clone()));
+        assert_eq!(restore_pane(None, false, Some(&record), flags, None, false, true), typed(resume.clone()));
         // Windows: offered on a keypress; and what it saved back is derived
         // again, not kept once the thread is gone.
-        assert_eq!(restore_pane(None, false, Some(&record), flags, None, false), idle(resume.clone()));
-        assert_eq!(restore_pane(Some(&resume), false, Some(&record), flags, None, false), idle(resume.clone()));
-        assert_eq!(restore_pane(Some(&resume), false, None, flags, None, false), Restored::default());
+        assert_eq!(restore_pane(None, false, Some(&record), flags, None, false, false), idle(resume.clone()));
+        assert_eq!(restore_pane(Some(&resume), false, Some(&record), flags, None, false, false), idle(resume.clone()));
+        assert_eq!(restore_pane(Some(&resume), false, None, flags, None, false, false), Restored::default());
         // Claude's flags are not a Codex's.
         let claude = ResumeFlags { model: Some("'opus'"), prompt: Some("'/p/r.md'"), ..Default::default() };
         assert_eq!(restore_command(&record, claude), Some(format!("codex resume {THREAD}")));
@@ -1788,7 +1821,7 @@ mod tests {
         // An id that is not one is never typed.
         for bad in ["codex:abc; rm -rf ~", "codex:$(id)", "codex:", "codex:a b"] {
             assert_eq!(restore_command(bad, flags), None, "{bad}");
-            assert_eq!(restore_pane(None, false, Some(bad), flags, None, true), Restored::default(), "{bad}");
+            assert_eq!(restore_pane(None, false, Some(bad), flags, None, false, true), Restored::default(), "{bad}");
         }
     }
 
@@ -1808,33 +1841,33 @@ mod tests {
         assert!(launch.starts_with("codex --model 'gpt-5' ") && launch.contains("permissions.mirador"), "{launch}");
 
         // Typed in on unix, offered on a keypress on Windows, as a resume is.
-        assert_eq!(restore_pane(None, false, Some(&record), flags, gone, true), Restored { command: None, startup_input: Some(fresh.clone()) });
-        assert_eq!(restore_pane(None, false, Some(&record), flags, gone, false), Restored { command: Some(fresh.clone()), startup_input: None });
+        assert_eq!(restore_pane(None, false, Some(&record), flags, gone, false, true), Restored { command: None, startup_input: Some(fresh.clone()) });
+        assert_eq!(restore_pane(None, false, Some(&record), flags, gone, false, false), Restored { command: Some(fresh.clone()), startup_input: None });
         // A plain Codex pane: plain `codex`.
         assert_eq!(
-            restore_pane(None, false, Some(&record), ResumeFlags::default(), gone, true).startup_input,
+            restore_pane(None, false, Some(&record), ResumeFlags::default(), gone, false, true).startup_input,
             Some(format!("{notice}codex"))
         );
         assert_eq!(
-            restore_pane(None, false, Some(&record), flags, Some(cmd_notice), false).command,
+            restore_pane(None, false, Some(&record), flags, Some(cmd_notice), false, false).command,
             Some(format!("{cmd_notice}{launch}"))
         );
         // A thread Codex keeps resumes, as before.
-        assert!(restore_pane(None, false, Some(&record), flags, None, true).startup_input.unwrap().starts_with(&format!("codex resume {THREAD} ")));
+        assert!(restore_pane(None, false, Some(&record), flags, None, false, true).startup_input.unwrap().starts_with(&format!("codex resume {THREAD} ")));
         // A remote pane never resumes.
-        assert_eq!(restore_pane(None, true, Some(&record), flags, gone, true), Restored::default());
-        assert_eq!(restore_pane(None, false, Some("codex:a b"), flags, gone, true), Restored::default());
+        assert_eq!(restore_pane(None, true, Some(&record), flags, gone, false, true), Restored::default());
+        assert_eq!(restore_pane(None, false, Some("codex:a b"), flags, gone, false, true), Restored::default());
 
         // Windows saved the fresh line back as a command pane. Its new
         // Codex recorded a new thread: the next launch resumes that one,
         // not another fresh start; with no record, a plain shell.
         let next = "019a3f2e-7b1c-7d20-9e4f-ffffffffffff";
         assert_eq!(
-            restore_pane(Some(&fresh), false, Some(&format!("codex:{next}")), flags, None, false).command,
+            restore_pane(Some(&fresh), false, Some(&format!("codex:{next}")), flags, None, false, false).command,
             Some(format!("codex resume {next}{}", launch.strip_prefix("codex").unwrap()))
         );
         for saved in [fresh.clone(), format!("{cmd_notice}{launch}")] {
-            assert_eq!(restore_pane(Some(&saved), false, None, flags, None, false), Restored::default(), "{saved}");
+            assert_eq!(restore_pane(Some(&saved), false, None, flags, None, false, false), Restored::default(), "{saved}");
         }
     }
 
@@ -1852,20 +1885,20 @@ mod tests {
         assert_eq!(launch_command(None, Harness::Antigravity, None, None, None, None, None, None, None, |s| s.to_string()), "agy");
 
         // Typed in on unix, offered on a keypress on Windows.
-        assert_eq!(restore_pane(None, false, Some(&record), flags, None, true), Restored { command: None, startup_input: Some(resume.clone()) });
-        assert_eq!(restore_pane(None, false, Some(&record), flags, None, false), Restored { command: Some(resume.clone()), startup_input: None });
+        assert_eq!(restore_pane(None, false, Some(&record), flags, None, false, true), Restored { command: None, startup_input: Some(resume.clone()) });
+        assert_eq!(restore_pane(None, false, Some(&record), flags, None, false, false), Restored { command: Some(resume.clone()), startup_input: None });
         // Saved back as a command pane: derived again, never kept.
-        assert_eq!(restore_pane(Some(&resume), false, None, flags, None, false), Restored::default());
+        assert_eq!(restore_pane(Some(&resume), false, None, flags, None, false, false), Restored::default());
 
         // Lost: a fresh agy on the same flags, saying so.
         let notice = "echo 'The previous Antigravity conversation was not found, starting a new one.'; ";
         let fresh = format!("{notice}{launch}");
-        assert_eq!(restore_pane(None, false, Some(&record), flags, Some(notice), true).startup_input, Some(fresh.clone()));
+        assert_eq!(restore_pane(None, false, Some(&record), flags, Some(notice), false, true).startup_input, Some(fresh.clone()));
         assert_eq!(
-            restore_pane(None, false, Some(&record), ResumeFlags::default(), Some(notice), true).startup_input,
+            restore_pane(None, false, Some(&record), ResumeFlags::default(), Some(notice), false, true).startup_input,
             Some(format!("{notice}agy"))
         );
-        assert_eq!(restore_pane(Some(&fresh), false, None, flags, None, false), Restored::default());
+        assert_eq!(restore_pane(Some(&fresh), false, None, flags, None, false, false), Restored::default());
     }
 
     /// Plain, agy gets its task as `-i`, which runs it and stays
@@ -1912,12 +1945,12 @@ mod tests {
         let flags = ResumeFlags { launch: Some(&launch), ..Default::default() };
         let resume = format!("agy --conversation {id} --model 'm'");
         assert_eq!(restore_command(&record, flags), Some(resume.clone()));
-        assert_eq!(restore_pane(None, false, Some(&record), flags, None, true).startup_input, Some(resume.clone()));
+        assert_eq!(restore_pane(None, false, Some(&record), flags, None, false, true).startup_input, Some(resume.clone()));
         // Saved back as a command pane by Windows: derived again, not kept.
-        assert_eq!(restore_pane(Some(&resume), false, None, flags, None, false), Restored::default());
+        assert_eq!(restore_pane(Some(&resume), false, None, flags, None, false, false), Restored::default());
         // A lost conversation starts fresh, which needs the prompt again.
         let notice = "echo 'The previous Antigravity conversation was not found, starting a new one.'; ";
-        assert_eq!(restore_pane(None, false, Some(&record), flags, Some(notice), true).startup_input, Some(format!("{notice}{launch}")));
+        assert_eq!(restore_pane(None, false, Some(&record), flags, Some(notice), false, true).startup_input, Some(format!("{notice}{launch}")));
         // Not agy's line: nothing to resume with.
         assert_eq!(agy_resume_line(id, &format!("{AGY_PROMPT}='x' claude")), None);
         assert_eq!(agy_resume_line(id, "agyx"), None);
@@ -1969,13 +2002,16 @@ mod tests {
         let notice = "echo 'The previous Claude Code conversation was not found, starting a new one.'; ";
         let fresh = format!("{notice}claude --model 'opus' --effort 'max'");
 
-        // Typed in on every platform, as a Claude Code resume is.
-        assert_eq!(restore_pane(None, false, Some("claude-bg:j9"), flags, Some(notice), true), Restored { command: None, startup_input: Some(fresh.clone()) });
-        assert_eq!(restore_pane(None, false, Some("claude-bg:j9"), flags, Some(notice), false), Restored { command: None, startup_input: Some(fresh.clone()) });
+        // Typed in where its exit is seen or reported, offered on a
+        // keypress where neither, as a resume is.
+        assert_eq!(restore_pane(None, false, Some("claude-bg:j9"), flags, Some(notice), false, true), Restored { command: None, startup_input: Some(fresh.clone()) });
+        assert_eq!(restore_pane(None, false, Some("claude-bg:j9"), flags, Some(notice), true, false), Restored { command: None, startup_input: Some(fresh.clone()) });
+        assert_eq!(restore_pane(None, false, Some("claude-bg:j9"), flags, Some(notice), false, false), Restored { command: Some(fresh.clone()), startup_input: None });
         // Kept, or not known lost: attached as before, with no flags.
-        assert_eq!(restore_pane(None, false, Some("claude-bg:j9"), flags, None, true).startup_input.as_deref(), Some("claude attach j9"));
+        assert_eq!(restore_pane(None, false, Some("claude-bg:j9"), flags, None, false, true).startup_input.as_deref(), Some("claude attach j9"));
         // Saved back as a command pane: the next launch takes the new record.
-        assert_eq!(restore_pane(Some(&fresh), false, Some("claude-bg:j10"), flags, None, false).startup_input.as_deref(), Some("claude attach j10"));
+        assert_eq!(restore_pane(Some(&fresh), false, Some("claude-bg:j10"), flags, None, false, false).command.as_deref(), Some("claude attach j10"));
+        assert_eq!(restore_pane(Some(&fresh), false, Some("claude-bg:j10"), flags, None, true, false).startup_input.as_deref(), Some("claude attach j10"));
     }
 
     #[test]
@@ -1993,19 +2029,22 @@ mod tests {
         let cmd_notice = "echo The previous Claude Code conversation was not found, starting a new one. & ";
         let fresh = format!("{notice}claude{role}");
 
-        // Typed in on every platform, as a Claude Code resume is.
-        assert_eq!(restore_pane(None, false, Some("claude-fg:s1"), flags, Some(notice), true), Restored { command: None, startup_input: Some(fresh.clone()) });
-        assert_eq!(restore_pane(None, false, Some("claude-fg:s1"), flags, Some(notice), false), Restored { command: None, startup_input: Some(fresh.clone()) });
+        // Typed in where its exit is seen or reported, offered on a
+        // keypress where neither, as a resume is.
+        assert_eq!(restore_pane(None, false, Some("claude-fg:s1"), flags, Some(notice), false, true), Restored { command: None, startup_input: Some(fresh.clone()) });
+        assert_eq!(restore_pane(None, false, Some("claude-fg:s1"), flags, Some(notice), true, false), Restored { command: None, startup_input: Some(fresh.clone()) });
+        assert_eq!(restore_pane(None, false, Some("claude-fg:s1"), flags, Some(notice), false, false), Restored { command: Some(fresh.clone()), startup_input: None });
         // Kept, or not known lost: resumed as before.
-        assert_eq!(restore_pane(None, false, Some("claude-fg:s1"), flags, None, true).startup_input, Some(format!("claude --resume s1{role}")));
+        assert_eq!(restore_pane(None, false, Some("claude-fg:s1"), flags, None, false, true).startup_input, Some(format!("claude --resume s1{role}")));
         // An older record is left as it was.
-        assert_eq!(restore_pane(None, false, Some("claude:old"), flags, Some(notice), true).command.as_deref(), Some("claude --resume old"));
+        assert_eq!(restore_pane(None, false, Some("claude:old"), flags, Some(notice), false, true).command.as_deref(), Some("claude --resume old"));
 
         // Saved back as a command pane, in either shell's words: once the
         // new session is recorded, the next launch resumes it.
         for saved in [fresh.clone(), format!("{cmd_notice}claude{role}")] {
-            assert_eq!(restore_pane(Some(&saved), false, Some("claude-fg:s2"), flags, None, false).startup_input, Some(format!("claude --resume s2{role}")), "{saved}");
-            assert_eq!(restore_pane(Some(&saved), false, None, flags, None, false), Restored::default(), "{saved}");
+            assert_eq!(restore_pane(Some(&saved), false, Some("claude-fg:s2"), flags, None, false, false).command, Some(format!("claude --resume s2{role}")), "{saved}");
+            assert_eq!(restore_pane(Some(&saved), false, Some("claude-fg:s2"), flags, None, true, false).startup_input, Some(format!("claude --resume s2{role}")), "{saved}");
+            assert_eq!(restore_pane(Some(&saved), false, None, flags, None, false, false), Restored::default(), "{saved}");
         }
     }
 
