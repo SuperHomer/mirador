@@ -376,6 +376,33 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
             }
             let pane = resolve_pane(&state, pane_id, tty, job)
                 .ok_or("could not resolve the pane for this agent session")?;
+            // A Codex thread becomes the pane's record unless its Codex home
+            // is known to lack it: a turn's end is reported for threads
+            // Codex never saves too. That home is the pane's own CODEX_HOME,
+            // which a `.zshrc` can set where the app's is not; a remote
+            // pane's rollouts are on the remote, so there is nothing to
+            // look in. Walked without the meta lock held.
+            let record = match (record, session_id.as_deref()) {
+                (Some(record), Some(id)) if harness == cmux_protocol::Harness::Codex => {
+                    let (remote, pid) = state
+                        .meta
+                        .lock()
+                        .unwrap()
+                        .get(&pane)
+                        .map(|m| (m.remote_host.is_some(), m.agent_pid))
+                        .unwrap_or_default();
+                    let home = (!remote)
+                        .then(|| {
+                            pid.and_then(|pid| cmux_core::proc_env::process_env_var(pid, "CODEX_HOME"))
+                                .filter(|h| !h.is_empty())
+                                .map(std::path::PathBuf::from)
+                                .or_else(cmux_core::codex_integration::codex_dir)
+                        })
+                        .flatten();
+                    cmux_core::agents::records_session(harness, id, home.as_deref()).then_some(record)
+                }
+                (record, _) => record,
+            };
             let turn_ended = matches!(event.as_deref(), Some("stop" | "stop-failure"));
             // The messages handed to Codex that this stop's turn carried
             // are finished, and delivered if the rollout did not say so

@@ -63,13 +63,15 @@
 //!   none, it has no transcript until a message comes.
 //!
 //! As `codex` it echoes each message, and holds a rollout open as Codex
-//! does (`~/.codex/sessions/YYYY/MM/DD/rollout-….jsonl`), writing each
-//! message there as a turn with one `echo` command, which lasts
-//! `E2E_TURN_MS`: meanwhile it shows Codex's status line, `• Working (0s •
-//! esc to interrupt)`, over its input box. `/new` starts a new
-//! rollout in the same process, as Codex's does. With
-//! `E2E_CODEX_NO_ROLLOUT=1` it holds none, as no process table can show
-//! Mirador on Windows, and its turns last as long all the same. Started with a `-c notify=[…]`, it runs that
+//! does (`sessions/YYYY/MM/DD/rollout-….jsonl` under its Codex home,
+//! `$CODEX_HOME` or else `~/.codex`), writing each message there as a
+//! turn with one `echo` command, which lasts `E2E_TURN_MS`: meanwhile it
+//! shows Codex's status line, `• Working (0s • esc to interrupt)`, over
+//! its input box. `/new` starts a new rollout in the same process, as
+//! Codex's does. With `E2E_CODEX_NO_ROLLOUT=1` it holds none open, as no
+//! process table can show Mirador on Windows: it still saves the rollout
+//! with its session, as a Codex there does before the first notify, and
+//! closes it, writing no turns; its turns last as long all the same. Started with a `-c notify=[…]`, it runs that
 //! program after each turn with Codex's JSON appended, the turn's thread
 //! in it, and its reply, `replied to: ` and the message's first line.
 //!
@@ -320,19 +322,22 @@ fn append(path: &std::path::Path, lines: &[serde_json::Value]) {
 /// Opens the `seq`th rollout of this process, as Codex does: in today's
 /// directory, named for when it began and for its thread — a UUID made of
 /// the pid and `seq`, as `codex resume` takes one — its session first.
+/// With `E2E_CODEX_NO_ROLLOUT=1` the file is saved and closed, and none
+/// is returned.
 fn open_rollout(seq: u32) -> Option<std::fs::File> {
-    if std::env::var("E2E_CODEX_NO_ROLLOUT").is_ok_and(|v| v == "1") {
-        return None;
-    }
-    let home = std::path::PathBuf::from(std::env::var("HOME").ok()?);
+    let home = std::env::var("CODEX_HOME")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| Some(std::path::PathBuf::from(std::env::var("HOME").ok()?).join(".codex")))?;
     let at = cmux_e2e::timestamp();
-    let dir = home.join(".codex/sessions").join(at[..10].replace('-', "/"));
+    let dir = home.join("sessions").join(at[..10].replace('-', "/"));
     std::fs::create_dir_all(&dir).ok()?;
     let name = format!("rollout-{}-{}.jsonl", at[..19].replace(':', "-"), thread(seq));
     let mut file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(name)).ok()?;
     let meta = serde_json::json!({ "timestamp": at, "type": "session_meta", "payload": { "id": format!("fake-{seq}"), "cli_version": "fake" } });
     file.write_all(format!("{meta}\n").as_bytes()).ok()?;
-    Some(file)
+    (std::env::var("E2E_CODEX_NO_ROLLOUT").as_deref() != Ok("1")).then_some(file)
 }
 
 /// The `seq`th thread of this process.
