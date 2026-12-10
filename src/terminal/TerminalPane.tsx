@@ -76,7 +76,11 @@ const OFFSCREEN: React.CSSProperties = { transform: "translateX(-200vw)" };
  * every mouse move as input, which an idle pane reads as "a key was pressed".
  * Focus reporting and bracketed paste manufacture input the same way, and app
  * cursor keys would misdirect the arrows. The screen buffer (?1049) is left
- * alone on purpose — the restored screen is what the user wants to look at.
+ * alone: while nothing runs in the pane, its last screen is what the user
+ * wants to look at. Only that long — whatever starts in the pane next starts
+ * on the normal screen (`LEAVE_ALT_SCREEN`). Left on the alternate one, a
+ * shell or a resumed agent drew over the old screen with no scrollback, and
+ * xterm, which sends the wheel there as arrow keys, scrolled its history.
  */
 const IDLE_MODE_RESET =
   "\x1b[?9l\x1b[?1000l\x1b[?1001l\x1b[?1002l\x1b[?1003l" + // mouse tracking
@@ -85,6 +89,9 @@ const IDLE_MODE_RESET =
   "\x1b[?2004l" + // bracketed paste
   "\x1b[?1l" + // application cursor keys
   "\x1b[?25h"; // cursor visible
+
+/** Back to the normal screen, from the alternate one. */
+const LEAVE_ALT_SCREEN = "\x1b[?1049l";
 
 interface Props {
   paneId: string;
@@ -179,6 +186,8 @@ export const TerminalPane = memo(function TerminalPane({
     // The renderer is the visibility effect's job.
     fit.fit();
 
+    const writeDone = (data: string) => new Promise<void>((resolve) => term.write(data, resolve));
+
     /**
      * One output channel per attach, never shared between them. Rust owns the
      * `Channel` it was handed, so any attach that returns without parking it
@@ -235,11 +244,34 @@ export const TerminalPane = memo(function TerminalPane({
           if (disposed) return;
           restoredScrollback.add(paneId);
           if (saved) {
-            term.write(saved);
+            // Awaited: which screen the replay leaves the terminal on is
+            // known only once xterm has parsed it.
+            await writeDone(saved);
+            if (disposed) return;
+            // A shell starts anew here, and on the normal screen, as in
+            // any terminal. Left on the alternate screen a restored agent
+            // had, it drew its prompt there, over that agent's last
+            // screen, with no scrollback and never rewrapped. A command
+            // or SSH pane comes back idle and keeps its last screen on
+            // show until a key starts it again.
+            if (!agentCommand && !remoteHost && term.buffer.active.type === "alternate") {
+              await writeDone(LEAVE_ALT_SCREEN);
+            }
             term.write(IDLE_MODE_RESET);
             term.writeln("\r\n\x1b[2m──── session restored ────\x1b[0m");
           }
         }
+        if (disposed) return;
+        // A key starts the pane's command or shell again: on the normal
+        // screen, as any new process starts, not under the last one's.
+        // What is still queued is drawn first: it may change screens.
+        if (rerun) {
+          await writeDone("");
+          if (disposed) return;
+          if (term.buffer.active.type === "alternate") await writeDone(LEAVE_ALT_SCREEN);
+        }
+        // Again after every wait: a pane closed meanwhile must not attach,
+        // or Rust, finding no pane, would start a shell for nobody.
         if (disposed) return;
         const status = await attachPane(
           paneId,
