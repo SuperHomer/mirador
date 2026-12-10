@@ -238,18 +238,21 @@ status light up. Nothing needs Git Bash. If you want it anyway:
 `mira run "npm test"` hands the command to whichever shell that is, so
 quoting follows your shell's rules.
 
-**Which ConPTY?** Panes run under the first `conpty.dll` Windows finds,
-and that can be another program's: WezTerm puts one on PATH, with its own
-`OpenConsole.exe`, and with it installed every pane runs under that one
-instead of Windows' own. The two draw a resized screen differently.
-`conpty` picks: `"auto"` (that, the default), `"system"` (Windows' own,
-whatever is on PATH), or a folder holding `conpty.dll` and the
+**Which ConPTY?** Panes run under Windows' own ConPTY, whatever else is
+installed. Another program can bring its own: WezTerm puts a `conpty.dll`
+on PATH, with its own `OpenConsole.exe`, and the two draw a resized screen
+differently. `conpty` picks: `"system"` (Windows' own, the default),
+`"auto"` (the first `conpty.dll` Windows finds, one on PATH included,
+else Windows' own), or a folder holding `conpty.dll` and the
 `OpenConsole.exe` it starts, such as WezTerm's. The Settings pane offers
-every folder on PATH that has one.
+every folder on PATH that has one. If you use WezTerm and want its
+ConPTY in Mirador, set `"auto"` or WezTerm's folder: up to v0.1.49,
+`"auto"` was the default, and panes on a machine with WezTerm ran under
+WezTerm's.
 
 ```jsonc
 // %APPDATA%\mirador\mirador.json
-{ "conpty": "system" }
+{ "conpty": "C:\\Program Files\\WezTerm" }
 ```
 
 It applies to new panes. With `persistSessions` off the app runs panes
@@ -827,8 +830,10 @@ until gate has read the diff.
 
 `mira team start squad "add OAuth"` (or the palette's *Agents: Start Team…* ›
 *squad*) opens the tab with every member in an even grid, its `⚑` mark in
-the sidebar. The palette then asks *Path*: *Current path*, or *Select a
-path…*, a folder dialog here (`mira team start squad --cwd ../api`):
+the sidebar. The palette then asks *Path*: *Default folder* first, your
+`defaultCwd` unless it is the pane's own (Enter takes it), *Current
+path*, or *Select a path…*, a folder dialog here
+(`mira team start squad --cwd ../api`):
 every member works there, with the team that folder sees. When there is
 a remote to offer — a computer saved, or the remote pane it was started
 from — *Where* comes first (*This computer*, that pane's host, or a
@@ -1172,7 +1177,9 @@ there is somewhere else to run it: *Where* lists *This computer*, *On
 <host>* for the remote pane it was started from (unless a saved
 computer is that remote), and *On <name>* for each saved computer, the
 one the pane is on first, each with its host and directory. Then *Path*
-asks in which directory: *Current path*, the place's own, or *Select a
+asks in which directory: on this computer *Default folder* first, your
+`defaultCwd` when it is another folder; then *Current path*, the
+place's own, or *Select a
 path…* — a folder dialog here; on a remote, a path you type, its
 directories there completed as you go. It is asked wherever the app
 starts one: the palette, *+ New*, the empty wall, the role and team

@@ -671,6 +671,59 @@ pub fn end_held(host: &str, mira: &str, pane: &str) -> Result<(), String> {
     remote_shell(host, &format!("{} __hold-end --pane {}\n", quote(mira), quote(pane))).map(|_| ())
 }
 
+/// Runs `codex queue` with `args` (`handoff::codex_queue_args`) on `host`,
+/// for a Codex in a pane there, and reads how it ended
+/// (`handoff::queue_outcome`). Killed at `limit`, a failure like the
+/// local run's. See [`codex_queue_script`] for the environment it runs in.
+#[cfg(not(windows))]
+pub fn codex_queue(host: &str, args: &[String], limit: std::time::Duration) -> Result<(), String> {
+    let child = remote_sh(host).map_err(|e| format!("ssh {host}: {e}"))?;
+    let output = output_within(child, codex_queue_script(args), limit).map_err(|e| format!("ssh {host}: {e}"))?;
+    let Some(output) = output else { return Err(format!("codex queue on {host} did not answer in {limit:?}")) };
+    if matches!(output.status.code(), Some(255) | None) {
+        return Err(format!("ssh {host}: {}", String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    let said = String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr);
+    crate::handoff::queue_outcome(output.status.code(), &said)
+}
+
+/// Remote agents are not started from Windows, so there is none to queue to.
+#[cfg(windows)]
+pub fn codex_queue(host: &str, _args: &[String], _limit: std::time::Duration) -> Result<(), String> {
+    Err(format!("no codex queue on {host} from Windows"))
+}
+
+/// The script [`codex_queue`] runs. Its environment is the one the pane's
+/// Codex started with, as near as can be known without its process: the
+/// login shell's, as [`run_script`] starts every remote agent under —
+/// its PATH, which finds `codex` (and the `node` an npm one needs), and
+/// its CODEX_HOME, where the queue is. The shell prints them with `env`,
+/// which reads the same in fish as in sh, and the last `PATH=` line wins
+/// over whatever its rc files print. Should the pane's Codex run under
+/// another CODEX_HOME all the same, `codex queue` finds no rollout for
+/// the thread there and says so: the message is typed, never delivered
+/// elsewhere. Each argument is one quoted word; the output goes to a file
+/// and then out, so a process Codex leaves behind never holds the ssh
+/// session open. Its exit is Codex's, 127 when there is no `codex`.
+#[cfg_attr(windows, allow(dead_code))]
+fn codex_queue_script(args: &[String]) -> String {
+    let words: Vec<String> = args.iter().map(|a| quote(a)).collect();
+    [
+        r#"e=$("${SHELL:-/bin/sh}" -l -i -c env </dev/null 2>/dev/null)"#.to_string(),
+        r#"p=$(printf '%s\n' "$e" | sed -n 's/^PATH=//p' | tail -n 1)"#.into(),
+        r#"h=$(printf '%s\n' "$e" | sed -n 's/^CODEX_HOME=//p' | tail -n 1)"#.into(),
+        r#"[ -n "$p" ] && export PATH="$p""#.into(),
+        r#"[ -n "$h" ] && export CODEX_HOME="$h""#.into(),
+        "o=$(mktemp) || exit 1".into(),
+        format!(r#"codex {} </dev/null >"$o" 2>&1"#, words.join(" ")),
+        "c=$?".into(),
+        r#"cat "$o"; rm -f "$o""#.into(),
+        "exit $c".into(),
+    ]
+    .join("\n")
+        + "\n"
+}
+
 /// Writes `bytes` to `path` on `host`, exactly, owner-only (0600: prompts
 /// and settings are the person's), making its directory if needed.
 #[cfg(not(windows))]
@@ -1283,6 +1336,62 @@ mod tests {
             "{script}"
         );
         assert!(!put_file_script("probe.txt", b"x").contains("mkdir"), "no directory to make");
+    }
+
+    /// The remote's `codex queue`, run here by `sh`: under the PATH and
+    /// CODEX_HOME the login shell prints (after what its rc files print),
+    /// each argument arriving whole — newlines, quotes, brackets, `$` —
+    /// Codex's exit passed on, and a process it leaves behind not waited
+    /// for.
+    #[cfg(unix)]
+    #[test]
+    fn queues_to_a_remote_codex_as_its_login_shell_would_run_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("mira-remote-queue-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = |path: &std::path::Path, body: &str| {
+            std::fs::write(path, body).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        // A login shell whose rc says things first, and sets a CODEX_HOME.
+        let shell = dir.join("login-shell");
+        exe(&shell, &format!("#!/bin/sh\necho 'Welcome to box'\necho 'PATH=/not/this'\necho 'PATH={}:/usr/bin:/bin'\necho 'CODEX_HOME=/srv/codex'\n", bin.display()));
+        // A `codex` that shows what it got, starts a holder, and exits as told.
+        exe(
+            &bin.join("codex"),
+            "#!/bin/sh\nsleep 10 &\necho \"home=$CODEX_HOME\"\nfor a in \"$@\"; do printf '<%s>\\n' \"$a\"; done\nexit ${EXIT:-0}\n",
+        );
+        let run = |args: &[String], exit: &str| {
+            let mut child = std::process::Command::new("/bin/sh")
+                .arg("-s")
+                .env("SHELL", &shell)
+                .env("EXIT", exit)
+                .env("PATH", "/usr/bin:/bin")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            std::io::Write::write_all(&mut child.stdin.take().unwrap(), codex_queue_script(args).as_bytes()).unwrap();
+            let began = std::time::Instant::now();
+            let out = child.wait_with_output().unwrap();
+            assert!(began.elapsed() < std::time::Duration::from_secs(5), "waited for the holder");
+            (out.status.code(), String::from_utf8(out.stdout).unwrap())
+        };
+        let message = "[message from planner, via mira agent send]\nit's \"done\" for $HOME `now`";
+        let args = crate::handoff::codex_queue_args(Some("codex:01a1a33b-9734-7550-86c0-568d0d0fdc39"), message).unwrap();
+        let (code, said) = run(&args, "0");
+        assert_eq!(code, Some(0));
+        assert_eq!(
+            said,
+            format!("home=/srv/codex\n<queue>\n<--thread>\n<01a1a33b-9734-7550-86c0-568d0d0fdc39>\n<--message={message}>\n")
+        );
+        assert_eq!(run(&args, "1").0, Some(1));
+        // No `codex` on that PATH: the shell's 127.
+        std::fs::remove_file(bin.join("codex")).unwrap();
+        assert_eq!(run(&args, "0").0, Some(127));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The remote's pruning, run here by `sh` on a home of its own: the

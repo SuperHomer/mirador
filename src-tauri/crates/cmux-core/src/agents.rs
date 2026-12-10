@@ -290,6 +290,12 @@ pub struct ClaudeSession {
     pub name: Option<String>,
     /// `busy` or `idle`, as Claude Code last wrote it.
     pub status: Option<AgentStatus>,
+    /// What it waits on the person for ("dialog open", "input needed", …),
+    /// while it does: Claude Code leaves it out once it stops waiting.
+    pub waiting_for: Option<String>,
+    /// When Claude Code last wrote `status` or `waiting_for`, in Unix
+    /// millis. An older Claude Code writes neither.
+    pub status_updated_ms: Option<u64>,
 }
 
 /// One session file. Not a documented format: every field is optional,
@@ -312,6 +318,8 @@ pub fn parse_claude_session(json: &str) -> Option<ClaudeSession> {
             Some("idle") => Some(AgentStatus::Idle),
             _ => None,
         },
+        waiting_for: text("waitingFor"),
+        status_updated_ms: v["statusUpdatedAt"].as_u64(),
     })
 }
 
@@ -2325,6 +2333,21 @@ mod tests {
         assert_eq!(parse_claude_session(r#"{"pid":1,"status":"thinking"}"#).unwrap().status, None);
         assert_eq!(parse_claude_session(r#"{"name":"no pid"}"#), None);
         assert_eq!(parse_claude_session("not json"), None);
+    }
+
+    #[test]
+    fn reads_what_a_session_waits_for_and_when_that_last_changed() {
+        let waiting = parse_claude_session(
+            r#"{"pid":36824,"status":"busy","waitingFor":"dialog open","statusUpdatedAt":1796044292000}"#,
+        )
+        .unwrap();
+        assert_eq!(waiting.waiting_for.as_deref(), Some("dialog open"));
+        assert_eq!(waiting.status_updated_ms, Some(1_796_044_292_000));
+        let done = parse_claude_session(r#"{"pid":36824,"status":"idle","statusUpdatedAt":1796044344002}"#).unwrap();
+        assert_eq!((done.waiting_for, done.status_updated_ms), (None, Some(1_796_044_344_002)));
+        // An older Claude Code writes neither.
+        let old = parse_claude_session(r#"{"pid":1,"status":"idle"}"#).unwrap();
+        assert_eq!((old.waiting_for, old.status_updated_ms), (None, None));
     }
 
     #[test]

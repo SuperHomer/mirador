@@ -161,6 +161,11 @@ pub fn serve(config: HoldConfig) -> io::Result<Option<i32>> {
             }
         }
     };
+    // Should this process die from here on, the PTY's host and the shell
+    // die with it (`hold::job`). A spawn that fails leaves it so: a host
+    // may have started.
+    #[cfg(windows)]
+    super::job::arm();
     if let Err(e) = pty.spawn(
         &config.pane,
         config.cols,
@@ -214,6 +219,9 @@ pub fn serve(config: HoldConfig) -> io::Result<Option<i32>> {
     if let Some(client) = shared.lock().unwrap().client.take() {
         client.stream.close();
     }
+    // Ended normally: what the shell left running outlives the holder.
+    #[cfg(windows)]
+    super::job::disarm();
     Ok(code)
 }
 
