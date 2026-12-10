@@ -192,6 +192,87 @@ fn a_role_pane_comes_back_resumed_with_its_model_and_limits() {
     assert_eq!(cmux_e2e::flag(&args, "--append-system-prompt-file"), None, "{args:?}");
 }
 
+/// A shell pane `cd`d somewhere is there after a restart (#374), when
+/// its shell reports its directory (OSC 7). With `persistSessions` on,
+/// the shell outlives the quit and is reattached, the path where the
+/// saved latch counts: the app must go on taking the shell's word over
+/// the poller's. What pins it is `cwd_from_shell` in session.json.
+///
+/// The last check, the issue's own, waits for the poller to have run on
+/// the reattached pane (the folder is a repository, and its branch, which
+/// is not saved, is set by the poller in the step that would take the
+/// directory over), then checks the directory is still the shell's. It
+/// does not pin the loaded latch on its own: the holder replays the
+/// shell's last prompt on reattach, and its OSC 7 latches the directory
+/// again (dropping the latch when the session loads still passes). The
+/// saved latch is all there is only once the replay has rolled past that
+/// prompt (4 MiB of output since). What it does catch is a poller that
+/// takes the OS's directory over the shell's: on macOS that reads it
+/// resolved, under `/private/var`, where the shell names it through the
+/// temporary directory's `/var` link. On Windows, where PowerShell's `cd`
+/// never moves the process's directory, the two disagree outright; this
+/// does not run there.
+#[test]
+fn a_shell_panes_directory_is_kept_across_a_restart() {
+    e2e!();
+    let mut sb = Sandbox::new("cwdkeep");
+    std::fs::write(
+        sb.config.join("mirador/mirador.json"),
+        serde_json::json!({ "persistSessions": true, "defaultCwd": sb.project }).to_string(),
+    )
+    .unwrap();
+    // A shell that reports its directory, as a person's prompt setup
+    // does: Mirador's own zsh integration does not. `$PWD` as `cd` named
+    // it, links and all.
+    std::fs::write(sb.home.join(".zshrc"), "precmd() { printf '\\e]7;file://%s%s\\a' \"$HOST\" \"$PWD\" }\n").unwrap();
+    // Not the project, where the pane starts and would come back anyway.
+    // A repository, so its branch shows: the poller is all that sets one.
+    let dir = sb.root.join("elsewhere");
+    std::fs::create_dir_all(&dir).unwrap();
+    let git = |args: &[&str]| {
+        let ok = std::process::Command::new("git")
+            .args(["-c", "user.name=e2e", "-c", "user.email=e2e@example.com", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(&dir)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "init"]);
+    let dir = dir.to_str().unwrap().to_string();
+    sb.launch();
+    let pane = sb.first_pane();
+    sb.wait_for("the pane to mount", LONG, || sb.screen(&pane));
+    let shown = |sb: &Sandbox| sb.snapshot()["tabs"][0]["cwd"].as_str().map(String::from);
+    sb.type_into(&pane, &format!("cd '{dir}' && echo \"shell=$$\"\r"));
+    let shell = sb.wait_for_screen(&pane, "the shell's pid", LONG, |s| s.lines().any(|l| l.starts_with("shell=")));
+    let shell = shell.lines().find_map(|l| l.strip_prefix("shell=")).unwrap().trim().to_string();
+    sb.wait_for("the pane to show the directory", LONG, || shown(&sb).filter(|c| *c == dir));
+    let saved = sb.wait_for("the directory to be saved as the shell's", LONG, || {
+        saved_pane(&sb, &pane).filter(|p| p["cwd"] == dir.as_str())
+    });
+    assert_eq!(saved["cwd_from_shell"], true, "{saved}");
+
+    let alive = |pid: &str| std::process::Command::new("kill").args(["-0", pid]).status().is_ok_and(|s| s.success());
+    sb.quit_keeping_sessions();
+    assert!(alive(&shell), "the shell outlives the quit");
+    assert_eq!(saved_pane(&sb, &pane).map(|p| p["cwd_from_shell"].clone()), Some(Value::Bool(true)));
+    sb.launch();
+    assert_eq!(sb.panes(), vec![pane.clone()]);
+    sb.wait_for("the pane to mount again", LONG, || sb.screen(&pane));
+    assert!(alive(&shell), "the same shell, reattached");
+    // Nothing is typed: a prompt would report the directory again. The
+    // branch is not saved, and the poller sets it in the same step that
+    // would take the directory over: once it shows, the poller has run
+    // on the reattached pane.
+    sb.wait_for("the poller's first tick on the reattached pane", LONG, || {
+        sb.snapshot()["tabs"][0]["branch"].as_str().map(String::from)
+    });
+    assert_eq!(shown(&sb).as_deref(), Some(dir.as_str()));
+}
+
 /// The pane's entry in the session file, once one is saved.
 fn saved_pane(sb: &Sandbox, pane: &str) -> Option<Value> {
     let file = ["Library/Application Support/Mirador", ".local/share/mirador"]
