@@ -1305,6 +1305,22 @@ mod tests {
         }
     }
 
+    /// The space after the header is for a Codex reading keys alone:
+    /// `message_text` is what `codex queue` gets and what a handed turn is
+    /// matched against, and a queued message is never typed as keys, so it
+    /// keeps its line break. The two differ in that one character only.
+    #[test]
+    fn a_codex_reading_keys_is_queued_and_matched_with_the_newline() {
+        const THREAD: &str = "01a1a33b-9734-7550-86c0-568d0d0fdc39";
+        let text = message_text("one\ntwo", Some("dev-1")).unwrap();
+        assert_eq!(text, "[message from dev-1, via mira agent send]\none\ntwo");
+        let record = format!("codex:{THREAD}");
+        assert_eq!(codex_queue_args(Some(&record), &text).unwrap()[3], format!("--message={text}"));
+
+        let (paste, _) = keystrokes("one\ntwo", Some("dev-1"), Some(cmux_protocol::Harness::Codex), true).unwrap();
+        assert_eq!(paste, [b"\x1b[200~", text.replacen('\n', " ", 1).as_bytes(), b"\x1b[201~"].concat());
+    }
+
     #[test]
     fn tells_a_queued_message_from_one_to_type() {
         const THREAD: &str = "01a1a33b-9734-7550-86c0-568d0d0fdc39";
