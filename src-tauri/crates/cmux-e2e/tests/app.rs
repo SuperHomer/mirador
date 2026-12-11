@@ -361,7 +361,13 @@ fn a_narrow_panes_wrapped_prompt_comes_back_as_it_was() {
     let block: Vec<&str> = before.trim_end().lines().map(str::trim_end).skip_while(|l| l.is_empty()).collect();
     let after: Vec<&str> = after.lines().map(str::trim_end).collect();
     let restored = after.iter().position(|l| l.contains(banner)).unwrap();
-    assert_eq!(after[restored.saturating_sub(block.len())..restored], block[..], "before the quit:\n{before}\nafter:\n{}", after.join("\n"));
+    // The cursor's row after a prompt that fills its last row is blank:
+    // trimmed from the screen before the quit, kept as a row after it.
+    let mut above = &after[..restored];
+    while above.last().is_some_and(|l| l.is_empty()) {
+        above = &above[..above.len() - 1];
+    }
+    assert_eq!(above[above.len().saturating_sub(block.len())..], block[..], "before the quit:\n{before}\nafter:\n{}", after.join("\n"));
 }
 
 /// Longer than a quarter of the sandbox's window is wide, shorter than the
