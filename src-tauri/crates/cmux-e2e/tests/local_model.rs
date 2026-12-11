@@ -1120,11 +1120,15 @@ fn handoff_to_an_idle_codex_is_handed_to_it() {
 /// its own id, the message the second's prompt. The turn is long by what
 /// it has to read, filler that takes the model seconds, not by a tool
 /// call: given a `sleep`, the 0.8B model goes on calling `write_stdin` on
-/// sessions that do not exist, and the turn never ends.
+/// sessions that do not exist, and the turn never ends. The filler is long
+/// enough that Codex is still reading it when the message is sent, and
+/// short enough to end well inside REPLY on the macOS runner, which reads
+/// some 30 tokens a second at that size: three times as much took it
+/// about 300s (#391).
 #[test]
 fn handoff_to_a_working_codex_runs_as_its_own_turn() {
     let Some((sb, first, coder)) = codex_with_a_thread("lmcodexbusy") else { return };
-    let long_ask = format!("Reply with the word SLEPT. Notes, to ignore: {}", "lorem ipsum dolor ".repeat(3000));
+    let long_ask = format!("Reply with the word SLEPT. Notes, to ignore: {}", "lorem ipsum dolor ".repeat(1000));
     send_request(&sb, &first, &coder, &long_ask);
     let long = |t: &CodexTurn| t.prompts.iter().any(|p| p.contains("word SLEPT"));
     sb.wait_for("the long turn to start", REPLY, || codex_turns(&sb).iter().any(long).then_some(()));
