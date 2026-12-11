@@ -30,7 +30,9 @@ jobs:
   e2e:
     # A GUI session, which the app's window needs, and Apple silicon.
     runs-on: macos-15
-    timeout-minutes: 30
+    # The whole suite plus the build already runs close to 30 minutes on a
+    # hosted macos-15; a hang still shows as a timeout at 45.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 

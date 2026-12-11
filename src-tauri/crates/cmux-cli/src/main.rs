@@ -3535,6 +3535,7 @@ fn claude_hook(event: &str) -> Result<(), String> {
             reason: payload["reason"].as_str().map(String::from),
             input_messages: Vec::new(),
             turn_id: None,
+            cwd: cmux_core::agents::claude_launch_cwd(event, payload["source"].as_str(), payload["cwd"].as_str()),
         });
     }
 
@@ -3618,6 +3619,7 @@ fn agent_hook(harness: cmux_protocol::Harness, event: &str, session_id: Option<S
         reason: None,
         input_messages,
         turn_id,
+        cwd: None,
     });
     let body = match event {
         "stop" => "finished responding",

@@ -530,6 +530,21 @@ pub fn hook_notify_kind(event: &str, notification_type: Option<&str>, message: O
     }
 }
 
+/// The directory a `mira claude-hook` event reports Claude Code started
+/// in, for its pane; `None` for any other. Only a SessionStart from a
+/// `startup` or a `resume` says it: that is where Claude was launched,
+/// where its conversation is kept, and so where a restored pane must run
+/// `claude --resume`. Every later hook's `cwd` follows the agent's own
+/// `cd` — into a worktree, say — and a pane saved there resumed in a
+/// directory whose project holds no such conversation. A `clear` or a
+/// `compact` restarts nothing, and an unnamed source is not trusted.
+pub fn claude_launch_cwd(event: &str, source: Option<&str>, cwd: Option<&str>) -> Option<String> {
+    match (event, source) {
+        ("session-start", Some("startup" | "resume")) => cwd.map(String::from),
+        _ => None,
+    }
+}
+
 /// Whether a `SessionEnd` hook's `reason` says the person ended Claude
 /// Code, which `mira claude-hook session-end` then reports: at an idle
 /// prompt, `/exit`, Ctrl+C twice and Ctrl+D twice all report
@@ -1565,18 +1580,19 @@ mod tests {
         }
     }
 
-    /// The JSON a CLI older than `config_dir` and `reason` sends still
-    /// reads: its session in the default directory, and an end of it with
-    /// no reason, which forgets nothing.
+    /// The JSON a CLI older than `config_dir`, `reason` and `cwd` sends
+    /// still reads: its session in the default directory, no directory of
+    /// its start, and an end of it with no reason, which forgets nothing.
     #[test]
     fn an_older_clis_session_report_still_reads() {
         for event in ["stop", "session-end"] {
             let old = format!(r#"{{"cmd":"agent_session","agent":"claude","session_id":"abc-1","event":"{event}"}}"#);
-            let cmux_protocol::Request::AgentSession { session_id, config_dir, reason, .. } = serde_json::from_str(&old).unwrap()
+            let cmux_protocol::Request::AgentSession { session_id, config_dir, reason, cwd, .. } =
+                serde_json::from_str(&old).unwrap()
             else {
                 panic!("not an agent session");
             };
-            assert_eq!((session_id.as_deref(), config_dir, reason), (Some("abc-1"), None, None));
+            assert_eq!((session_id.as_deref(), config_dir, reason, cwd), (Some("abc-1"), None, None, None));
         }
     }
 
@@ -2105,6 +2121,30 @@ mod tests {
         assert_eq!(hook_notify_kind("stop-failure", None, None), Some(Failed));
         assert_eq!(hook_notify_kind("prompt-submit", None, None), None);
         assert_eq!(hook_notify_kind("session-start", None, None), None);
+    }
+
+    #[test]
+    fn claude_reports_its_directory_only_when_it_starts() {
+        let dir = std::env::temp_dir().join("work").display().to_string();
+        let at = Some(dir.as_str());
+        assert_eq!(claude_launch_cwd("session-start", Some("startup"), at), Some(dir.clone()));
+        assert_eq!(claude_launch_cwd("session-start", Some("resume"), at), Some(dir.clone()));
+        assert_eq!(claude_launch_cwd("session-start", Some("startup"), None), None);
+    }
+
+    #[test]
+    fn claude_moving_after_its_start_leaves_the_pane_where_it_started() {
+        let dir = std::env::temp_dir().join("worktree").display().to_string();
+        let at = Some(dir.as_str());
+        // A clear or a compact restarts nothing; a source not named is not trusted.
+        for source in [Some("clear"), Some("compact"), None] {
+            assert_eq!(claude_launch_cwd("session-start", source, at), None, "{source:?}");
+        }
+        // Later hooks carry where the agent has `cd`-ed to since.
+        for event in ["stop", "prompt-submit", "notification", "post-tool"] {
+            assert_eq!(claude_launch_cwd(event, None, at), None, "{event}");
+            assert_eq!(claude_launch_cwd(event, Some("startup"), at), None, "{event}");
+        }
     }
 
     #[test]

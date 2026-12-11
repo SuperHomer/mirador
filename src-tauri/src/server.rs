@@ -354,6 +354,7 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
             reason,
             input_messages,
             turn_id,
+            cwd,
         } => {
             use cmux_core::agents::{hook_fits, hook_harness, hook_record};
             let harness = hook_harness(&agent).ok_or_else(|| format!("unknown agent `{agent}`"))?;
@@ -471,6 +472,14 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
                 // not kept: it named a place from where Claude started.
                 if harness == cmux_protocol::Harness::Claude {
                     entry.agent_config_dir = cmux_core::claude_integration::absolute_config_dir(config_dir);
+                }
+                // Where Claude started is the pane's directory, which its
+                // shell, busy running it, never reports, and where a
+                // restore resumes it. The CLI sends it only with a startup
+                // or resume SessionStart: later hooks follow the agent's
+                // `cd`. Saved and shown like the rest, below.
+                if let Some(cwd) = cwd.as_deref().filter(|_| harness == cmux_protocol::Harness::Claude) {
+                    entry.observe_agent_cwd(cwd);
                 }
                 // Only Claude Code's: the trail reads it as one of its own.
                 if let Some(path) = transcript_path

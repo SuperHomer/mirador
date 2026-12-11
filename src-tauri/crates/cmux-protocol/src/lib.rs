@@ -409,6 +409,9 @@ pub struct RemotePane {
 
 /// Automation socket request. One JSON object per line; `pane_id: None`
 /// targets the focused pane of the active tab.
+// One is read per socket line and handled at once, never stored in bulk,
+// so a large variant costs nothing worth boxing every hook's fields for.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
@@ -657,6 +660,13 @@ pub enum Request {
         /// notify `turn-id`). Absent from older CLIs.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn_id: Option<String>,
+        /// The directory Claude Code started in, sent with its SessionStart
+        /// on a startup or a resume (`agents::claude_launch_cwd`): the
+        /// agent pane's own, which its shell, busy running Claude, never
+        /// reports, and where a restore resumes it. Later hooks' `cwd`
+        /// follows the agent's `cd` and is not sent. Absent from older CLIs.
+        #[serde(default)]
+        cwd: Option<String>,
     },
     /// Starts an agent in a new pane (a split of the calling pane, or a new
     /// tab): plain Claude Code, or a role's harness, model and prompt.
