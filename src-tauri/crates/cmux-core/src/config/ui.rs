@@ -20,6 +20,7 @@ pub fn builtin_ui() -> UiColors {
         status_working: "#89b4fa".into(),
         status_needs_you: "#fab387".into(),
         status_idle: "#a6e3a1".into(),
+        status_background: "#94e2d5".into(),
         danger: "#f38ba8".into(),
         warn: "#f9e2af".into(),
         merged: "#cba6f7".into(),
@@ -59,6 +60,7 @@ pub fn devaslife_ui() -> UiColors {
         status_working: blue.into(),
         status_needs_you: orange.into(),
         status_idle: "#859900".into(), // green
+        status_background: "#2aa198".into(), // cyan
         danger: red.into(),
         warn: yellow.into(),
         merged: "#6c71c4".into(), // violet
@@ -91,6 +93,7 @@ pub fn catppuccin_latte_ui() -> UiColors {
         status_working: blue.into(),
         status_needs_you: peach.into(),
         status_idle: "#40a02b".into(), // green
+        status_background: "#179299".into(), // teal
         danger: red.into(),
         warn: yellow.into(),
         merged: "#8839ef".into(), // mauve
@@ -123,6 +126,7 @@ pub fn tokyo_night_ui() -> UiColors {
         status_working: blue.into(),
         status_needs_you: orange.into(),
         status_idle: "#9ece6a".into(), // green
+        status_background: "#7dcfff".into(), // cyan
         danger: red.into(),
         warn: yellow.into(),
         merged: "#bb9af7".into(), // magenta
@@ -155,6 +159,7 @@ pub fn gruvbox_dark_ui() -> UiColors {
         status_working: blue.into(),
         status_needs_you: orange.into(),
         status_idle: "#b8bb26".into(), // bright_green
+        status_background: "#8ec07c".into(), // bright_aqua
         danger: red.into(),
         warn: yellow.into(),
         merged: "#d3869b".into(), // bright_purple
@@ -190,6 +195,7 @@ pub fn nord_ui() -> UiColors {
         status_working: nord8.into(),
         status_needs_you: orange.into(),
         status_idle: "#a3be8c".into(), // nord14
+        status_background: "#88c0d0".into(), // nord8
         danger: red.into(),
         warn: yellow.into(),
         merged: "#b48ead".into(), // nord15
@@ -218,12 +224,13 @@ pub fn derive_ui(c: &ResolvedColors) -> UiColors {
     let ansi = |i: usize, fallback: &str| -> String {
         c.palette.get(i).filter(|p| rgb(p).is_some()).cloned().unwrap_or_else(|| fallback.to_string())
     };
-    let (red, green, yellow, blue, magenta) = (
+    let (red, green, yellow, blue, magenta, cyan) = (
         ansi(1, &builtin.danger),
         ansi(2, &builtin.status_idle),
         ansi(3, &builtin.warn),
         ansi(4, &builtin.accent),
         ansi(5, &builtin.merged),
+        ansi(6, &builtin.status_background),
     );
     // Orange, between the two: told apart from danger's red and warn's yellow.
     let needs_you = mix(&red, &yellow, 0.5);
@@ -252,6 +259,8 @@ pub fn derive_ui(c: &ResolvedColors) -> UiColors {
         status_working: blue,
         status_needs_you: needs_you,
         status_idle: green,
+        // The same cyan its sixth hue takes, as builtin's is its teal.
+        status_background: cyan,
         danger: red,
         warn: yellow,
         merged: magenta,
@@ -542,6 +551,7 @@ mod tests {
         let ui = derive_ui(&dracula());
         assert_eq!((ui.bg.as_str(), ui.text.as_str()), ("#282a36", "#f8f8f2"));
         assert_eq!((ui.danger.as_str(), ui.status_idle.as_str(), ui.warn.as_str()), ("#ff5555", "#50fa7b", "#f1fa8c"));
+        assert_eq!(ui.status_background, ui.categorical[5], "background is its teal hue");
         assert_eq!((ui.accent.as_str(), ui.status_working.as_str(), ui.merged.as_str()), ("#bd93f9", "#bd93f9", "#ff79c6"));
         // Needs-you between red and yellow, so it is neither.
         assert_ne!(ui.status_needs_you, ui.danger);

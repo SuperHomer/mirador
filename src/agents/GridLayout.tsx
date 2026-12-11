@@ -12,10 +12,10 @@ import { useConfigStore } from "../state/configStore";
 import { useUiStore, WallFilter } from "../state/uiStore";
 import { getTerminal } from "../terminal/registry";
 import { modelName, useAgentActivity } from "./ActivityPanel";
-import { AgentStatusBar } from "./AgentStatusBar";
-import { STATUS_LABEL, StatusMark, StatusPip, capitalize, shellList, waitingOn } from "./StatusMark";
+import { AgentStatusBar, Sheet } from "./AgentStatusBar";
+import { StatusMark, StatusPip, restStatus, shellList, statusWords } from "./StatusMark";
+import { ShellSheet } from "./ShellSheet";
 import { SubagentSheet } from "./SubagentSheet";
-import { elapsed } from "./time";
 import { AskingLine } from "./AskingLine";
 import { useLentTerminal } from "./useLentTerminal";
 import { SendNextTask } from "./SendNextTask";
@@ -81,7 +81,7 @@ export function GridLayout({
   const tiles =
     filter === "all"
       ? onPage
-      : onPage.filter((t) => ("kind" in t ? filter === "tools" : t.status === filter));
+      : onPage.filter((t) => ("kind" in t ? filter === "tools" : restStatus(t.status) === filter));
   const free = page === pages.length - 1 ? perTab - onPage.length : 0;
   // Where the free space is drawn: one cell cannot follow an L, so it takes
   // the empty rows below the tiles if there are any, else what is left of
@@ -189,10 +189,11 @@ function GridTile({
 }) {
   const pane = agent.paneId;
   const { hostRef, shown } = useLentTerminal(pane, visible, { fit: true });
-  const [sheetOpen, setSheetOpen] = useState(false);
+  const [sheet, setSheet] = useState<Sheet>(null);
   const { activity } = useAgentActivity(pane, visible && agent.hasActivity);
   const status = agent.status;
-  const shells = waitingOn(agent.background, true);
+  // What each shell runs: the status beside it already says how many.
+  const shells = agent.background.map((b) => b.summary).join("; ");
   const model = modelName(activity?.session.model ?? null) ?? modelName(agent.model);
   const task = agent.topic ?? activity?.session.tasks?.current ?? null;
   const focus = () => {
@@ -207,8 +208,7 @@ function GridTile({
           <span className="grid-tile-name">{agentLabel(agent)}</span>
           {status && (
             <span className={`grid-tile-status ${status}`}>
-              {STATUS_LABEL[status]}
-              {agent.sinceMs ? ` · ${elapsed(agent.sinceMs, now)}` : ""}
+              {statusWords(agent, now)}
             </span>
           )}
           <button className="grid-tile-focus" title="Show this agent large, in Focus" onClick={focus}>
@@ -217,12 +217,12 @@ function GridTile({
         </div>
         {status === "needsYou" ? (
           <AskingLine agent={agent} className="grid-tile-ask" />
-        ) : status === "idle" ? (
+        ) : restStatus(status) === "idle" ? (
           (shells || agent.topic || canSend) && (
             <div className="grid-tile-task grid-tile-idle">
               {(shells || agent.topic) && (
                 <span className="line-text" title={shells ? shellList(agent.background, now) : undefined}>
-                  {[shells && `${capitalize(shells)}.`, agent.topic && `Last: ${agent.topic}`].filter(Boolean).join(" ")}
+                  {[shells && `Running: ${shells}.`, agent.topic && `Last: ${agent.topic}`].filter(Boolean).join(" ")}
                 </span>
               )}
               {canSend && <SendNextTask pane={agent.paneId} label="Send next task…" />}
@@ -248,16 +248,17 @@ function GridTile({
           <div className="grid-tile-host" ref={hostRef} />
           {!shown && <span className="wall-term-missing">shown elsewhere</span>}
         </div>
-        {sheetOpen && (
-          <SubagentSheet activity={activity} now={now} onClose={() => setSheetOpen(false)} />
+        {sheet === "subagents" && <SubagentSheet activity={activity} now={now} onClose={() => setSheet(null)} />}
+        {sheet === "shells" && agent.background.length > 0 && (
+          <ShellSheet background={agent.background} now={now} onClose={() => setSheet(null)} />
         )}
       </div>
       <AgentStatusBar
         agent={agent}
         activity={activity}
         now={now}
-        sheetOpen={sheetOpen}
-        onToggleSheet={() => setSheetOpen(!sheetOpen)}
+        sheet={sheet}
+        onToggleSheet={(kind) => setSheet((s) => (s === kind ? null : kind))}
         compact
       />
     </div>

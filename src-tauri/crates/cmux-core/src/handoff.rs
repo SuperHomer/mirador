@@ -1011,6 +1011,9 @@ pub enum WaitEnd {
     NeedsYou,
     /// Its agent is gone: the pane is a shell again, or closed.
     Exited,
+    /// Its turn is over, with shells it started in the background still
+    /// running.
+    Background,
 }
 
 impl Wait {
@@ -1030,6 +1033,7 @@ impl Wait {
                 None
             }
             Some(AgentStatus::Idle) if self.seen_working || changed_since => Some(WaitEnd::Idle),
+            Some(AgentStatus::Background) if self.seen_working || changed_since => Some(WaitEnd::Background),
             Some(AgentStatus::NeedsYou) if self.seen_working || changed_since => Some(WaitEnd::NeedsYou),
             _ => None,
         }
@@ -2618,5 +2622,13 @@ ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path (off) · ctrl+r rena
         assert_eq!(Wait::default().observe(false, None, None), Some(WaitEnd::Exited));
         // No status at all (no hooks): only its exit ends the wait.
         assert_eq!(Wait::default().observe(true, None, None), None);
+        // Stopped with a shell still running: its own end, on the same
+        // rule as idle.
+        let mut shell = Wait { started_ms: 1000, seen_working: false };
+        assert_eq!(shell.observe(true, Some(Background), Some(500)), None);
+        assert_eq!(shell.observe(true, Some(Working), Some(1100)), None);
+        assert_eq!(shell.observe(true, Some(Background), Some(1200)), Some(WaitEnd::Background));
+        let mut quick = Wait { started_ms: 1000, seen_working: false };
+        assert_eq!(quick.observe(true, Some(Background), Some(1050)), Some(WaitEnd::Background));
     }
 }

@@ -21,6 +21,7 @@ import { getTerminal } from "../terminal/registry";
 import { FocusLayout } from "./FocusLayout";
 import { GridLayout } from "./GridLayout";
 import { EmptyWall } from "./EmptyWall";
+import { restStatus } from "./StatusMark";
 
 type Props = {
   /** The tab whose agents it shows, and in place of whose splits. */
@@ -81,7 +82,7 @@ function WallToolbar({
       ? agents.length + tools.length
       : f === "tools"
         ? tools.length
-        : agents.filter((a) => a.status === f).length;
+        : agents.filter((a) => restStatus(a.status) === f).length;
   return (
     <div className="wall-toolbar">
       {FILTERS.map(([f, label]) => (

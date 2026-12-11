@@ -3,8 +3,9 @@ import { AgentInfo, agentLabel, focusPane, markPaneRead, RailPosition, TabSnapsh
 import { useUiStore, WallFilter } from "../state/uiStore";
 import { getTerminal } from "../terminal/registry";
 import { useAgentActivity } from "./ActivityPanel";
-import { AgentStatusBar, ContextMeter } from "./AgentStatusBar";
-import { STATUS_LABEL, StatusMark, shellList, waitingOn } from "./StatusMark";
+import { AgentStatusBar, ContextMeter, Sheet } from "./AgentStatusBar";
+import { StatusMark, restStatus, shellList, statusWords, waitingOn } from "./StatusMark";
+import { ShellSheet } from "./ShellSheet";
 import { SubagentSheet } from "./SubagentSheet";
 import { elapsed } from "./time";
 import { AskingLine } from "./AskingLine";
@@ -179,12 +180,12 @@ export function FocusLayout({
   }, [keyboard, focusedPane]);
 
   const others = agents.filter(
-    (a) => a.paneId !== focusedPane && (filter === "all" || a.status === filter),
+    (a) => a.paneId !== focusedPane && (filter === "all" || restStatus(a.status) === filter),
   );
   const asking = others.filter((a) => a.status === "needsYou");
   // Agents with no known status are with the working: there is no telling.
   const working = others.filter((a) => a.status === "working" || !a.status);
-  const idle = others.filter((a) => a.status === "idle");
+  const idle = others.filter((a) => restStatus(a.status) === "idle");
   const otherTools = tools.filter(
     (t) => t.paneId !== focusedPane && (filter === "all" || filter === "tools"),
   );
@@ -348,10 +349,11 @@ function FocusedTile({
 }) {
   const pane = agent.paneId;
   const { hostRef, shown } = useLentTerminal(pane, visible, { fit: true });
-  const [sheetOpen, setSheetOpen] = useState(false);
+  const [sheet, setSheet] = useState<Sheet>(null);
   const { activity } = useAgentActivity(pane, visible && agent.hasActivity);
   const status = agent.status;
-  const shells = waitingOn(agent.background, true);
+  // What each shell runs: the status beside it already says how many.
+  const shells = agent.background.map((b) => b.summary).join("; ");
   const task = agent.topic ?? activity?.session.tasks?.current ?? null;
   return (
     <div className={`focus-tile${status ? ` ${status}` : ""}`}>
@@ -361,8 +363,7 @@ function FocusedTile({
           <span className="focus-name">{agentLabel(agent)}</span>
           {status && (
             <span className={`focus-status ${status}`}>
-              {STATUS_LABEL[status]}
-              {agent.sinceMs ? ` · ${elapsed(agent.sinceMs, now)}` : ""}
+              {statusWords(agent, now)}
             </span>
           )}
           {headTabs}
@@ -378,10 +379,10 @@ function FocusedTile({
           )}
         </div>
         {status === "needsYou" && <AskingLine agent={agent} className="focus-message" />}
-        {status === "idle" && (agent.sinceMs || canSend || shells) && (
+        {restStatus(status) === "idle" && (agent.sinceMs || canSend || shells) && (
           <div className="focus-note">
             <span className="line-text" title={shells ? shellList(agent.background, now) : undefined}>
-              {shells ? `Idle, ${shells}.` : "Idle."}
+              {shells ? `Running: ${shells}.` : "Idle."}
               {agent.sinceMs ? ` Its last turn ended ${elapsed(agent.sinceMs, now)} ago.` : ""}
             </span>
             {canSend && <SendNextTask pane={agent.paneId} label="Send next task…" />}
@@ -404,16 +405,17 @@ function FocusedTile({
           <div className="focus-term-host" ref={hostRef} />
           {!shown && <span className="wall-term-missing">shown elsewhere</span>}
         </div>
-        {sheetOpen && (
-          <SubagentSheet activity={activity} now={now} onClose={() => setSheetOpen(false)} />
+        {sheet === "subagents" && <SubagentSheet activity={activity} now={now} onClose={() => setSheet(null)} />}
+        {sheet === "shells" && agent.background.length > 0 && (
+          <ShellSheet background={agent.background} now={now} onClose={() => setSheet(null)} />
         )}
       </div>
       <AgentStatusBar
         agent={agent}
         activity={activity}
         now={now}
-        sheetOpen={sheetOpen}
-        onToggleSheet={() => setSheetOpen(!sheetOpen)}
+        sheet={sheet}
+        onToggleSheet={(kind) => setSheet((s) => (s === kind ? null : kind))}
       />
     </div>
   );
@@ -662,9 +664,9 @@ function FocusRibbon({
   const keep = (pane: string, matches: boolean) =>
     pane === focusedPane ? withSelected : matches;
   // Agents with no known status are with the working, as on the rail.
-  const group = (a: AgentInfo) => (a.status === "needsYou" ? 0 : a.status === "idle" ? 2 : 1);
+  const group = (a: AgentInfo) => (a.status === "needsYou" ? 0 : restStatus(a.status) === "idle" ? 2 : 1);
   const shownAgents = agents
-    .filter((a) => keep(a.paneId, filter === "all" || a.status === filter))
+    .filter((a) => keep(a.paneId, filter === "all" || restStatus(a.status) === filter))
     .sort((a, b) => group(a) - group(b));
   const shownTools = tools.filter((t) => keep(t.paneId, filter === "all" || filter === "tools"));
 
@@ -786,14 +788,14 @@ function IdleLine({
   const shells = waitingOn(agent.background, true);
   return (
     <div className="idle-line" title={`Show ${agentLabel(agent)} large`} onClick={() => onPick(agent.paneId)}>
-      <StatusMark status="idle" background={agent.background} small />
+      <StatusMark status={agent.status} background={agent.background} small />
       <span className="idle-name">{agentLabel(agent)}</span>
       <span className="idle-task" title={shells ? shellList(agent.background, now) : undefined}>
         {[shells, agent.topic].filter(Boolean).join(" · ")}
       </span>
       {canSend && <SendNextTask pane={agent.paneId} label="Send task" />}
       <ContextMeter activity={activity} />
-      {agent.sinceMs && <span className="idle-elapsed">{elapsed(agent.sinceMs, now)}</span>}
+      {agent.sinceMs && <span className={`idle-elapsed ${agent.status}`}>{elapsed(agent.sinceMs, now)}</span>}
     </div>
   );
 }

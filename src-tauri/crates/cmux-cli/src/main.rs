@@ -2279,8 +2279,8 @@ fn now_ms() -> u64 {
 }
 
 /// Polls `pane`'s agent until it has worked and stopped since `started`,
-/// then exits with what happened: 0 idle, 2 needs a person, 3 exited, 124
-/// timed out.
+/// then exits with what happened: 0 idle, 2 needs a person, 3 exited, 4
+/// waiting on shells it left running in the background, 124 timed out.
 /// Waits for a message `agent send` queued for `name` (`pane`), sent at
 /// `sent_ms`, to be worked on, as long as `timeout` seconds in all. Typed,
 /// its turn is the one it starts, not one the person's own prompt starts
@@ -2310,7 +2310,10 @@ fn wait_queued(name: &str, pane: &str, id: u64, sent_ms: u64, timeout: u64) -> R
                 sent_ms,
             );
             let (code, what) = match end {
-                Some(cmux_core::handoff::WaitEnd::Idle) => (0, "finished".to_string()),
+                // Ended by the message's turn, never by a status of shells.
+                Some(cmux_core::handoff::WaitEnd::Idle | cmux_core::handoff::WaitEnd::Background) => {
+                    (0, "finished".to_string())
+                }
                 Some(cmux_core::handoff::WaitEnd::NeedsYou) => (2, "is waiting on a person".to_string()),
                 Some(cmux_core::handoff::WaitEnd::Exited) => (3, "stopped: Codex exited before it finished the message".to_string()),
                 None if std::time::Instant::now() >= deadline => {
@@ -2361,9 +2364,17 @@ fn agent_wait(name: &str, pane: &str, started: u64, timeout: u64) -> Result<(), 
         let since = me.and_then(|a| a["sinceMs"].as_u64());
         if let Some(end) = wait.observe(me.is_some(), status, since) {
             let (code, what) = match end {
-                WaitEnd::Idle => (0, "finished"),
-                WaitEnd::NeedsYou => (2, "is waiting on a person"),
-                WaitEnd::Exited => (3, "exited"),
+                WaitEnd::Idle => (0, "finished".to_string()),
+                WaitEnd::NeedsYou => (2, "is waiting on a person".to_string()),
+                WaitEnd::Exited => (3, "exited".to_string()),
+                // Its turn is over but a shell is not: said, rather than
+                // waited out, because a shell whose end is never written
+                // would hold the wait until its timeout.
+                WaitEnd::Background => (
+                    4,
+                    me.and_then(|a| waiting_on(&a["background"]))
+                        .map_or_else(|| "is waiting on a background shell".to_string(), |w| format!("is {w}")),
+                ),
             };
             eprintln!("{name} {what}");
             std::process::exit(code);
@@ -2569,10 +2580,11 @@ fn render_agents(agents: &[serde_json::Value]) {
             Some("working") => "working",
             Some("needsYou") => "needs-you",
             Some("idle") => "idle",
+            Some("background") => "background",
             _ => "-",
         };
         let mut line = format!(
-            "{}  {:<9}  {:<11}  {:<12}  {}",
+            "{}  {:<10}  {:<11}  {:<12}  {}",
             a["paneId"].as_str().unwrap_or(""),
             status,
             a["harness"].as_str().unwrap_or("claude"),

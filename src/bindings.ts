@@ -294,7 +294,9 @@ export interface MarkdownPaneInfo {
   path: string;
 }
 
-export type AgentStatus = "working" | "needsYou" | "idle";
+/** `background`: its turn ended with shells it started in the background
+ *  still running. */
+export type AgentStatus = "working" | "needsYou" | "idle" | "background";
 
 /** A tool call an agent asks permission for, summed up as in its trail. */
 export interface Asking {
@@ -832,6 +834,7 @@ export interface UiColors {
   statusWorking: string;
   statusNeedsYou: string;
   statusIdle: string;
+  statusBackground: string;
   danger: string;
   warn: string;
   merged: string;
