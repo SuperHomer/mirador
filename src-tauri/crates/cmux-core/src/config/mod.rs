@@ -64,6 +64,11 @@ pub struct Config {
     /// the next launch. On unless set to `false`; read when a pane opens,
     /// so changing it applies to new panes.
     pub persist_sessions: Option<bool>,
+    /// Windows only: let panes start in the Windows folder (`%SystemRoot%`)
+    /// or its System32. Off unless set to `true`: a pane saved there starts
+    /// in `defaultCwd` or the home folder, and the app leaves that folder
+    /// when it starts.
+    pub allow_system_folder: Option<bool>,
     /// Windows only: the ConPTY panes run under, "auto" (the default: the
     /// first conpty.dll Windows finds, PATH included, else the system's),
     /// "system", or the absolute path of a folder holding conpty.dll and
@@ -248,6 +253,18 @@ pub fn persist_sessions() -> bool {
 /// on by default since.
 fn persist_sessions_in(cfg: &Config) -> bool {
     cfg.persist_sessions.unwrap_or(true)
+}
+
+/// The `allowSystemFolder` key: whether panes may start in Windows' own
+/// folder. Read when a pane starts and when the app starts.
+pub fn allow_system_folder() -> bool {
+    allow_system_folder_in(&load().0)
+}
+
+/// Off unless the user said `true`: a process started in `%SystemRoot%`
+/// loses the person's project, so running one there has to be asked for.
+fn allow_system_folder_in(cfg: &Config) -> bool {
+    cfg.allow_system_folder.unwrap_or(false)
 }
 
 /// Where a new tab's first pane starts, from the `defaultCwd` config key.
@@ -1078,6 +1095,15 @@ mod tests {
         assert!(persist_sessions_in(&on));
         let off: Config = serde_json::from_str(r#"{ "persistSessions": false }"#).unwrap();
         assert!(!persist_sessions_in(&off));
+    }
+
+    #[test]
+    fn the_system_folder_is_refused_unless_allowed() {
+        assert!(!allow_system_folder_in(&Config::default()));
+        let on: Config = serde_json::from_str(r#"{ "allowSystemFolder": true }"#).unwrap();
+        assert!(allow_system_folder_in(&on));
+        let off: Config = serde_json::from_str(r#"{ "allowSystemFolder": false }"#).unwrap();
+        assert!(!allow_system_folder_in(&off));
     }
 
     #[test]

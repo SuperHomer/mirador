@@ -122,6 +122,8 @@ pub fn settings() -> Vec<Setting> {
             "Where a new tab's first pane starts; splits inherit their pane's directory."),
         setting("persistSessions", "Terminal", Bool, "true",
             "Keep terminals running when Mirador quits, and reattach to them next launch. Applies to new panes."),
+        setting("allowSystemFolder", "Terminal", Bool, "false",
+            "Windows only: let panes start in the Windows folder (C:\\Windows) or System32. Off, a pane saved there starts in defaultCwd or your home folder instead, and Mirador leaves that folder when it starts."),
         setting("conpty", "Terminal", choice(&["auto", "system"]), "auto",
             "Windows only: the ConPTY panes run under. auto loads the first conpty.dll Windows finds, one on PATH included; system is Windows' own; or a folder with conpty.dll and OpenConsole.exe. Applies to new panes; with persistSessions off, after a restart."),
         setting("agentsPerTab", "Agents", SettingKind::Choice { options: vec![option(json!(4)), option(json!(6)), option(json!(9))] }, "4",

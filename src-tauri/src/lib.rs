@@ -164,9 +164,13 @@ fn live_holders(workspace: &mut Workspace) -> HashSet<String> {
 
 /// Moves the app out of Windows' own folder, to the person's home: opened
 /// from a shortcut with an empty "Start in", Mirador runs in `%SystemRoot%`,
-/// and so would anything it starts without a folder of its own.
+/// and so would anything it starts without a folder of its own. Unless
+/// `allowSystemFolder` says to stay.
 #[cfg(windows)]
 fn leave_system_root() {
+    if cmux_core::config::allow_system_folder() {
+        return;
+    }
     let (Ok(here), Ok(root)) = (std::env::current_dir(), std::env::var("SystemRoot")) else { return };
     if !cmux_core::cwd::is_in_system_root(&here.to_string_lossy(), &root) {
         return;
