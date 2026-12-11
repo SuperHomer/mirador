@@ -354,10 +354,13 @@ fn a_narrow_panes_wrapped_prompt_comes_back_as_it_was() {
     });
     sb.quit();
     sb.launch();
-    let after = sb.wait_for_screen(&pane, "the restored screen", LONG, |s| s.contains("──── session restored ────"));
+    // The banner wraps too in a pane narrower than it: its head alone stays
+    // on its first row.
+    let banner = "──── session";
+    let after = sb.wait_for_screen(&pane, "the restored screen", LONG, |s| s.contains(banner));
     let block: Vec<&str> = before.trim_end().lines().map(str::trim_end).skip_while(|l| l.is_empty()).collect();
     let after: Vec<&str> = after.lines().map(str::trim_end).collect();
-    let restored = after.iter().position(|l| l.contains("──── session restored ────")).unwrap();
+    let restored = after.iter().position(|l| l.contains(banner)).unwrap();
     assert_eq!(after[restored.saturating_sub(block.len())..restored], block[..], "before the quit:\n{before}\nafter:\n{}", after.join("\n"));
 }
 
