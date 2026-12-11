@@ -370,7 +370,8 @@ export const TerminalPane = memo(function TerminalPane({
           // must not mark the pane restored — the live mount does that.
           if (disposed) return;
           restoredScrollback.add(paneId);
-          if (saved) {
+          // An empty file is no session to say was restored.
+          if (saved?.data) {
             // Replayed at the size it was saved at, the only one its
             // serialized form is right at (`saveAllScrollbacks`), not at the
             // size the pane mounted at; Mirador's line after it at least as

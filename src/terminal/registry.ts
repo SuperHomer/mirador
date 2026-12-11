@@ -3,6 +3,10 @@
 // a pane's terminal to draw it somewhere else.
 import type { IBuffer, IBufferCell, IBufferLine } from "@xterm/xterm";
 import { Terminal } from "@xterm/xterm";
+// `clippedToWidth` takes effect only while this addon reads a buffer
+// through `buffer.normal`/`alternate`/`active`, `getLine`, and a line's
+// `length` and `getCell`. Re-check that when bumping @xterm/xterm or
+// @xterm/addon-serialize: nothing else would notice a save gone unclipped.
 import { SerializeAddon } from "@xterm/addon-serialize";
 import { SearchAddon } from "@xterm/addon-search";
 import { storeScrollback, type SavedSize } from "../bindings";
@@ -16,6 +20,8 @@ export interface Fitter {
 interface Entry {
   term: Terminal;
   serialize: SerializeAddon;
+  /** Reads the terminal as it is, for a save the clipped read failed. */
+  serializePlain: SerializeAddon;
   fit: Fitter;
   search: SearchAddon;
   /** The pane's own container, where the terminal lives when not lent. */
@@ -64,9 +70,12 @@ export function registerTerminal(
   // `clippedToWidth`.
   const serialize = new SerializeAddon();
   serialize.activate(clippedToWidth(term));
+  const serializePlain = new SerializeAddon();
+  serializePlain.activate(term);
   const entry: Entry = {
     term,
     serialize,
+    serializePlain,
     fit,
     search,
     home,
@@ -259,6 +268,9 @@ export function registeredPanes(): string[] {
  */
 const SIZE_RECORD = "\x1b]5379;mirador-size=";
 
+/** A clipped save has failed this run, and said so. */
+let clippedSaveFailed = false;
+
 /**
  * Persist the scrollback of every pane that changed since its last save
  * (30s tick + window blur). Serializing 10k lines blocks the renderer, so
@@ -276,12 +288,30 @@ export function saveAllScrollbacks(maxLines = 10_000) {
   for (const [paneId, entry] of terminals) {
     if (!entry.dirty) continue;
     try {
-      const data = entry.serialize.serialize({ scrollback: maxLines });
+      const data = serializeForSave(entry, maxLines);
       entry.dirty = false;
       if (data) void storeScrollback(paneId, scrollbackRecord(entry.term) + data);
     } catch {
       /* pane mid-teardown */
     }
+  }
+}
+
+/**
+ * The terminal's contents for a save, clipped to its width; unclipped if
+ * the clipped read fails, which a change in how the serializer reads a
+ * buffer could make it do. A save unclipped is still a save; losing it is
+ * worse.
+ */
+function serializeForSave(entry: Entry, maxLines: number): string {
+  try {
+    return entry.serialize.serialize({ scrollback: maxLines });
+  } catch (err) {
+    if (!clippedSaveFailed) {
+      clippedSaveFailed = true;
+      console.warn("mirador: clipped scrollback save failed, saving unclipped", err);
+    }
+    return entry.serializePlain.serialize({ scrollback: maxLines });
   }
 }
 
