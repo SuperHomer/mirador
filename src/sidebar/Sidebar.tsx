@@ -31,7 +31,7 @@ import { useWorkspaceStore } from "../state/workspaceStore";
 import { reportFailure, useUiStore } from "../state/uiStore";
 import { useClaudeStore } from "../state/claudeStore";
 import { opensInTab, useConfigStore } from "../state/configStore";
-import { STATUS_LABEL, StatusMark, StatusPips } from "../agents/StatusMark";
+import { STATUS_LABEL, StatusMark, StatusPips, restStatus } from "../agents/StatusMark";
 import { elapsed, useNow } from "../agents/time";
 import { AskingLine } from "../agents/AskingLine";
 import { showOnWall } from "../agents/showOnWall";
@@ -712,7 +712,7 @@ function AgentRow({
   const classes = [
     "agent-row",
     status === "needsYou" && "needs-you",
-    status === "idle" && "idle",
+    restStatus(status) === "idle" && "idle",
     shown && (click === "wall" ? "pinned" : "active"),
   ];
   return (

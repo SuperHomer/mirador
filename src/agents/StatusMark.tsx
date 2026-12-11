@@ -5,13 +5,22 @@ export const STATUS_LABEL: Record<AgentStatus, string> = {
   working: "working",
   needsYou: "needs you",
   idle: "idle",
+  background: "background",
 };
 
 const CLASS: Record<AgentStatus, string> = {
   working: "working",
   needsYou: "needs-you",
   idle: "idle",
+  // Drawn as idle until it has a look of its own.
+  background: "idle",
 };
+
+/** The status a filter or a grouping goes by: an agent waiting on
+ *  background shells is with the idle, its turn over. */
+export function restStatus(status: AgentStatus | null | undefined): AgentStatus | null | undefined {
+  return status === "background" ? "idle" : status;
+}
 
 /** What an idle agent still waits on, in words: "waiting on 1
  *  background shell", and with `summaries` what each runs after a colon.
@@ -38,7 +47,7 @@ export function shellList(background: BackgroundTask[] | undefined, now = Date.n
  *  an idle agent waits on. */
 function markLabel(status: AgentStatus | null | undefined, background: BackgroundTask[] | undefined) {
   const label = status ? STATUS_LABEL[status] : "status unknown";
-  const waiting = status === "idle" ? waitingOn(background) : null;
+  const waiting = status === "background" ? waitingOn(background) : null;
   if (!waiting) return { label, title: label };
   return { label: `${label}, ${waiting}`, title: `${label}, ${waiting}:\n${shellList(background)}` };
 }

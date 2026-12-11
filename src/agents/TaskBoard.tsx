@@ -28,7 +28,7 @@ import { useWorkspaceStore } from "../state/workspaceStore";
 import { percent, useAgentActivity } from "./ActivityPanel";
 import { AskingLine } from "./AskingLine";
 import { showOnWall } from "./showOnWall";
-import { STATUS_LABEL, StatusMark, shellList, waitingOn } from "./StatusMark";
+import { STATUS_LABEL, StatusMark, restStatus, shellList, waitingOn } from "./StatusMark";
 import { elapsed } from "./time";
 
 type Props = {
@@ -455,7 +455,7 @@ function AddCard({ tabId, agents, onClose }: { tabId: string; agents: AgentInfo[
         <button className="tb-popover-primary" disabled={!title.trim()} onClick={() => void add(false)}>
           Add
         </button>
-        {to?.status === "idle" && (
+        {restStatus(to?.status) === "idle" && (
           <button className="tb-popover-secondary" disabled={!title.trim()} onClick={() => void add(true)}>
             Add and send
           </button>
@@ -671,12 +671,12 @@ function LaneRow({
           </div>
           {a.status && (
             <div
-              className={`tb-lane-meta ${a.status}`}
-              title={a.status === "idle" && a.background.length > 0 ? shellList(a.background, now) : undefined}
+              className={`tb-lane-meta ${restStatus(a.status)}`}
+              title={a.status === "background" ? shellList(a.background, now) : undefined}
             >
               {STATUS_LABEL[a.status]}
               {a.sinceMs ? ` · ${elapsed(a.sinceMs, now)}` : ""}
-              {a.status === "idle" && waitingOn(a.background) ? `, ${waitingOn(a.background)}` : ""}
+              {a.status === "background" && waitingOn(a.background) ? `, ${waitingOn(a.background)}` : ""}
             </div>
           )}
         </>
@@ -693,7 +693,7 @@ function LaneRow({
       {COLUMNS.map(([column]) => {
         const here = cards.filter((c) => c.column === column).sort((x, y) => y.updatedMs - x.updatedMs);
         const shown = column === "done" && !everything ? doneToday(here, now) : here;
-        const idleTarget = column === "todo" && here.length === 0 && a?.status === "idle" && unassigned.length > 0;
+        const idleTarget = column === "todo" && here.length === 0 && !!a && restStatus(a.status) === "idle" && unassigned.length > 0;
         return (
           <div key={column} className={`tb-lane-cell ${column}`}>
             {shown.map((c) => card(c, true))}
@@ -895,7 +895,7 @@ function AssignMenu({ card, agents }: { card: TaskCard; agents: AgentInfo[] }) {
   const [open, setOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const close = useCallback(() => setOpen(false), []);
-  const rank = (a: AgentInfo) => (a.status === "idle" ? 0 : a.status === "needsYou" ? 2 : 1);
+  const rank = (a: AgentInfo) => (restStatus(a.status) === "idle" ? 0 : a.status === "needsYou" ? 2 : 1);
   const sorted = [...agents].sort((a, b) => rank(a) - rank(b));
   return (
     <span className="tb-popover-anchor">

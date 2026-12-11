@@ -4,7 +4,7 @@ import { useUiStore, WallFilter } from "../state/uiStore";
 import { getTerminal } from "../terminal/registry";
 import { useAgentActivity } from "./ActivityPanel";
 import { AgentStatusBar, ContextMeter } from "./AgentStatusBar";
-import { STATUS_LABEL, StatusMark, shellList, waitingOn } from "./StatusMark";
+import { STATUS_LABEL, StatusMark, restStatus, shellList, waitingOn } from "./StatusMark";
 import { SubagentSheet } from "./SubagentSheet";
 import { elapsed } from "./time";
 import { AskingLine } from "./AskingLine";
@@ -179,12 +179,12 @@ export function FocusLayout({
   }, [keyboard, focusedPane]);
 
   const others = agents.filter(
-    (a) => a.paneId !== focusedPane && (filter === "all" || a.status === filter),
+    (a) => a.paneId !== focusedPane && (filter === "all" || restStatus(a.status) === filter),
   );
   const asking = others.filter((a) => a.status === "needsYou");
   // Agents with no known status are with the working: there is no telling.
   const working = others.filter((a) => a.status === "working" || !a.status);
-  const idle = others.filter((a) => a.status === "idle");
+  const idle = others.filter((a) => restStatus(a.status) === "idle");
   const otherTools = tools.filter(
     (t) => t.paneId !== focusedPane && (filter === "all" || filter === "tools"),
   );
@@ -378,7 +378,7 @@ function FocusedTile({
           )}
         </div>
         {status === "needsYou" && <AskingLine agent={agent} className="focus-message" />}
-        {status === "idle" && (agent.sinceMs || canSend || shells) && (
+        {restStatus(status) === "idle" && (agent.sinceMs || canSend || shells) && (
           <div className="focus-note">
             <span className="line-text" title={shells ? shellList(agent.background, now) : undefined}>
               {shells ? `Idle, ${shells}.` : "Idle."}
@@ -662,9 +662,9 @@ function FocusRibbon({
   const keep = (pane: string, matches: boolean) =>
     pane === focusedPane ? withSelected : matches;
   // Agents with no known status are with the working, as on the rail.
-  const group = (a: AgentInfo) => (a.status === "needsYou" ? 0 : a.status === "idle" ? 2 : 1);
+  const group = (a: AgentInfo) => (a.status === "needsYou" ? 0 : restStatus(a.status) === "idle" ? 2 : 1);
   const shownAgents = agents
-    .filter((a) => keep(a.paneId, filter === "all" || a.status === filter))
+    .filter((a) => keep(a.paneId, filter === "all" || restStatus(a.status) === filter))
     .sort((a, b) => group(a) - group(b));
   const shownTools = tools.filter((t) => keep(t.paneId, filter === "all" || filter === "tools"));
 
@@ -786,7 +786,7 @@ function IdleLine({
   const shells = waitingOn(agent.background, true);
   return (
     <div className="idle-line" title={`Show ${agentLabel(agent)} large`} onClick={() => onPick(agent.paneId)}>
-      <StatusMark status="idle" background={agent.background} small />
+      <StatusMark status={agent.status} background={agent.background} small />
       <span className="idle-name">{agentLabel(agent)}</span>
       <span className="idle-task" title={shells ? shellList(agent.background, now) : undefined}>
         {[shells, agent.topic].filter(Boolean).join(" · ")}

@@ -679,9 +679,15 @@ impl PaneMeta {
     }
 
     /// What the agent is doing: what its hooks said, else what Claude
-    /// Code's session file says.
+    /// Code's session file says. An idle agent with background shells
+    /// still listed is Background: its turn ended, but something it
+    /// started runs on.
     pub fn status(&self) -> Option<cmux_protocol::AgentStatus> {
-        self.agent_status.or(self.agent_session_status)
+        use cmux_protocol::AgentStatus::{Background, Idle};
+        match self.agent_status.or(self.agent_session_status) {
+            Some(Idle) if !self.agent_background.is_empty() => Some(Background),
+            status => status,
+        }
     }
 }
 
@@ -1628,6 +1634,33 @@ mod tests {
         // Gone with the agent.
         m.clear_agent();
         assert_eq!((m.agent_name, m.agent_session_status, m.agent_pid), (None, None, None));
+    }
+
+    #[test]
+    fn an_idle_agent_with_background_shells_is_background_until_they_end() {
+        use cmux_protocol::AgentStatus::{Background, Idle, Working};
+        let mut m = PaneMeta::default();
+        hook(&mut m, "stop", None, None, 1_000);
+        m.agent_background = vec![cmux_protocol::BackgroundTask {
+            id: "b1".into(),
+            summary: "Run the tests".into(),
+            started_ms: Some(900),
+        }];
+        assert_eq!(m.status(), Some(Background));
+        // The status kept is the hook's: only what is shown is derived.
+        assert_eq!(m.agent_status, Some(Idle));
+        // The last shell ends.
+        m.agent_background.clear();
+        assert_eq!(m.status(), Some(Idle));
+        // A turn starts with one still listed: working, and the shells go.
+        m.agent_background = vec![cmux_protocol::BackgroundTask {
+            id: "b2".into(),
+            summary: "Serve".into(),
+            started_ms: None,
+        }];
+        hook(&mut m, "prompt-submit", None, None, 2_000);
+        assert_eq!(m.status(), Some(Working));
+        assert!(m.agent_background.is_empty());
     }
 
     /// What `mira claude-hook <event>` does to a pane's status, at `at`.

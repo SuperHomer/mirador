@@ -13,7 +13,7 @@ import { useUiStore, WallFilter } from "../state/uiStore";
 import { getTerminal } from "../terminal/registry";
 import { modelName, useAgentActivity } from "./ActivityPanel";
 import { AgentStatusBar } from "./AgentStatusBar";
-import { STATUS_LABEL, StatusMark, StatusPip, capitalize, shellList, waitingOn } from "./StatusMark";
+import { STATUS_LABEL, StatusMark, StatusPip, capitalize, restStatus, shellList, waitingOn } from "./StatusMark";
 import { SubagentSheet } from "./SubagentSheet";
 import { elapsed } from "./time";
 import { AskingLine } from "./AskingLine";
@@ -81,7 +81,7 @@ export function GridLayout({
   const tiles =
     filter === "all"
       ? onPage
-      : onPage.filter((t) => ("kind" in t ? filter === "tools" : t.status === filter));
+      : onPage.filter((t) => ("kind" in t ? filter === "tools" : restStatus(t.status) === filter));
   const free = page === pages.length - 1 ? perTab - onPage.length : 0;
   // Where the free space is drawn: one cell cannot follow an L, so it takes
   // the empty rows below the tiles if there are any, else what is left of
@@ -217,7 +217,7 @@ function GridTile({
         </div>
         {status === "needsYou" ? (
           <AskingLine agent={agent} className="grid-tile-ask" />
-        ) : status === "idle" ? (
+        ) : restStatus(status) === "idle" ? (
           (shells || agent.topic || canSend) && (
             <div className="grid-tile-task grid-tile-idle">
               {(shells || agent.topic) && (

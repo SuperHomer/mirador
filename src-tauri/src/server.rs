@@ -452,6 +452,23 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
             // heard of now, which are repaired below, after Claude read them,
             // nor a relative one, never repaired: asked of the one reported.
             let marks = starts && cmux_core::claude_integration::hooks_were_ready(config_dir.as_deref(), &state.repaired_claude_dirs.lock().unwrap());
+            // Only Claude Code's: the trail reads it as one of its own.
+            let reported_transcript = transcript_path
+                .filter(|_| harness == cmux_protocol::Harness::Claude)
+                .map(std::path::PathBuf::from)
+                .filter(|p| session_id.as_deref().is_some_and(|id| cmux_core::transcript::is_transcript_of(p, id)));
+            // What an idle agent still waits on: the shells it left in the
+            // background, read as its turn ends — before the status is
+            // applied, and set with it, so that nothing sees it idle
+            // without them (`agent wait` would take it for finished).
+            let background = if turn_ended {
+                let path = reported_transcript
+                    .clone()
+                    .or_else(|| state.meta.lock().unwrap().get(&pane).and_then(|m| m.agent_transcript.clone()));
+                path.map(|p| state.trails.lock().unwrap().read(&p).map(|t| t.background().to_vec()).unwrap_or_default())
+            } else {
+                None
+            };
             let turn = {
                 let mut meta = state.meta.lock().unwrap();
                 if !hook_fits(harness, meta.get(&pane).and_then(|m| m.harness())) {
@@ -481,16 +498,14 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
                 if let Some(cwd) = cwd.as_deref().filter(|_| harness == cmux_protocol::Harness::Claude) {
                     entry.observe_agent_cwd(cwd);
                 }
-                // Only Claude Code's: the trail reads it as one of its own.
-                if let Some(path) = transcript_path
-                    .filter(|_| harness == cmux_protocol::Harness::Claude)
-                    .map(std::path::PathBuf::from)
-                    .filter(|p| session_id.as_deref().is_some_and(|id| cmux_core::transcript::is_transcript_of(p, id)))
-                {
+                if let Some(path) = reported_transcript {
                     entry.agent_transcript = Some(path);
                 }
                 entry.apply_agent_report(model, context_tokens, context_window);
                 entry.apply_hook_status(event.as_deref(), status, message.clone(), crate::runs::now_ms());
+                if let Some(background) = background {
+                    entry.agent_background = cmux_core::trail::since_start(background, entry.agent_session_started_ms);
+                }
                 if event.as_deref().is_some_and(|e| cmux_core::agents::marks_session_start(e, source.as_deref())) {
                     entry.agent_session_started_ms = Some(crate::runs::now_ms());
                     entry.agent_background.clear();
@@ -511,15 +526,6 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
                 let asking = state.trails.lock().unwrap().read(&path).and_then(|t| t.asking());
                 if let Some(entry) = state.meta.lock().unwrap().get_mut(&pane) {
                     entry.agent_asking = asking;
-                }
-            }
-            // What an idle agent still waits on: the shells it left in the
-            // background, read as its turn ends.
-            if let Some(path) = transcript.clone().filter(|_| turn_ended) {
-                let background = state.trails.lock().unwrap().read(&path).map(|t| t.background().to_vec());
-                if let Some(entry) = state.meta.lock().unwrap().get_mut(&pane) {
-                    entry.agent_background =
-                        cmux_core::trail::since_start(background.unwrap_or_default(), entry.agent_session_started_ms);
                 }
             }
             if permission {

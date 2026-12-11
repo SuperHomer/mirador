@@ -633,8 +633,9 @@ leaves replies out, and a closing line with the session and its
 subagents together.
 
 For Claude Code, `agent list` reads what the hooks reported: `working`, `needs-you` (with the
-message, e.g. the tool awaiting permission), `idle`, or `-` before the first
-hook. `--json` adds the cwd, branch and when the status last changed,
+message, e.g. the tool awaiting permission), `idle`, `background` (its
+turn ended with shells it started in the background still running, named
+after it), or `-` before the first hook. `--json` adds the cwd, branch and when the status last changed,
 and for a Claude Code agent here the account it runs on: `account`, its
 usage row's label, and `claudeConfigDir`, null on the default account.
 
@@ -895,7 +896,7 @@ team's page and Import… beside Teams, through the system's file dialogs.
 ```bash
 mira agent send <name|pane> <message…> [--force] [--now] [--title <t>] [--wait [--timeout N]]
 mira agent send-queued <name|pane>            # type its queued messages now
-mira agent wait <name|pane> [--timeout N]     # 0 idle, 2 needs you, 3 exited, 124 timeout
+mira agent wait <name|pane> [--timeout N]     # 0 idle, 2 needs you, 3 exited, 4 waiting on background shells, 124 timeout
 mira agent clear [name | --pane <id>] [--force]  # a new conversation; this pane's agent by default
 ```
 
@@ -1048,7 +1049,11 @@ after it started, or after it saw the agent working — so a wait begun
 right after a `send` does not end on the idle from before the message. It
 reads status from the hooks `mira hooks setup` wires (Claude Code's,
 Codex's notify, Pi's extension, OpenCode's plugin, agy's hooks); an agent
-without them only ends a wait by exiting.
+without them only ends a wait by exiting. An agent whose turn ended with
+shells still running in the background ends it with exit 4, naming them
+(`dev is waiting on 1 background shell: Run the tests`), rather than
+waiting for them: a shell whose end is never written would hold the wait
+until its timeout. Another `wait` waits for its next change.
 
 `clear` finds the agent as `send` does and types its harness's
 new-conversation command as plain keystrokes — `/clear` for Claude Code,
@@ -1080,7 +1085,8 @@ tab `<team>/<name>` or its pane id — or `you`), the agent it went to (its
 team member name, else its session's, else its role's, else its
 harness's: `claude`, `codex`), and
 its tab and team. It logs a Claude Code agent's turn ending when its
-status changes: working or needs-you to idle is done, anything to
+status changes: working or needs-you to idle (or to background, its
+shells still running) is done, anything to
 needs-you is needs-you, needs-you back to working is a resume — that
 status from its hooks or else its session file. A Codex agent has no
 status, but writes each turn's end to its rollout (see *The trail*

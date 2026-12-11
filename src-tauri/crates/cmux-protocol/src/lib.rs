@@ -1418,6 +1418,10 @@ pub enum AgentStatus {
     NeedsYou,
     /// Finished its turn, waiting for the next prompt.
     Idle,
+    /// Finished its turn with shells it started in the background still
+    /// running. Never reported by a hook: derived from Idle and the
+    /// shells listed (`PaneMeta::status`).
+    Background,
 }
 
 /// What an agent's notification is about.
