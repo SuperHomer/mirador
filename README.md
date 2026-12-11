@@ -500,6 +500,11 @@ where there is nothing to inherit: a new tab, the first pane on a fresh
 install, and the tab Mirador recreates when you close the last one. A
 restored session keeps each pane's own saved directory.
 
+On Windows, a pane never starts in the Windows folder (`C:\Windows`) or
+its `System32`: one saved there starts in `defaultCwd` or your home folder
+instead, and Mirador leaves that folder when it starts.
+`"allowSystemFolder": true` lets panes start there.
+
 ## The sidebar's and Focus's widths
 
 Drag the sidebar's right edge, or the edge between the agent Focus shows
