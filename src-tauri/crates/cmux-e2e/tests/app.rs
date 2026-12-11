@@ -292,9 +292,10 @@ fn a_shell_panes_screen_comes_back_from_its_save() {
     restored(&sb, &pane, &marker);
 }
 
-/// A save naming a size no pane could have, as an edited or corrupt file
-/// can, is replayed at the pane's own size: never one of a hundred million
-/// cells, which would stall the page.
+/// A save whose record names a size no pane could have, as an edited or
+/// corrupt file can, still comes back, and the app answers after it. It
+/// passes unclamped too, only slower: the limit itself is pinned in
+/// cmux-core (`read_scrollback`).
 #[test]
 fn a_save_naming_a_huge_size_still_comes_back() {
     e2e!();
