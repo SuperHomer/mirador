@@ -273,6 +273,74 @@ fn a_shell_panes_directory_is_kept_across_a_restart() {
     assert_eq!(shown(&sb).as_deref(), Some(dir.as_str()));
 }
 
+/// A shell pane's screen is saved, with the size it was taken at, and
+/// comes back after a restart from that file: `persistSessions` is off,
+/// so no holder keeps the shell, and the replay is all there is.
+#[test]
+fn a_shell_panes_screen_comes_back_from_its_save() {
+    e2e!();
+    let (mut sb, pane, marker, saved) = saved_screen("scrollback");
+    let record = String::from_utf8_lossy(&saved[..saved.len().min(40)]).into_owned();
+    let size = record
+        .strip_prefix("\x1b]5379;mirador-size=")
+        .and_then(|r| r.split_once('\x07'))
+        .and_then(|(size, _)| size.split_once('x'))
+        .and_then(|(c, r)| Some((c.parse::<u16>().ok()?, r.parse::<u16>().ok()?)));
+    let Some((cols, rows)) = size else { sb.fail(&format!("no size record: {record:?}")) };
+    assert!((20..=500).contains(&cols) && (5..=500).contains(&rows), "{cols}x{rows}");
+    sb.launch();
+    restored(&sb, &pane, &marker);
+}
+
+/// A save naming a size no pane could have, as an edited or corrupt file
+/// can, is replayed at the pane's own size: never one of a hundred million
+/// cells, which would stall the page.
+#[test]
+fn a_save_naming_a_huge_size_still_comes_back() {
+    e2e!();
+    let (mut sb, pane, marker, saved) = saved_screen("scrollhuge");
+    let text = String::from_utf8(saved).unwrap();
+    let end = text.find('\x07').expect("a size record");
+    let data = &text[end + 1..];
+    std::fs::write(scrollback_file(&sb, &pane), format!("\x1b]5379;mirador-size=9999x9999\x07{data}")).unwrap();
+    sb.launch();
+    restored(&sb, &pane, &marker);
+    assert!(sb.request(Request::ListTabs).is_ok(), "the app still answers");
+}
+
+/// A sandbox whose one shell pane printed a marker, saved and quit: the
+/// marker, and the pane's scrollback file as it was saved.
+fn saved_screen(name: &str) -> (Sandbox, String, String, Vec<u8>) {
+    let mut sb = Sandbox::new(name);
+    sb.launch();
+    let pane = sb.first_pane();
+    sb.wait_for("the pane to mount", LONG, || sb.screen(&pane));
+    let marker = format!("restore-me-{}", std::process::id());
+    // Printed in two halves, so the echoed command line is not the marker.
+    sb.type_into(&pane, &format!("echo restore-me-$(( {} ))\r", std::process::id()));
+    sb.wait_for_screen(&pane, "the marker", LONG, |s| s.lines().any(|l| l.trim() == marker));
+    // The page saves every 30s, and not on a quit.
+    let saved = sb.wait_for("the scrollback to be saved", LONG, || {
+        std::fs::read(scrollback_file(&sb, &pane)).ok().filter(|b| String::from_utf8_lossy(b).contains(&marker))
+    });
+    sb.quit();
+    (sb, pane, marker, saved)
+}
+
+/// Waits for `pane` to show `marker` again, under the line a restore adds.
+fn restored(sb: &Sandbox, pane: &str, marker: &str) {
+    assert_eq!(sb.panes(), vec![pane.to_string()]);
+    let screen = sb.wait_for_screen(pane, "the restored screen", LONG, |s| s.contains("──── session restored ────"));
+    let at = |text: &str| screen.find(text).unwrap();
+    assert!(screen.lines().any(|l| l.trim() == marker), "{screen}");
+    assert!(at(marker) < at("──── session restored ────"), "{screen}");
+}
+
+/// Where the app saves `pane`'s scrollback in this sandbox.
+fn scrollback_file(sb: &Sandbox, pane: &str) -> std::path::PathBuf {
+    sb.home.join("Library/Application Support/Mirador/scrollback").join(format!("{pane}.scrollback"))
+}
+
 /// The pane's entry in the session file, once one is saved.
 fn saved_pane(sb: &Sandbox, pane: &str) -> Option<Value> {
     let file = ["Library/Application Support/Mirador", ".local/share/mirador"]
