@@ -308,6 +308,62 @@ fn a_save_naming_a_huge_size_still_comes_back() {
     assert!(sb.request(Request::ListTabs).is_ok(), "the app still answers");
 }
 
+/// A prompt longer than a narrow pane is wide wraps onto a second row,
+/// with the cursor at its end. The restore replays a narrow pane's save at
+/// its size, then widens the terminal to at least 80 columns for its own
+/// line: the prompt must come back on the rows it was on.
+#[test]
+fn a_narrow_panes_wrapped_prompt_comes_back_as_it_was() {
+    e2e!();
+    let mut sb = Sandbox::new("narrowprompt");
+    std::fs::write(sb.home.join(".zshrc"), format!("PROMPT='{NARROW_PROMPT}'\n")).unwrap();
+    sb.launch();
+    let pane = sb.first_pane();
+    sb.wait_for("the pane to mount", LONG, || sb.screen(&pane));
+    for _ in 0..2 {
+        let split = Request::SplitPane { pane_id: Some(pane.clone()), dir: cmux_protocol::SplitDir::Row, command: None };
+        sb.call(split);
+    }
+    // The splits reach the shell's terminal a moment after they reach the
+    // screen: asked until it says it is narrow.
+    let mut asked = 0;
+    let cols = sb.wait_for("the shell's terminal to narrow", LONG, || {
+        asked += 1;
+        sb.type_into(&pane, &format!("echo size-$(( {asked} )) $(stty size)\r"));
+        let tag = format!("size-{asked} ");
+        let screen = sb.wait_for_screen(&pane, "the shell's size", LONG, |s| s.lines().any(|l| l.starts_with(&tag)));
+        let line = screen.lines().find(|l| l.starts_with(&tag)).unwrap();
+        let cols: usize = line.split_whitespace().nth(2)?.parse().ok()?;
+        (cols < NARROW_PROMPT.len()).then_some(cols)
+    });
+    assert!(NARROW_PROMPT.len() < 80, "a {cols}-column pane: the prompt wraps there, and not at 80");
+    sb.type_into(&pane, "clear\r");
+    let marker = format!("narrow-{}", std::process::id());
+    sb.type_into(&pane, &format!("echo narrow-$(( {} ))\r", std::process::id()));
+    // The marker, then the whole prompt again.
+    let before = sb.wait_for_screen(&pane, "the marker and the prompt after it", LONG, |s| {
+        let lines: Vec<&str> = s.lines().collect();
+        let Some(at) = lines.iter().position(|l| l.trim() == marker) else { return false };
+        lines[at + 1..].concat().trim_end() == NARROW_PROMPT.trim_end()
+    });
+    sb.wait_for("the screen to be saved", LONG, || {
+        let saved = std::fs::read(scrollback_file(&sb, &pane)).ok()?;
+        let saved = String::from_utf8_lossy(&saved).into_owned();
+        saved.rsplit_once(&marker).is_some_and(|(_, after)| after.contains(NARROW_PROMPT.trim_end())).then_some(())
+    });
+    sb.quit();
+    sb.launch();
+    let after = sb.wait_for_screen(&pane, "the restored screen", LONG, |s| s.contains("──── session restored ────"));
+    let block: Vec<&str> = before.trim_end().lines().map(str::trim_end).skip_while(|l| l.is_empty()).collect();
+    let after: Vec<&str> = after.lines().map(str::trim_end).collect();
+    let restored = after.iter().position(|l| l.contains("──── session restored ────")).unwrap();
+    assert_eq!(after[restored.saturating_sub(block.len())..restored], block[..], "before the quit:\n{before}\nafter:\n{}", after.join("\n"));
+}
+
+/// Longer than a quarter of the sandbox's window is wide, shorter than the
+/// 80 columns a restore widens a terminal to.
+const NARROW_PROMPT: &str = "a-prompt-wider-than-a-narrow-pane-0123456789 $ ";
+
 /// A sandbox whose one shell pane printed a marker, saved and quit: the
 /// marker, and the pane's scrollback file as it was saved.
 fn saved_screen(name: &str) -> (Sandbox, String, String, Vec<u8>) {

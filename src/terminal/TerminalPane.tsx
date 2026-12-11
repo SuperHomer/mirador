@@ -382,7 +382,6 @@ export const TerminalPane = memo(function TerminalPane({
             await writeAt(cols, rows, async () => {
               await replayScrollback(term, data, size);
               if (disposed) return;
-              term.resize(cols, rows);
               // A shell starts anew here, and on the normal screen, as in
               // any terminal. Left on the alternate screen a restored agent
               // had, it drew its prompt there, over that agent's last
@@ -392,7 +391,14 @@ export const TerminalPane = memo(function TerminalPane({
               if (!agentCommand && !remoteHost && term.buffer.active.type === "alternate") {
                 await writeDone(LEAVE_ALT_SCREEN);
               }
-              await writeDone(`${IDLE_MODE_RESET}\r\n\x1b[2m──── session restored ────\x1b[0m\r\n`);
+              // Off the cursor's line while still at the saved size, then
+              // wider. A shell's save ends on its prompt, the cursor after
+              // it; a prompt wrapped in a narrow pane, rewrapped with the
+              // cursor on its last row, came back cut short.
+              await writeDone(`${IDLE_MODE_RESET}\r\n`);
+              if (disposed) return;
+              term.resize(cols, rows);
+              await writeDone(`\x1b[2m──── session restored ────\x1b[0m\r\n`);
               if (term.buffer.active.type === "alternate") idleCols = cols;
             });
             if (idleCols) keepIdleWidth(idleCols);
