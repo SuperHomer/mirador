@@ -362,6 +362,9 @@ pub struct StartWhere {
 #[serde(rename_all = "camelCase")]
 pub struct StartPlaces {
     pub here: Option<String>,
+    /// The person's `defaultCwd` folder, offered first on this computer,
+    /// when it is not `here`.
+    pub default_dir: Option<String>,
     pub computers: Vec<StartWhere>,
     pub pane_remote: Option<StartWhere>,
     /// Why no remote can run this start, when none can: the places are
@@ -406,6 +409,9 @@ pub struct RemotePane {
 
 /// Automation socket request. One JSON object per line; `pane_id: None`
 /// targets the focused pane of the active tab.
+// One is read per socket line and handled at once, never stored in bulk,
+// so a large variant costs nothing worth boxing every hook's fields for.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
@@ -634,6 +640,33 @@ pub enum Request {
         context_tokens: Option<u64>,
         #[serde(default)]
         context_window: Option<u64>,
+        /// The `CLAUDE_CONFIG_DIR` the session runs under, when one is set:
+        /// its conversations are kept there, so a resume must set it again.
+        /// Absent for the default (`~/.claude`) and from older CLIs.
+        #[serde(default)]
+        config_dir: Option<String>,
+        /// A SessionEnd hook's `reason` ("prompt_input_exit", "clear", …):
+        /// only an exit forgets the session. Absent from older CLIs, whose
+        /// session ends then forget nothing.
+        #[serde(default)]
+        reason: Option<String>,
+        /// The user messages of the turn a stop ends, from a harness that
+        /// says (a Codex's notify `input-messages`): how a message handed
+        /// to it with `codex queue` is known to have run. Absent from
+        /// older CLIs.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        input_messages: Vec<String>,
+        /// The turn a stop ends, from a harness that names it (a Codex's
+        /// notify `turn-id`). Absent from older CLIs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
+        /// The directory Claude Code started in, sent with its SessionStart
+        /// on a startup or a resume (`agents::claude_launch_cwd`): the
+        /// agent pane's own, which its shell, busy running Claude, never
+        /// reports, and where a restore resumes it. Later hooks' `cwd`
+        /// follows the agent's `cd` and is not sent. Absent from older CLIs.
+        #[serde(default)]
+        cwd: Option<String>,
     },
     /// Starts an agent in a new pane (a split of the calling pane, or a new
     /// tab): plain Claude Code, or a role's harness, model and prompt.

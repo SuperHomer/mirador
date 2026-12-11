@@ -19,7 +19,7 @@ use portable_pty::CommandBuilder;
 
 /// How a shell wants a one-off command line handed to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     /// `sh`, `bash`, `zsh`, `fish`, … — POSIX `-lc <cmd>`.
     Posix,
     /// `pwsh` / `powershell` — `-Command <cmd>`.
@@ -149,7 +149,7 @@ pub fn interactive(cwd: Option<&str>) -> CommandBuilder {
             if let Some(script) = shell_integration_script() {
                 cmd.arg("-NoExit");
                 cmd.arg("-Command");
-                cmd.arg(format!(". '{}'", script.replace('\'', "''")));
+                cmd.arg(format!(". {}", quote_for(Kind::PowerShell, &script)));
             }
         }
     }
@@ -453,8 +453,86 @@ pub fn quote_arg(arg: &str) -> String {
     let program = configured()
         .map(|(shell, _)| shell)
         .unwrap_or_else(platform_default);
-    quote_for(Kind::of(&program), arg)
+    quote_for_program(&program, arg)
 }
+
+/// `arg` as one word for `program`. fish is POSIX enough for
+/// [`Kind::Posix`] in everything but this: inside single quotes it reads
+/// `\'` and `\\` as escapes, so in POSIX's quoting a `\` before a `'`
+/// would end the string somewhere else and run what follows. fish's own
+/// way is those two escaped and nothing else.
+fn quote_for_program(program: &str, arg: &str) -> String {
+    if stem(program) == "fish" {
+        return format!("'{}'", arg.replace('\\', r"\\").replace('\'', r"\'"));
+    }
+    quote_for(Kind::of(program), arg)
+}
+
+/// `path` quoted to be typed into a pane, as a dropped or sent file's is,
+/// so that it reaches the shell as one literal word: a name is anyone's to
+/// choose, and `report$(calc).png` in the double quotes PowerShell and Git
+/// Bash expand would run `calc`. A `remote` (SSH) pane's path is typed
+/// into the remote's shell, which is POSIX whatever runs here; a local
+/// one's into the shell [`quote_arg`] quotes for. Refused when that shell
+/// cannot take the path as typed text (see [`quote_path_for`]), or when a
+/// shell started inside it might not.
+pub fn quote_path(path: &str, remote: bool) -> Result<String, String> {
+    if remote {
+        // Refused as a local POSIX shell's would be: `pwsh` runs on a
+        // remote as well.
+        return quote_path_for("sh", path);
+    }
+    let program = configured()
+        .map(|(shell, _)| shell)
+        .unwrap_or_else(platform_default);
+    quote_path_for(&program, path)
+}
+
+fn quote_path_for(program: &str, path: &str) -> Result<String, String> {
+    // cmd expands `%VAR%` inside double quotes, and `!VAR!` under delayed
+    // expansion, and has no plain escape for either there; a Windows name
+    // cannot hold `"`, so the double quotes are otherwise enough.
+    if Kind::of(program) == Kind::Cmd && path.contains(['%', '!']) {
+        return Err(format!(
+            "{path}: the configured shell, cmd, cannot take a path holding % or ! as typed text"
+        ));
+    }
+    // The path is quoted for the shell the pane started with, but a person
+    // may have started PowerShell inside it, which ends a single-quoted
+    // string on any curly single quote as well: `'a’$(calc)’.png'`, quoted
+    // for zsh, runs `calc` in a `pwsh` typed into that zsh. No quoting is
+    // safe in both, so outside PowerShell such a name is not typed at all.
+    if Kind::of(program) != Kind::PowerShell && path.contains(CURLY_SINGLE_QUOTES) {
+        return Err(format!(
+            "{path}: a path holding a curly single quote (\u{2018} \u{2019} \u{201A} \u{201B}) is not typed: \
+             PowerShell, if started in the pane, would end the quoting there and run what follows"
+        ));
+    }
+    // And the other way round: fish started inside a PowerShell pane reads
+    // `\'` inside single quotes as an escaped quote, so in PowerShell's
+    // doubled `'C:\x\''$(calc)''.png'` the string goes on past the quote
+    // fish should have ended it on, and fish runs `$(calc)`. Refused on
+    // every quote PowerShell doubles, though fish escapes only `'`. A path
+    // ending in a backslash is the same case, the quote after it being the
+    // closing one: `'C:\'` is unterminated to fish, and the next path's
+    // quoting turns inside out. So a dropped drive root is refused too.
+    if Kind::of(program) == Kind::PowerShell
+        && (path.ends_with('\\')
+            || path
+                .chars()
+                .zip(path.chars().skip(1))
+                .any(|(a, b)| a == '\\' && (b == '\'' || CURLY_SINGLE_QUOTES.contains(&b))))
+    {
+        return Err(format!(
+            "{path}: a path holding a backslash before a single quote, or ending in one, is not typed: \
+             fish, if started in the pane, would read it as escaping the quote and run what follows"
+        ));
+    }
+    Ok(quote_for_program(program, path))
+}
+
+/// The quotes PowerShell ends a single-quoted string on, besides `'`.
+const CURLY_SINGLE_QUOTES: [char; 4] = ['\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'];
 
 /// What a line typed into a pane's shell — the one [`interactive`] would
 /// start now — starts with to print `text` before the rest runs. `text`
@@ -476,6 +554,57 @@ fn say_first_for(kind: Kind, text: &str) -> String {
     }
 }
 
+/// `line`, typed into a pane's interactive shell — the shell [`quote_arg`]
+/// quotes for — run with the environment variable `name` set to `value`,
+/// and the shell's own as it was again once it is done, set or not. The
+/// line as it is where that shell has no way to ([`with_env_for`]) or the
+/// value would not arrive as itself ([`literal_everywhere`]). `name` goes
+/// in as it is: a plain variable name, never one from outside.
+pub fn with_env(name: &str, value: &str, line: &str) -> String {
+    let program = configured()
+        .map(|(shell, _)| shell)
+        .unwrap_or_else(platform_default);
+    with_env_for(Kind::of(&program), name, value, line)
+}
+
+fn with_env_for(kind: Kind, name: &str, value: &str, line: &str) -> String {
+    if !literal_everywhere(value) {
+        return line.to_string();
+    }
+    match kind {
+        // For that one command: the shell's own is never touched.
+        Kind::Posix => format!("{name}='{value}' {line}"),
+        // `$env:` is the shell's own, so it is put back after, even when
+        // the line fails or is interrupted; put back as `$null` when it
+        // had none, which removes it.
+        Kind::PowerShell => {
+            format!("& {{ $was = $env:{name}; $env:{name} = '{value}'; try {{ {line} }} finally {{ $env:{name} = $was }} }}")
+        }
+        // cmd has no `finally` to put it back with, and a `set` would stay.
+        Kind::Cmd => line.to_string(),
+    }
+}
+
+/// Whether `value` reads as itself between the single quotes
+/// [`with_env_for`] puts it in. Rather than escape each shell's corner
+/// cases, refuse what could end the quotes — PowerShell's typographic ones included, and a
+/// trailing `\`, which fish reads with the closing `'` as an escaped quote
+/// — what fish reads as one backslash (`\\`, so a UNC path such as
+/// `\\server\share` is refused and its resume goes without it), what cmd
+/// expands even inside quotes (`%`, `!`), or what ends the line.
+fn literal_everywhere(value: &str) -> bool {
+    !value.is_empty()
+        && !value.ends_with('\\')
+        && !value.contains(r"\\")
+        && !value.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\'' | '"' | '%' | '!' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' | '\u{201C}' | '\u{201D}' | '\u{201E}'
+                )
+        })
+}
+
 /// Whether the shell a line typed into a pane goes to reads `"$(…)"` as
 /// one word holding a command's output.
 pub fn takes_command_substitution() -> bool {
@@ -491,15 +620,28 @@ fn substitutes(program: &str) -> bool {
     matches!(stem(program).as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish")
 }
 
-fn quote_for(kind: Kind, arg: &str) -> String {
+/// `arg` as one word for a `kind` shell, whatever it holds.
+pub(crate) fn quote_for(kind: Kind, arg: &str) -> String {
     match kind {
         // Inside single quotes nothing is special but the quote itself,
-        // which closes, is escaped bare, and reopens. fish reads `\'`
-        // outside quotes the same way; it does also unescape `\\` inside
-        // them, so there a doubled backslash arrives as one.
+        // which closes, is escaped bare, and reopens. Not fish's way: it
+        // reads escapes inside them (`quote_for_program`).
         Kind::Posix => format!("'{}'", arg.replace('\'', r"'\''")),
-        // PowerShell's single-quoted strings are verbatim; a quote doubles.
-        Kind::PowerShell => format!("'{}'", arg.replace('\'', "''")),
+        // PowerShell's single-quoted strings are verbatim, but it ends one
+        // on any of `'` ‘ ’ ‚ ‛, not on `'` alone: doubling only `'` let a
+        // value holding a ’ close the string and run what followed. Each
+        // of them doubled stands for itself.
+        Kind::PowerShell => {
+            let mut quoted = String::from("'");
+            for c in arg.chars() {
+                if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+                    quoted.push(c);
+                }
+                quoted.push(c);
+            }
+            quoted.push('\'');
+            quoted
+        }
         // cmd has no escape inside double quotes, so a double quote cannot
         // be carried at all; it becomes a single one rather than ending the
         // argument early.
@@ -697,5 +839,268 @@ mod tests {
         assert_eq!(say_first_for(Kind::Posix, text), "echo 'Not found, starting anew.'; ");
         assert_eq!(say_first_for(Kind::PowerShell, text), "echo 'Not found, starting anew.'; ");
         assert_eq!(say_first_for(Kind::Cmd, text), "echo Not found, starting anew. & ");
+    }
+
+    #[test]
+    fn runs_a_line_with_a_variable_per_shell() {
+        let run = |kind, value| with_env_for(kind, "CLAUDE_CONFIG_DIR", value, "claude --resume a1");
+        assert_eq!(run(Kind::Posix, "/home/me/.claude miro"), "CLAUDE_CONFIG_DIR='/home/me/.claude miro' claude --resume a1");
+        assert_eq!(
+            run(Kind::PowerShell, r"C:\Users\me\.claude miro"),
+            r"& { $was = $env:CLAUDE_CONFIG_DIR; $env:CLAUDE_CONFIG_DIR = 'C:\Users\me\.claude miro'; try { claude --resume a1 } finally { $env:CLAUDE_CONFIG_DIR = $was } }"
+        );
+        // cmd could not put it back: the line goes without.
+        assert_eq!(run(Kind::Cmd, r"C:\Users\me\.claude miro"), "claude --resume a1");
+    }
+
+    /// What could end its quotes, read as something else inside them, or
+    /// end the line is refused, never escaped: the line goes without it.
+    #[test]
+    fn a_value_that_would_not_arrive_as_itself_is_refused() {
+        let refused = [
+            '\'', '"', '%', '!', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}', '\u{201C}', '\u{201D}', '\u{201E}',
+            '\n', '\r', '\t', '\0', '\u{1b}', '\u{7f}', '\u{85}',
+        ];
+        let line = "claude --resume a1";
+        for kind in [Kind::Posix, Kind::PowerShell] {
+            let run = |value: &str| with_env_for(kind, "X", value, line);
+            for c in refused {
+                assert_eq!(run(&format!("/a{c}b")), line, "{kind:?} {c:?}");
+            }
+            assert_eq!(run(""), line);
+            assert_eq!(run(r"C:\a\"), line, "fish reads \\' as a quote");
+            // fish reads `\\` as one backslash, so a UNC path goes too.
+            assert_eq!(run(r"/tmp/a\\b"), line);
+            assert_eq!(run(r"\\server\share\.claude"), line);
+            // A single backslash, and what other shells would read, are
+            // plain text inside these quotes.
+            assert_ne!(run(r"C:\Users\me\.claude-miro"), line);
+            assert_ne!(run(r"C:\a b\$HOME;&|`x`(y)*^<>"), line);
+        }
+    }
+
+    /// Run for real, in PowerShell 7 and in the Windows PowerShell it falls
+    /// back to: the command sees the value exactly, and the shell's own
+    /// variable is what it was after — gone again when it had none.
+    #[cfg(windows)]
+    #[test]
+    fn powershell_runs_a_line_with_a_variable_and_puts_its_own_back() {
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let windows_powershell = PathBuf::from(system_root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let shells = [find_program("pwsh.exe"), Some(windows_powershell).filter(|p| p.is_file())];
+        let value = r"C:\Users\me\.claude miro $HOME;&|`x`(y)";
+        let line = with_env_for(Kind::PowerShell, "MIRADOR_WITH_ENV_TEST", value, "cmd /D /C set MIRADOR_WITH_ENV_TEST");
+        let after = "if (Test-Path env:MIRADOR_WITH_ENV_TEST) { $env:MIRADOR_WITH_ENV_TEST } else { 'unset' }";
+        for shell in shells.into_iter().flatten() {
+            for (before, expected) in [("", "unset"), ("$env:MIRADOR_WITH_ENV_TEST = 'before'; ", "before")] {
+                let out = std::process::Command::new(&shell)
+                    .args(["-NoLogo", "-NoProfile", "-Command", &format!("{before}{line}; {after}")])
+                    .env_remove("MIRADOR_WITH_ENV_TEST")
+                    .output()
+                    .unwrap();
+                let out = String::from_utf8_lossy(&out.stdout);
+                let seen = format!("MIRADOR_WITH_ENV_TEST={value}");
+                assert_eq!(out.lines().collect::<Vec<_>>(), [seen.as_str(), expected], "{shell:?}");
+            }
+        }
+    }
+
+    /// Run for real: the command sees the value exactly, and the shell's
+    /// own variable is what it was after, set or not.
+    #[cfg(unix)]
+    #[test]
+    fn sh_runs_a_line_with_a_variable_and_leaves_its_own() {
+        let value = "/tmp/a dir/$HOME;&|`x`(y)*";
+        let line = with_env_for(Kind::Posix, "MIRADOR_WITH_ENV_TEST", value, "printenv MIRADOR_WITH_ENV_TEST");
+        for (before, expected) in [("", "unset"), ("MIRADOR_WITH_ENV_TEST=before; ", "before")] {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("{before}{line}; printf '%s' \"${{MIRADOR_WITH_ENV_TEST-unset}}\""))
+                .env_remove("MIRADOR_WITH_ENV_TEST")
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{value}\n{expected}"));
+        }
+    }
+
+    const BASH: &str = "/bin/bash";
+    const ZSH: &str = "/bin/zsh";
+    const FISH: &str = "/opt/homebrew/bin/fish";
+    const PWSH: &str = r"C:\Program Files\PowerShell\7\pwsh.exe";
+    const CMD: &str = r"C:\Windows\System32\cmd.exe";
+
+    /// A file's name is anyone's to choose: whatever it holds, the path
+    /// typed is one word the shell reads literally, never code it runs.
+    #[test]
+    fn a_path_is_quoted_as_one_literal_word() {
+        for shell in [BASH, ZSH, FISH, PWSH] {
+            for path in ["/tmp/report$(calc).png", "/tmp/a`calc`.png", "/tmp/a b.png"] {
+                assert_eq!(quote_path_for(shell, path).unwrap(), format!("'{path}'"), "{shell}");
+            }
+        }
+        for shell in [BASH, ZSH] {
+            assert_eq!(quote_path_for(shell, "/tmp/it's.png").unwrap(), r"'/tmp/it'\''s.png'");
+        }
+        assert_eq!(quote_path_for(PWSH, "C:\\it\u{2019}s.png").unwrap(), "'C:\\it\u{2019}\u{2019}s.png'");
+        assert_eq!(quote_path_for(CMD, r"C:\My Files\a b.png").unwrap(), r#""C:\My Files\a b.png""#);
+    }
+
+    /// fish reads `\'` and `\\` inside single quotes: POSIX's quoting of
+    /// `a\'; touch pwned; #` would end the string at `\'\''` and run
+    /// `touch`. Escaped fish's way, both stand for themselves.
+    #[test]
+    fn fish_escapes_its_quote_and_backslash_inside_single_quotes() {
+        assert_eq!(quote_for_program(FISH, r"a\'; touch pwned; #"), r"'a\\\'; touch pwned; #'");
+        assert_eq!(quote_for_program(FISH, r"C:\x\$(calc).png"), r"'C:\\x\\$(calc).png'");
+        assert_eq!(quote_for_program(FISH, "it's"), r"'it\'s'");
+        assert_eq!(quote_path_for(FISH, r"a\'; touch pwned; #").unwrap(), r"'a\\\'; touch pwned; #'");
+    }
+
+    /// cmd expands `%VAR%` and `!VAR!` even inside double quotes, with no
+    /// plain escape there: such a path is refused, by name, not typed.
+    #[test]
+    fn cmd_refuses_a_path_it_would_expand() {
+        for path in [r"C:\tmp\50%.png", r"C:\tmp\wow!.png"] {
+            let err = quote_path_for(CMD, path).unwrap_err();
+            assert!(err.contains(path) && err.contains("cmd"), "{err}");
+        }
+    }
+
+    /// A remote pane's shell is POSIX, whatever shell this machine has.
+    #[test]
+    fn a_remote_path_is_quoted_for_a_posix_shell() {
+        assert_eq!(quote_path("/home/me/50%! it's.png", true).unwrap(), r"'/home/me/50%! it'\''s.png'");
+    }
+
+    /// A curly single quote ends PowerShell's quoting, and a person may
+    /// start `pwsh` inside any pane: outside PowerShell's own quoting, such
+    /// a path is refused, by name, rather than typed.
+    #[test]
+    fn a_path_holding_a_curly_single_quote_is_typed_only_for_powershell() {
+        for q in ['\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'] {
+            let path = format!("/tmp/a{q}$(calc){q}.png");
+            for shell in [BASH, ZSH, FISH, CMD] {
+                let err = quote_path_for(shell, &path).unwrap_err();
+                assert!(err.contains(&path), "{shell}: {err}");
+            }
+            let err = quote_path(&path, true).unwrap_err();
+            assert!(err.contains(&path), "remote: {err}");
+            assert_eq!(quote_path_for(PWSH, &path).unwrap(), format!("'/tmp/a{q}{q}$(calc){q}{q}.png'"));
+        }
+        for path in ["/tmp/it's.png", "/tmp/a b.png"] {
+            for shell in [BASH, ZSH, FISH, PWSH] {
+                assert!(quote_path_for(shell, path).is_ok(), "{shell}: {path}");
+            }
+            assert!(quote_path(path, true).is_ok(), "remote: {path}");
+        }
+    }
+
+    /// fish reads `\'` inside single quotes as an escaped quote, and a
+    /// person may start fish inside a PowerShell pane: PowerShell's quoting
+    /// of a backslash before a quote, or at the end before the closing
+    /// one, is refused there, by name.
+    #[test]
+    fn powershell_refuses_a_backslash_before_a_single_quote() {
+        for q in ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'] {
+            let path = format!(r"C:\x\{q}$(calc){q}.png");
+            let err = quote_path_for(PWSH, &path).unwrap_err();
+            assert!(err.contains(&path), "{err}");
+        }
+        let err = quote_path_for(PWSH, r"C:\").unwrap_err();
+        assert!(err.contains(r"C:\"), "{err}");
+        assert_eq!(quote_path_for(BASH, r"C:\").unwrap(), r"'C:\'");
+        let path = r"C:\x\'$(calc)'.png";
+        assert_eq!(quote_path_for(BASH, path).unwrap(), r"'C:\x\'\''$(calc)'\''.png'");
+        assert_eq!(quote_path_for(FISH, path).unwrap(), r"'C:\\x\\\'$(calc)\'.png'");
+        for path in ["it's.png", r"C:\x\it's.png", r"C:\My Files\a b.png"] {
+            assert!(quote_path_for(PWSH, path).is_ok(), "{path}");
+        }
+    }
+
+    /// Why the refusal: what `pwsh` makes of a name quoted the POSIX way.
+    /// The curly quote ends the string and the command after it runs.
+    /// Skipped where `pwsh` is not installed.
+    #[cfg(unix)]
+    #[test]
+    fn powershell_runs_what_follows_a_curly_quote_in_posix_quoting() {
+        let pwsh = std::env::var_os("PATH")
+            .and_then(|paths| std::env::split_paths(&paths).map(|dir| dir.join("pwsh")).find(|p| p.is_file()));
+        let Some(pwsh) = pwsh else {
+            eprintln!("pwsh not found on PATH: skipped");
+            return;
+        };
+        let name = "a\u{2019}; Write-Output INJECTED; \u{2019}.png";
+        assert!(quote_path_for(BASH, name).is_err());
+        let script = format!(
+            "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); Write-Output {}",
+            quote_for(Kind::Posix, name)
+        );
+        let out = std::process::Command::new(&pwsh)
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+            .unwrap();
+        let printed = String::from_utf8(out.stdout).unwrap();
+        assert!(printed.lines().any(|l| l == "INJECTED"), "{printed}{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// What bash makes of a quoted path: the name comes back unchanged,
+    /// and nothing in it runs.
+    #[cfg(unix)]
+    #[test]
+    fn bash_reads_a_quoted_path_back_unchanged() {
+        let names = ["report$(echo INJECTED).png", "a`echo INJECTED`.png", "it's $HOME.png", "a  b.png"];
+        let script = names
+            .iter()
+            .map(|n| format!("printf '%s\\n' {}", quote_path_for(BASH, n).unwrap()))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let out = std::process::Command::new("/bin/bash").args(["--norc", "--noprofile", "-c", &script]).output().unwrap();
+        let printed = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(printed.lines().collect::<Vec<_>>(), names);
+    }
+
+    /// PowerShell ends a single-quoted string on the curly single quotes
+    /// as well as on `'`; doubled, each stands for itself.
+    #[test]
+    fn powershell_doubles_the_curly_single_quotes_too() {
+        for q in ['\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'] {
+            assert_eq!(quote_for(Kind::PowerShell, &format!("it{q}s")), format!("'it{q}{q}s'"), "U+{:04X}", u32::from(q));
+        }
+    }
+
+    /// What PowerShell itself makes of a quoted value: a quote that would
+    /// end the string, with a command after it, comes back as text and the
+    /// command never runs. In PowerShell 7 and in Windows PowerShell 5.1,
+    /// whichever are installed.
+    #[cfg(windows)]
+    #[test]
+    fn powershell_reads_a_quoted_value_back_unchanged() {
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let windows_powershell = PathBuf::from(system_root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let shells: Vec<PathBuf> = find_program("pwsh.exe")
+            .into_iter()
+            .chain(windows_powershell.is_file().then_some(windows_powershell))
+            .collect();
+        let mut values: Vec<String> = ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}']
+            .iter()
+            .map(|q| format!("{q}; Write-Output INJECTED; {q}"))
+            .collect();
+        values.push("it's \u{2018}a\u{2019} \u{201A}b\u{201B}; Write-Output INJECTED".into());
+        // Out as UTF-8, whatever code page the console is in: the curly
+        // quotes are not in the OEM ones.
+        let script = std::iter::once("[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)".to_string())
+            .chain(values.iter().map(|value| format!("Write-Output {}", quote_for(Kind::PowerShell, value))))
+            .collect::<Vec<_>>()
+            .join("; ");
+        for shell in shells {
+            let out = std::process::Command::new(&shell)
+                .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &script])
+                .output()
+                .unwrap();
+            let printed = String::from_utf8(out.stdout).unwrap();
+            let lines: Vec<&str> = printed.lines().collect();
+            assert!(!lines.contains(&"INJECTED"), "{} ran the command after a quote: {lines:?}", shell.display());
+            assert_eq!(lines, values, "{}: {}", shell.display(), String::from_utf8_lossy(&out.stderr));
+        }
     }
 }

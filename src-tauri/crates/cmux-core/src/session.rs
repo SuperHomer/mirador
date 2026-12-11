@@ -43,11 +43,27 @@ pub struct SessionTab {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionPane {
     pub cwd: Option<String>,
+    /// `cwd` is what the shell reported with OSC 7 (`PaneMeta`'s latch). A
+    /// shell whose holder survived the quit is the same process, which on
+    /// Windows the OS still places where it was launched: without the
+    /// latch the poller would take that over its own report, which an
+    /// agent busy in it never prints again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cwd_from_shell: bool,
     pub command: Option<String>,
     #[serde(default)]
     pub browser_url: Option<String>,
     #[serde(default)]
     pub agent_session: Option<String>,
+    /// The `CLAUDE_CONFIG_DIR` that session ran under: its resume sets it
+    /// again, or Claude Code looks for the conversation in `~/.claude`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_config_dir: Option<String>,
+    /// Whether that Claude Code session's exit gets reported, as
+    /// `PaneMeta::agent_ends_reported`. Absent from a file saved before:
+    /// such a session may have exited unseen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_ends_reported: bool,
     #[serde(default)]
     pub remote_host: Option<String>,
     /// What a remote agent's pane runs on `remote_host`: attaching to the
@@ -224,9 +240,12 @@ pub fn capture(workspace: &Workspace, meta: &HashMap<String, PaneMeta>) -> Sessi
                     id,
                     SessionPane {
                         cwd: m.and_then(|m| m.cwd.clone()),
+                        cwd_from_shell: m.is_some_and(|m| m.cwd_from_shell),
                         command: m.and_then(|m| m.command.clone()),
                         browser_url: m.and_then(|m| m.browser_url.clone()),
                         agent_session: m.and_then(|m| m.agent_session.clone()),
+                        agent_config_dir: m.and_then(|m| m.agent_config_dir.clone()),
+                        agent_ends_reported: m.is_some_and(|m| m.agent_ends_reported),
                         remote_host: m.and_then(|m| m.remote_host.clone()),
                         remote_command: m.and_then(|m| m.remote_command.clone()),
                         remote_dir: m.and_then(|m| m.remote_dir.clone()),
@@ -359,9 +378,12 @@ pub fn restore(file: SessionFile) -> Option<(Workspace, HashMap<String, PaneMeta
                 id,
                 PaneMeta {
                     cwd: p.cwd,
+                    cwd_from_shell: p.cwd_from_shell,
                     command: p.command,
                     browser_url: p.browser_url,
                     agent_session: p.agent_session,
+                    agent_config_dir: p.agent_config_dir,
+                    agent_ends_reported: p.agent_ends_reported,
                     remote_host: p.remote_host,
                     remote_command: p.remote_command,
                     remote_dir: p.remote_dir,
@@ -627,6 +649,123 @@ mod tests {
         let (_, back) = restore(serde_json::from_str(&json).unwrap()).unwrap();
         assert_eq!((back[&pane].remote_host.as_deref(), back[&pane].remote_dir.as_deref()), (Some("devbox"), Some("~/work")));
         assert_eq!(back[&pane].remote_command, None, "a shell, not an agent");
+    }
+
+    /// The directory a shell reported itself stays its own through a save:
+    /// restored, what the OS says (on Windows, where PowerShell was
+    /// launched) does not replace it. A file from before loads unlatched.
+    #[test]
+    fn the_directory_a_shell_reported_stays_latched_through_a_save() {
+        let ws = Workspace::default();
+        let pane = ws.focused_pane();
+        let dir = std::env::temp_dir().join("proj").to_string_lossy().into_owned();
+        let mut shell = PaneMeta::default();
+        shell.observe_shell_cwd(dir.clone());
+        let json = serde_json::to_string(&capture(&ws, &HashMap::from([(pane.clone(), shell)]))).unwrap();
+        let (_, mut back) = restore(serde_json::from_str(&json).unwrap()).unwrap();
+        let m = back.get_mut(&pane).unwrap();
+        assert!(m.cwd_from_shell);
+        assert!(!m.observe_cwd(Some(r"C:\WINDOWS".into()), true, None));
+        assert_eq!(m.cwd.as_deref(), Some(dir.as_str()));
+
+        let mut old: serde_json::Value = serde_json::from_str(&json).unwrap();
+        old["panes"][&pane].as_object_mut().unwrap().remove("cwd_from_shell").unwrap();
+        let (_, back) = restore(serde_json::from_value(old).unwrap()).unwrap();
+        assert!(!back[&pane].cwd_from_shell);
+        assert_eq!(back[&pane].cwd.as_deref(), Some(dir.as_str()));
+
+        // A fresh shell in its place clears it, and the next save says so:
+        // not latched, not written.
+        let (_, mut back) = restore(serde_json::from_str(&json).unwrap()).unwrap();
+        assert!(back.get_mut(&pane).unwrap().fresh_shell());
+        let json = serde_json::to_string(&capture(&ws, &back)).unwrap();
+        assert!(!json.contains("cwd_from_shell"), "{json}");
+        let (_, back) = restore(serde_json::from_str(&json).unwrap()).unwrap();
+        assert!(!back[&pane].cwd_from_shell);
+        assert_eq!(back[&pane].cwd.as_deref(), Some(dir.as_str()));
+    }
+
+    /// The agent's claim on its directory is not saved: across a restart
+    /// nothing may be left to release it — Claude can exit while the app
+    /// is down — and its resume reports it again. A shell's own latch
+    /// (OSC 7) is saved, through an agent too.
+    #[test]
+    fn only_the_shells_latch_on_its_directory_is_saved_not_the_agents() {
+        let ws = Workspace::default();
+        let pane = ws.focused_pane();
+        let proj = std::env::temp_dir().join("proj").to_string_lossy().into_owned();
+        let work = std::env::temp_dir().join("work").to_string_lossy().into_owned();
+        let home = std::env::temp_dir().join("home").to_string_lossy().into_owned();
+        let saved = |m: PaneMeta| {
+            let json = serde_json::to_string(&capture(&ws, &HashMap::from([(pane.clone(), m)]))).unwrap();
+            restore(serde_json::from_str(&json).unwrap()).unwrap().1.remove(&pane).unwrap()
+        };
+
+        let mut agent = PaneMeta::default();
+        agent.observe_agent_cwd(&work);
+        let mut back = saved(agent);
+        assert_eq!(back.cwd.as_deref(), Some(work.as_str()));
+        assert!(back.observe_cwd(Some(home.clone()), true, None), "followed again");
+        assert_eq!(back.cwd.as_deref(), Some(home.as_str()));
+
+        let mut both = PaneMeta::default();
+        both.observe_shell_cwd(proj);
+        both.observe_agent_cwd(&work);
+        let mut back = saved(both);
+        assert_eq!((back.cwd_from_shell, back.cwd_from_agent), (true, false));
+        assert!(!back.observe_cwd(Some(r"C:\WINDOWS".into()), true, None));
+        assert_eq!(back.cwd.as_deref(), Some(work.as_str()));
+    }
+
+    #[test]
+    fn a_claude_session_comes_back_with_its_config_directory() {
+        let ws = Workspace::default();
+        let pane = ws.focused_pane();
+        let dir = std::env::temp_dir().join(".claude-miro").to_string_lossy().into_owned();
+        let mut meta = HashMap::new();
+        meta.insert(
+            pane.clone(),
+            PaneMeta { agent_session: Some("claude-fg:s1".into()), agent_config_dir: Some(dir.clone()), ..Default::default() },
+        );
+        let json = serde_json::to_string(&capture(&ws, &meta)).unwrap();
+        let (_, back) = restore(serde_json::from_str(&json).unwrap()).unwrap();
+        assert_eq!(back[&pane].agent_config_dir.as_deref(), Some(dir.as_str()));
+
+        // Saved before there was one: the session, in the default directory.
+        let mut old: serde_json::Value = serde_json::from_str(&json).unwrap();
+        old["panes"][&pane].as_object_mut().unwrap().remove("agent_config_dir").unwrap();
+        let (_, back) = restore(serde_json::from_value(old).unwrap()).unwrap();
+        assert_eq!(back[&pane].agent_session.as_deref(), Some("claude-fg:s1"));
+        assert_eq!(back[&pane].agent_config_dir, None);
+    }
+
+    /// The upgrade: a Claude Code pane saved before its exit was reported —
+    /// as main wrote it, with no mark — may have exited long ago unseen, so
+    /// where no process table shows an exit it comes back idle. Once a
+    /// `SessionStart` has marked its session, it comes back typed in.
+    #[test]
+    fn a_claude_session_saved_before_its_exit_was_reported_waits_where_exits_are_unseen() {
+        let saved = r#"{"version":1,"tabs":[{"id":"t1","title":null,"root":{"type":"leaf","paneId":"p1"},"focused":"p1"}],
+            "active_tab":"t1","panes":{"p1":{"cwd":"/w","command":null,"browser_url":null,"agent_session":"claude-fg:a1",
+            "remote_host":null,"diff_repo":null,"diff_spec":null}},"view":"tabs","camera":{"x":0.0,"y":0.0,"zoom":1.0}}"#;
+        let restored = |file: SessionFile| {
+            let (_, meta) = restore(file).unwrap();
+            let m = &meta["p1"];
+            let flags = crate::agents::ResumeFlags::default();
+            crate::agents::restore_pane(m.command.as_deref(), false, m.agent_session.as_deref(), flags, None, m.agent_ends_reported, false)
+        };
+        let (ws, mut meta) = restore(serde_json::from_str(saved).unwrap()).unwrap();
+        assert_eq!(
+            restored(serde_json::from_str(saved).unwrap()),
+            crate::agents::Restored { command: Some("claude --resume a1".into()), startup_input: None }
+        );
+
+        meta.get_mut("p1").unwrap().take_claude_session("claude-fg:a1".into(), true);
+        let json = serde_json::to_string(&capture(&ws, &meta)).unwrap();
+        assert_eq!(
+            restored(serde_json::from_str(&json).unwrap()),
+            crate::agents::Restored { command: None, startup_input: Some("claude --resume a1".into()) }
+        );
     }
 
     #[test]

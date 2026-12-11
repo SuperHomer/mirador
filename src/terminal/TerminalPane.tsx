@@ -77,7 +77,11 @@ const OFFSCREEN: React.CSSProperties = { transform: "translateX(-200vw)" };
  * every mouse move as input, which an idle pane reads as "a key was pressed".
  * Focus reporting and bracketed paste manufacture input the same way, and app
  * cursor keys would misdirect the arrows. The screen buffer (?1049) is left
- * alone on purpose — the restored screen is what the user wants to look at.
+ * alone: while nothing runs in the pane, its last screen is what the user
+ * wants to look at. Only that long — whatever starts in the pane next starts
+ * on the normal screen (`LEAVE_ALT_SCREEN`). Left on the alternate one, a
+ * shell or a resumed agent drew over the old screen with no scrollback, and
+ * xterm, which sends the wheel there as arrow keys, scrolled its history.
  */
 const IDLE_MODE_RESET =
   "\x1b[?9l\x1b[?1000l\x1b[?1001l\x1b[?1002l\x1b[?1003l" + // mouse tracking
@@ -396,7 +400,10 @@ export const TerminalPane = memo(function TerminalPane({
         if (disposed) return;
         // A key starts the pane's command or shell again: on the normal
         // screen, as any new process starts, not under the last one's.
+        // What is still queued is drawn first: it may change screens.
         if (rerun) {
+          await writeDone("");
+          if (disposed) return;
           if (term.buffer.active.type === "alternate") await writeDone(LEAVE_ALT_SCREEN);
           dropIdleWidth();
         }

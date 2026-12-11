@@ -27,9 +27,10 @@ fn sh(posix: &str, pwsh: &str) -> String {
 /// Creates a file — the marker a command leaves as its last act, so a test
 /// knows it ran without guessing how long a shell takes to start.
 fn touch(path: &Path) -> String {
+    let quoted = crate::pty::shell::quote_for(crate::pty::shell::Kind::PowerShell, &path.to_string_lossy());
     sh(
         &format!("touch '{}'", path.display()),
-        &format!("New-Item -ItemType File -Force -Path '{}' | Out-Null", path.display()),
+        &format!("New-Item -ItemType File -Force -Path {quoted} | Out-Null"),
     )
 }
 
@@ -490,4 +491,252 @@ fn orphans_are_live_holders_the_session_does_not_name() {
     let session = vec!["b".to_string(), "z".to_string()];
     assert_eq!(super::orphans(&live, &session), vec!["a".to_string(), "c".to_string()]);
     assert!(super::orphans(&[], &session).is_empty());
+}
+
+/// Windows: what a holder's death takes with it (`hold::job`). Each test
+/// runs its holder in a process of its own, this test binary started again
+/// for one probe, so it can end that process outright, as a test runner or
+/// Task Manager would. Probes are started as the app starts a holder, with
+/// no console, and run under Windows' own ConPTY through a config of their
+/// own: some of WezTerm's OpenConsole hosts spin from birth in a fresh
+/// test process, and a probe's shell has to run.
+#[cfg(windows)]
+mod death {
+    use super::*;
+    use std::io::BufRead;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::mpsc;
+    use crate::pty::shell::{quote_for, Kind};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, OpenThread, SuspendThread, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+        PROCESS_TERMINATE, THREAD_SUSPEND_RESUME,
+    };
+
+    /// Set for a probe to run; without it a probe does nothing.
+    const PROBE: &str = "MIRADOR_HOLD_PROBE";
+
+    /// Everything a test started, ended when the test is over, passed or
+    /// not: its probe, and every process it recorded, by handle so that a
+    /// pid used again since is never hit.
+    #[derive(Default)]
+    struct Ends {
+        probe: Option<Child>,
+        handles: Vec<HANDLE>,
+    }
+
+    impl Ends {
+        fn record(&mut self, pid: u32) -> Option<HANDLE> {
+            // SAFETY: a plain call; the handle is closed in `drop`.
+            let handle = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid) };
+            (!handle.is_null()).then(|| {
+                self.handles.push(handle);
+                handle
+            })
+        }
+    }
+
+    impl Drop for Ends {
+        fn drop(&mut self) {
+            if let Some(mut probe) = self.probe.take() {
+                let _ = probe.kill();
+                let _ = probe.wait();
+            }
+            for &handle in &self.handles {
+                // SAFETY: handles this struct opened and owns.
+                unsafe {
+                    TerminateProcess(handle, 1);
+                    CloseHandle(handle);
+                }
+            }
+        }
+    }
+
+    /// This test binary again, running only the probe `name`; `file`, when
+    /// given, is where the probe writes what it has to say.
+    fn probe(name: &str, file: Option<&Path>) -> Child {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
+        let appdata = std::env::temp_dir().join(format!("mirador-hold-probe-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(appdata.join("mirador")).unwrap();
+        std::fs::write(appdata.join("mirador").join("mirador.json"), r#"{ "conpty": "system" }"#).unwrap();
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("hold::tests::death::{name}"), "--ignored", "--nocapture", "--test-threads=1"])
+            .env(PROBE, file.map_or_else(|| "1".into(), |f| f.as_os_str().to_owned()))
+            .env("APPDATA", &appdata)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(DETACHED_PROCESS)
+            .spawn()
+            .unwrap()
+    }
+
+    /// The threads process `pid` has now.
+    fn threads_of(pid: u32) -> Vec<u32> {
+        let mut threads = Vec::new();
+        // SAFETY: a snapshot this function opens and closes; the entry is
+        // sized as the API asks.
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            assert_ne!(snapshot, INVALID_HANDLE_VALUE, "no thread snapshot: {}", io::Error::last_os_error());
+            let mut entry: THREADENTRY32 = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+            let mut more = Thread32First(snapshot, &mut entry);
+            while more != 0 {
+                if entry.th32OwnerProcessID == pid {
+                    threads.push(entry.th32ThreadID);
+                }
+                more = Thread32Next(snapshot, &mut entry);
+            }
+            CloseHandle(snapshot);
+        }
+        threads
+    }
+
+    /// Suspends thread `tid`, or says why it could not.
+    fn suspend_thread(tid: u32) -> io::Result<()> {
+        // SAFETY: a thread handle this function opens and closes.
+        unsafe {
+            let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, tid);
+            if thread.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let suspended = SuspendThread(thread);
+            let e = io::Error::last_os_error();
+            CloseHandle(thread);
+            if suspended == u32::MAX {
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// Stops every thread of process `pid`: a host that no longer answers
+    /// anything, as a spinning one does not notice its pipes break. Looks
+    /// again until no thread of it is left running, and fails the test on
+    /// any thread it cannot stop that is still there.
+    fn suspend(pid: u32) {
+        let mut suspended = std::collections::HashSet::new();
+        for _ in 0..20 {
+            let running: Vec<u32> = threads_of(pid).into_iter().filter(|t| !suspended.contains(t)).collect();
+            if running.is_empty() {
+                assert!(!suspended.is_empty(), "process {pid} has no thread to suspend");
+                return;
+            }
+            for tid in running {
+                match suspend_thread(tid) {
+                    Ok(()) => {
+                        suspended.insert(tid);
+                    }
+                    // One that ended in between needs no stopping.
+                    Err(e) => assert!(!threads_of(pid).contains(&tid), "thread {tid} of process {pid} was not suspended: {e}"),
+                }
+            }
+        }
+        panic!("process {pid} kept starting threads while being suspended");
+    }
+
+    #[test]
+    #[ignore = "a probe, run in a process of its own by a_dead_holder_takes_its_console_and_shell_with_it"]
+    fn probe_a_holder_to_kill() {
+        if std::env::var_os(PROBE).is_none() {
+            return;
+        }
+        let (_path, _holder) = start("Start-Sleep 300", PATIENCE);
+        println!("listening");
+        std::thread::sleep(Duration::from_secs(300));
+    }
+
+    /// A holder killed outright takes its ConPTY host and its shell with
+    /// it, even stopped ones that would never notice it went.
+    #[test]
+    fn a_dead_holder_takes_its_console_and_shell_with_it() {
+        let mut ends = Ends::default();
+        let probe = ends.probe.insert(probe("probe_a_holder_to_kill", None));
+        let (pid, stdout) = (probe.id(), probe.stdout.take().unwrap());
+        let (lines, listening) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+                if line.contains("listening") {
+                    let _ = lines.send(());
+                }
+            }
+        });
+        listening.recv_timeout(PATIENCE).expect("the probe's holder never listened");
+        // Its children: the ConPTY host and the shell under it.
+        let deadline = Instant::now() + PATIENCE;
+        let children = loop {
+            let children = crate::ports::process_children().remove(&pid).unwrap_or_default();
+            if children.len() >= 2 {
+                break children;
+            }
+            assert!(Instant::now() < deadline, "the probe's holder never started its host and shell: {children:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let handles: Vec<(u32, HANDLE)> = children
+            .iter()
+            .map(|&child| (child, ends.record(child).unwrap_or_else(|| panic!("process {child} ended early"))))
+            .collect();
+        for &child in &children {
+            suspend(child);
+        }
+
+        let probe = ends.probe.as_mut().unwrap();
+        probe.kill().unwrap();
+        let _ = probe.wait();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for (child, handle) in handles {
+            let left = deadline.saturating_duration_since(Instant::now()).as_millis() as u32;
+            // SAFETY: a handle `ends` holds open.
+            let waited = unsafe { WaitForSingleObject(handle, left) };
+            match waited {
+                WAIT_OBJECT_0 => {}
+                WAIT_TIMEOUT => panic!("process {child} outlived its holder"),
+                _ => panic!("waiting for process {child} failed ({waited:#x}): {}", io::Error::last_os_error()),
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "a probe, run in a process of its own by a_holder_that_ends_normally_kills_nothing"]
+    fn probe_a_holder_that_ends() {
+        let Some(file) = std::env::var_os(PROBE) else { return };
+        let command = format!(
+            "$p = Start-Process -FilePath ping.exe -ArgumentList '-n','120','127.0.0.1' -WindowStyle Hidden -PassThru; \
+             Set-Content -LiteralPath {} -Value $p.Id",
+            quote_for(Kind::PowerShell, &file.to_string_lossy())
+        );
+        serve(config(&socket(), &command, Duration::from_millis(200))).unwrap();
+    }
+
+    /// A holder whose child ended, and which then ended normally, kills
+    /// nothing: what its shell left running goes on.
+    #[test]
+    fn a_holder_that_ends_normally_kills_nothing() {
+        let mut ends = Ends::default();
+        let file = std::env::temp_dir().join(format!("mirador-hold-left-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let probe = ends.probe.insert(probe("probe_a_holder_that_ends", Some(&file)));
+        let deadline = Instant::now() + PATIENCE * 2;
+        let status = loop {
+            if let Some(status) = probe.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "the probe's holder never ended");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert!(status.success(), "the probe failed: {status}");
+        let left = std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("its shell started nothing: {e}"));
+        let _ = std::fs::remove_file(&file);
+        let pid: u32 = left.trim().parse().unwrap();
+        let died = format!("process {pid}, which its shell left running, died with the holder");
+        let handle = ends.record(pid).unwrap_or_else(|| panic!("{died}"));
+        // SAFETY: a handle `ends` holds open.
+        let waited = unsafe { WaitForSingleObject(handle, 2000) };
+        assert_eq!(waited, WAIT_TIMEOUT, "{died}");
+    }
 }

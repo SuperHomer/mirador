@@ -1063,15 +1063,19 @@ export const whatsNew = (version: string, since: string | null) =>
 export const releaseImage = (url: string) =>
   invoke<ArrayBuffer>("release_image", { url });
 /**
- * Saves a pasted image for `paneId` and answers the path to type: on the
- * pane's remote for an SSH pane. The bytes go raw, not as a JSON array of
- * numbers; a raw body carries nothing else, so the pane goes in a header.
+ * Saves a pasted image for `paneId` and answers the text to type: its
+ * path, on the pane's remote for an SSH pane, quoted for the pane's shell.
+ * The bytes go raw, not as a JSON array of numbers; a raw body carries
+ * nothing else, so the pane goes in a header.
  */
 export const pasteImage = (paneId: string, bytes: ArrayBuffer) =>
   invoke<string>("paste_image", bytes, { headers: { "mirador-pane": paneId } });
-/** The paths to type for files dropped on `paneId`: theirs, or on an SSH pane, the copies sent to its remote. */
+/**
+ * The text to type for files dropped on `paneId`: their paths, or on an
+ * SSH pane the copies sent to its remote, quoted for the pane's shell.
+ */
 export const sendFiles = (paneId: string, paths: string[]) =>
-  invoke<string[]>("send_files", { paneId, paths });
+  invoke<string>("send_files", { paneId, paths });
 /** Omit `version` for the running build; pass one to preview an update's. */
 export const openWhatsNew = (
   version: string | null = null,
@@ -1519,6 +1523,8 @@ export interface StartWhere {
  *  saved computer is it. */
 export interface StartPlaces {
   here: string | null;
+  /** The person's `defaultCwd` folder, offered first here, when it is not `here`. */
+  defaultDir: string | null;
   computers: StartWhere[];
   paneRemote: StartWhere | null;
   /** Why no remote can run this start: the places are listed, not picked. */

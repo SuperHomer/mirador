@@ -192,11 +192,183 @@ fn a_role_pane_comes_back_resumed_with_its_model_and_limits() {
     assert_eq!(cmux_e2e::flag(&args, "--append-system-prompt-file"), None, "{args:?}");
 }
 
-/// The Codex thread the session file holds for a pane, once it is saved.
-fn saved_codex_thread(sb: &Sandbox) -> Option<String> {
+/// A shell pane `cd`d somewhere is there after a restart (#374), when
+/// its shell reports its directory (OSC 7). With `persistSessions` on,
+/// the shell outlives the quit and is reattached, the path where the
+/// saved latch counts: the app must go on taking the shell's word over
+/// the poller's. What pins it is `cwd_from_shell` in session.json.
+///
+/// The last check, the issue's own, waits for the poller to have run on
+/// the reattached pane (the folder is a repository, and its branch, which
+/// is not saved, is set by the poller in the step that would take the
+/// directory over), then checks the directory is still the shell's. It
+/// does not pin the loaded latch on its own: the holder replays the
+/// shell's last prompt on reattach, and its OSC 7 latches the directory
+/// again (dropping the latch when the session loads still passes). The
+/// saved latch is all there is only once the replay has rolled past that
+/// prompt (4 MiB of output since). What it does catch is a poller that
+/// takes the OS's directory over the shell's: on macOS that reads it
+/// resolved, under `/private/var`, where the shell names it through the
+/// temporary directory's `/var` link. On Windows, where PowerShell's `cd`
+/// never moves the process's directory, the two disagree outright; this
+/// does not run there.
+#[test]
+fn a_shell_panes_directory_is_kept_across_a_restart() {
+    e2e!();
+    let mut sb = Sandbox::new("cwdkeep");
+    std::fs::write(
+        sb.config.join("mirador/mirador.json"),
+        serde_json::json!({ "persistSessions": true, "defaultCwd": sb.project }).to_string(),
+    )
+    .unwrap();
+    // A shell that reports its directory, as a person's prompt setup
+    // does: Mirador's own zsh integration does not. `$PWD` as `cd` named
+    // it, links and all.
+    std::fs::write(sb.home.join(".zshrc"), "precmd() { printf '\\e]7;file://%s%s\\a' \"$HOST\" \"$PWD\" }\n").unwrap();
+    // Not the project, where the pane starts and would come back anyway.
+    // A repository, so its branch shows: the poller is all that sets one.
+    let dir = sb.root.join("elsewhere");
+    std::fs::create_dir_all(&dir).unwrap();
+    let git = |args: &[&str]| {
+        let ok = std::process::Command::new("git")
+            .args(["-c", "user.name=e2e", "-c", "user.email=e2e@example.com", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(&dir)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "init"]);
+    let dir = dir.to_str().unwrap().to_string();
+    sb.launch();
+    let pane = sb.first_pane();
+    sb.wait_for("the pane to mount", LONG, || sb.screen(&pane));
+    let shown = |sb: &Sandbox| sb.snapshot()["tabs"][0]["cwd"].as_str().map(String::from);
+    sb.type_into(&pane, &format!("cd '{dir}' && echo \"shell=$$\"\r"));
+    let shell = sb.wait_for_screen(&pane, "the shell's pid", LONG, |s| s.lines().any(|l| l.starts_with("shell=")));
+    let shell = shell.lines().find_map(|l| l.strip_prefix("shell=")).unwrap().trim().to_string();
+    sb.wait_for("the pane to show the directory", LONG, || shown(&sb).filter(|c| *c == dir));
+    let saved = sb.wait_for("the directory to be saved as the shell's", LONG, || {
+        saved_pane(&sb, &pane).filter(|p| p["cwd"] == dir.as_str())
+    });
+    assert_eq!(saved["cwd_from_shell"], true, "{saved}");
+
+    let alive = |pid: &str| std::process::Command::new("kill").args(["-0", pid]).status().is_ok_and(|s| s.success());
+    sb.quit_keeping_sessions();
+    assert!(alive(&shell), "the shell outlives the quit");
+    assert_eq!(saved_pane(&sb, &pane).map(|p| p["cwd_from_shell"].clone()), Some(Value::Bool(true)));
+    sb.launch();
+    assert_eq!(sb.panes(), vec![pane.clone()]);
+    sb.wait_for("the pane to mount again", LONG, || sb.screen(&pane));
+    assert!(alive(&shell), "the same shell, reattached");
+    // Nothing is typed: a prompt would report the directory again. The
+    // branch is not saved, and the poller sets it in the same step that
+    // would take the directory over: once it shows, the poller has run
+    // on the reattached pane.
+    sb.wait_for("the poller's first tick on the reattached pane", LONG, || {
+        sb.snapshot()["tabs"][0]["branch"].as_str().map(String::from)
+    });
+    assert_eq!(shown(&sb).as_deref(), Some(dir.as_str()));
+}
+
+/// The pane's entry in the session file, once one is saved.
+fn saved_pane(sb: &Sandbox, pane: &str) -> Option<Value> {
     let file = ["Library/Application Support/Mirador", ".local/share/mirador"]
         .iter()
         .find_map(|d| std::fs::read_to_string(sb.home.join(d).join("session.json")).ok())?;
+    let file: Value = serde_json::from_str(&file).ok()?;
+    Some(file["panes"][pane].clone()).filter(Value::is_object)
+}
+
+/// The role of the agent in `pane`, as `agent list` shows it.
+fn listed_role(sb: &Sandbox, pane: &str) -> Option<String> {
+    let agents = sb.call(Request::AgentList)["agents"].as_array().cloned().unwrap_or_default();
+    agents.into_iter().find(|a| a["paneId"] == pane).and_then(|a| a["role"].as_str().map(String::from))
+}
+
+/// Claude Code exiting is reported by its `SessionEnd` hook, all Windows
+/// has to go by: its session is forgotten, role and all, so a restart does
+/// not bring it back. Not when it goes on in another session (`/clear`,
+/// `/resume`), nor for a session the pane has moved on from. The fake
+/// Claude keeps running throughout, so the process table never stands in
+/// for the hook.
+#[test]
+fn only_claude_exiting_forgets_its_session() {
+    e2e!();
+    let mut sb = Sandbox::new("sessionend");
+    sb.write(".mirador/roles/reviewer.md", "---\nmodel: haiku\n---\nYou review.\n");
+    sb.launch();
+    let first = sb.first_pane();
+    let pane = sb.call(Request::AgentNew {
+        role: Some("reviewer".into()),
+        harness: None,
+        title: None,
+        task: None,
+        target: None,
+        pane_id: Some(first),
+        host: None,
+        dir: None,
+        on: None,
+    })["paneId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let hooked = |sb: &Sandbox, n: usize| {
+        sb.wait_for(&format!("session hook #{n}"), LONG, || {
+            sb.events("hooked", &pane).into_iter().nth(n - 1).filter(|e| e["ok"] == true)
+        })["session"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    // The fake Claude sends it through the real `mira claude-hook`, from
+    // its own process in the pane, and logs it once the app has answered.
+    let end = |sb: &Sandbox, what: &str, n: usize| {
+        sb.type_into(&pane, &format!("!end {what}\r"));
+        let sent = sb.wait_for(&format!("SessionEnd #{n}"), LONG, || sb.events("session-end", &pane).into_iter().nth(n - 1));
+        assert_eq!(sent["ok"], true, "{sent}");
+    };
+    let session = hooked(&sb, 1);
+    // One turn first, as Claude Code writes a conversation's transcript only
+    // with its first message: a session with none is gone, and its restore
+    // starts a new conversation instead of resuming it.
+    sb.type_into(&pane, "hello\r");
+    let transcript = sb.home.join(".claude/projects/fake").join(format!("{session}.jsonl"));
+    sb.wait_for("the first turn's transcript", LONG, || transcript.is_file().then_some(()));
+
+    end(&sb, "clear", 1);
+    end(&sb, "resume", 2);
+    end(&sb, &format!("prompt_input_exit old-{session}"), 3);
+    assert_eq!(listed_role(&sb, &pane).as_deref(), Some("reviewer"));
+
+    // Kept, so a restart resumes it, on its role's model.
+    sb.quit();
+    sb.launch();
+    let args = sb.nth_start(&pane, 2);
+    assert_eq!(cmux_e2e::flag(&args, "--resume").as_deref(), Some(session.as_str()), "{args:?}");
+    assert_eq!(cmux_e2e::flag(&args, "--model").as_deref(), Some("haiku"), "{args:?}");
+    assert_eq!(hooked(&sb, 2), session);
+    let record = format!("claude-fg:{session}");
+    sb.wait_for("the record to be saved", LONG, || saved_pane(&sb, &pane).filter(|p| p["agent_session"] == record.as_str()));
+
+    // Its own exit: forgotten, though its process runs on.
+    end(&sb, "prompt_input_exit", 4);
+    assert_eq!(listed_role(&sb, &pane), None);
+    sb.wait_for("the record to be forgotten", LONG, || saved_pane(&sb, &pane).filter(|p| p["agent_session"].is_null()));
+}
+
+/// The session file, once there is one.
+fn session_file(sb: &Sandbox) -> Option<String> {
+    ["Library/Application Support/Mirador", ".local/share/mirador"]
+        .iter()
+        .find_map(|d| std::fs::read_to_string(sb.home.join(d).join("session.json")).ok())
+}
+
+/// The Codex thread the session file holds for a pane, once it is saved.
+fn saved_codex_thread(sb: &Sandbox) -> Option<String> {
+    let file = session_file(sb)?;
     let at = file.find("\"codex:")? + "\"codex:".len();
     Some(file[at..at + 36].to_string())
 }
@@ -206,7 +378,9 @@ fn saved_codex_thread(sb: &Sandbox) -> Option<String> {
 /// records its thread after a turn. It also reports the turn's end, as
 /// Claude Code's `stop` hook does: the pane idle, and its notification.
 /// The person's own notify, from their Codex config, still runs, with the
-/// same JSON.
+/// same JSON. Its first turn's thread is recorded: the one-turn session,
+/// saved before its notify. A notify of a thread Codex never saved leaves
+/// the record alone.
 #[test]
 fn a_codex_reports_its_turn_through_notify_and_keeps_the_persons_own() {
     e2e!();
@@ -260,6 +434,34 @@ fn a_codex_reports_its_turn_through_notify_and_keeps_the_persons_own() {
     let (code, _, err) = sb.mira(Some(&first), &["agent", "send", &pane, "--wait", "--timeout", "20", "again"]);
     assert_eq!(code, 0, "the second turn's end: {err}");
 
+    // A thread Codex never saved, under a home whose `sessions` it knows:
+    // the pane keeps its own. A tab opened after it is in the session
+    // file only from a save made after the report.
+    let unsaved = format!("{:08x}-0000-4000-8000-{:012x}", started["pid"].as_u64().unwrap(), 99);
+    sb.call(Request::AgentSession {
+        pane_id: Some(pane.clone()),
+        tty: None,
+        agent: "codex".into(),
+        session_id: Some(unsaved.clone()),
+        job: None,
+        event: Some("stop".into()),
+        source: None,
+        transcript_path: None,
+        notification_type: None,
+        message: None,
+        model: None,
+        context_tokens: None,
+        context_window: None,
+        config_dir: None,
+        reason: None,
+        input_messages: Vec::new(),
+        turn_id: None,
+        cwd: None,
+    });
+    let tab = sb.call(Request::NewTab { command: None })["tabId"].as_str().unwrap().to_string();
+    sb.wait_for("a save after the report", LONG, || session_file(&sb).filter(|f| f.contains(&tab)));
+    assert_eq!(saved_codex_thread(&sb), Some(thread.clone()), "an unsaved thread is not recorded");
+
     // A Codex's report never lands in a pane that runs none: its record
     // there would type `codex resume` into a shell on the next launch.
     let refused = sb.request(Request::AgentSession {
@@ -276,6 +478,11 @@ fn a_codex_reports_its_turn_through_notify_and_keeps_the_persons_own() {
         model: None,
         context_tokens: None,
         context_window: None,
+        config_dir: None,
+        reason: None,
+        input_messages: Vec::new(),
+        turn_id: None,
+        cwd: None,
     });
     assert!(refused.is_err(), "{refused:?}");
     let agents = sb.call(Request::AgentList)["agents"].as_array().cloned().unwrap_or_default();
@@ -283,6 +490,111 @@ fn a_codex_reports_its_turn_through_notify_and_keeps_the_persons_own() {
     let theirs = sb.wait_for("the person's own notify", LONG, || std::fs::read_to_string(&marker).ok().filter(|t| !t.is_empty()));
     let payload: Value = serde_json::from_str(&theirs).unwrap();
     assert_eq!((payload["type"].as_str(), payload["thread-id"].as_str()), (Some("agent-turn-complete"), Some(thread.as_str())));
+}
+
+/// A Codex whose `CODEX_HOME` only its shell's `.zshrc` sets — the app,
+/// opened from the Finder, never sees it — has its thread recorded: its
+/// home is read from its own process, not taken to be the app's
+/// `~/.codex`, whose `sessions` has no rollout of it.
+#[test]
+fn a_codex_thread_is_recorded_from_the_codex_home_its_shell_sets() {
+    e2e!();
+    let mut sb = Sandbox::new("codexhome");
+    // No rollout held open: the thread is recorded only through the notify's gate.
+    sb.set_env("E2E_CODEX_NO_ROLLOUT", "1");
+    let theirs = sb.root.join("codex-home");
+    std::fs::write(sb.home.join(".zshrc"), format!("export CODEX_HOME='{}'\n", theirs.display())).unwrap();
+    std::fs::create_dir_all(sb.home.join(".codex/sessions")).unwrap();
+    sb.launch();
+    let first = sb.first_pane();
+    let (code, out, err) = sb.mira(Some(&first), &["agent", "new", "--harness", "codex"]);
+    assert_eq!(code, 0, "{err}");
+    let pane = out.trim().to_string();
+    let started = sb.wait_for("the codex to start", LONG, || sb.events("start", &pane).into_iter().next());
+    let thread = format!("{:08x}-0000-4000-8000-{:012x}", started["pid"].as_u64().unwrap(), 1);
+
+    // A send waits for the poller to have seen the Codex's process, so
+    // its notify finds the pid the home is read from.
+    let (code, _, err) = sb.mira(Some(&first), &["agent", "send", &pane, "--wait", "--timeout", "20", "hello"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(files_under(&theirs.join("sessions")).iter().any(|f| f.to_string_lossy().contains(&thread)), "saved in its own home");
+    let saved = sb.wait_for("the thread in the session file", LONG, || saved_codex_thread(&sb));
+    assert_eq!(saved, thread);
+}
+
+/// A Codex at work shows as working, read from the rollout it holds open
+/// — its notify tells only a turn's end — and idle once the turn ends.
+#[test]
+fn a_codex_at_work_is_working_until_its_turn_ends() {
+    e2e!();
+    let mut sb = Sandbox::new("codexworking");
+    sb.set_env("E2E_TURN_MS", "4000");
+    sb.launch();
+    let first = sb.first_pane();
+    let (code, out, err) = sb.mira(Some(&first), &["agent", "new", "--harness", "codex"]);
+    assert_eq!(code, 0, "{err}");
+    let pane = out.trim().to_string();
+    let started = sb.wait_for("the codex to start", LONG, || sb.events("start", &pane).into_iter().next());
+    let thread = format!("{:08x}-0000-4000-8000-{:012x}", started["pid"].as_u64().unwrap(), 1);
+    let status = || {
+        let agents = sb.call(Request::AgentList)["agents"].as_array().cloned().unwrap_or_default();
+        agents.iter().find(|a| a["paneId"] == pane.as_str()).map(|a| a["status"].clone())
+    };
+
+    let (code, _, err) = sb.mira(Some(&first), &["agent", "send", &pane, "hello"]);
+    assert_eq!(code, 0, "{err}");
+    sb.wait_for("it at work", LONG, || status().filter(|s| *s == "working"));
+    // The notify of a turn before this one, come late — as when a queued
+    // message's turn starts at once — leaves it at work.
+    let late = |turn: &str| Request::AgentSession {
+        pane_id: Some(pane.clone()),
+        tty: None,
+        agent: "codex".into(),
+        session_id: Some(thread.clone()),
+        job: None,
+        event: Some("stop".into()),
+        source: None,
+        transcript_path: None,
+        notification_type: None,
+        message: None,
+        model: None,
+        context_tokens: None,
+        context_window: None,
+        config_dir: None,
+        reason: None,
+        input_messages: Vec::new(),
+        turn_id: Some(turn.into()),
+        cwd: None,
+    };
+    sb.call(late("turn-0"));
+    assert_eq!(status(), Some(Value::from("working")));
+    sb.wait_for("it idle", LONG, || status().filter(|s| *s == "idle"));
+}
+
+/// A Codex whose rollout nothing follows — as on Windows, which lists no
+/// process's files — shows as working from its screen's
+/// status line, and idle once its turn ends.
+#[test]
+fn a_codex_with_no_rollout_is_working_from_its_screen() {
+    e2e!();
+    let mut sb = Sandbox::new("codexscreen");
+    sb.set_env("E2E_CODEX_NO_ROLLOUT", "1");
+    sb.set_env("E2E_TURN_MS", "4000");
+    sb.launch();
+    let first = sb.first_pane();
+    let (code, out, err) = sb.mira(Some(&first), &["agent", "new", "--harness", "codex"]);
+    assert_eq!(code, 0, "{err}");
+    let pane = out.trim().to_string();
+    sb.wait_for("the codex to start", LONG, || sb.events("start", &pane).into_iter().next());
+    let status = || {
+        let agents = sb.call(Request::AgentList)["agents"].as_array().cloned().unwrap_or_default();
+        agents.iter().find(|a| a["paneId"] == pane.as_str()).map(|a| a["status"].clone())
+    };
+
+    let (code, _, err) = sb.mira(Some(&first), &["agent", "send", &pane, "hello"]);
+    assert_eq!(code, 0, "{err}");
+    sb.wait_for("it at work", LONG, || status().filter(|s| *s == "working"));
+    sb.wait_for("it idle", LONG, || status().filter(|s| *s == "idle"));
 }
 
 /// A role's Codex pane whose Codex is gone at launch comes back resuming
