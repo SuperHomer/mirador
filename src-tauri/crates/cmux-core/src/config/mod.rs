@@ -1385,6 +1385,7 @@ mod tests {
                 ("statusWorking", "#1e66f5"),  // blue
                 ("statusNeedsYou", "#fe640b"), // peach
                 ("statusIdle", "#40a02b"),     // green
+                ("statusBackground", "#179299"), // teal
                 ("danger", "#d20f39"),         // red
                 ("warn", "#df8e1d"),           // yellow
                 ("merged", "#8839ef"),         // mauve
@@ -1418,6 +1419,7 @@ mod tests {
                 ("statusWorking", "#7aa2f7"),  // blue
                 ("statusNeedsYou", "#ff9e64"), // orange
                 ("statusIdle", "#9ece6a"),     // green
+                ("statusBackground", "#7dcfff"), // cyan
                 ("danger", "#f7768e"),         // red
                 ("warn", "#e0af68"),           // yellow
                 ("merged", "#bb9af7"),         // magenta
@@ -1453,6 +1455,7 @@ mod tests {
                 ("statusWorking", "#83a598"),  // bright_blue
                 ("statusNeedsYou", "#fe8019"), // bright_orange
                 ("statusIdle", "#b8bb26"),     // bright_green
+                ("statusBackground", "#8ec07c"), // bright_aqua
                 ("danger", "#fb4934"),         // bright_red
                 ("warn", "#fabd2f"),           // bright_yellow
                 ("merged", "#d3869b"),         // bright_purple
@@ -1487,6 +1490,7 @@ mod tests {
                 ("statusWorking", "#88c0d0"),  // nord8
                 ("statusNeedsYou", "#d08770"), // nord12
                 ("statusIdle", "#a3be8c"),     // nord14
+                ("statusBackground", "#88c0d0"), // nord8
                 ("danger", "#bf616a"),         // nord11
                 ("warn", "#ebcb8b"),           // nord13
                 ("merged", "#b48ead"),         // nord15

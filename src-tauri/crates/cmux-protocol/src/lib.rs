@@ -2569,6 +2569,9 @@ pub struct UiColors {
     pub status_working: String,
     pub status_needs_you: String,
     pub status_idle: String,
+    /// An agent whose turn ended with shells still running in the
+    /// background: the theme's teal, the colour of its `--hue-5`.
+    pub status_background: String,
     pub danger: String,
     pub warn: String,
     pub merged: String,

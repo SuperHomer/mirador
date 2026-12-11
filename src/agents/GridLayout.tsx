@@ -13,9 +13,8 @@ import { useUiStore, WallFilter } from "../state/uiStore";
 import { getTerminal } from "../terminal/registry";
 import { modelName, useAgentActivity } from "./ActivityPanel";
 import { AgentStatusBar } from "./AgentStatusBar";
-import { STATUS_LABEL, StatusMark, StatusPip, capitalize, restStatus, shellList, waitingOn } from "./StatusMark";
+import { StatusMark, StatusPip, restStatus, shellList, statusWords } from "./StatusMark";
 import { SubagentSheet } from "./SubagentSheet";
-import { elapsed } from "./time";
 import { AskingLine } from "./AskingLine";
 import { useLentTerminal } from "./useLentTerminal";
 import { SendNextTask } from "./SendNextTask";
@@ -192,7 +191,8 @@ function GridTile({
   const [sheetOpen, setSheetOpen] = useState(false);
   const { activity } = useAgentActivity(pane, visible && agent.hasActivity);
   const status = agent.status;
-  const shells = waitingOn(agent.background, true);
+  // What each shell runs: the status beside it already says how many.
+  const shells = agent.background.map((b) => b.summary).join("; ");
   const model = modelName(activity?.session.model ?? null) ?? modelName(agent.model);
   const task = agent.topic ?? activity?.session.tasks?.current ?? null;
   const focus = () => {
@@ -207,8 +207,7 @@ function GridTile({
           <span className="grid-tile-name">{agentLabel(agent)}</span>
           {status && (
             <span className={`grid-tile-status ${status}`}>
-              {STATUS_LABEL[status]}
-              {agent.sinceMs ? ` · ${elapsed(agent.sinceMs, now)}` : ""}
+              {statusWords(agent, now)}
             </span>
           )}
           <button className="grid-tile-focus" title="Show this agent large, in Focus" onClick={focus}>
@@ -222,7 +221,7 @@ function GridTile({
             <div className="grid-tile-task grid-tile-idle">
               {(shells || agent.topic) && (
                 <span className="line-text" title={shells ? shellList(agent.background, now) : undefined}>
-                  {[shells && `${capitalize(shells)}.`, agent.topic && `Last: ${agent.topic}`].filter(Boolean).join(" ")}
+                  {[shells && `Running: ${shells}.`, agent.topic && `Last: ${agent.topic}`].filter(Boolean).join(" ")}
                 </span>
               )}
               {canSend && <SendNextTask pane={agent.paneId} label="Send next task…" />}

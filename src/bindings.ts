@@ -834,6 +834,7 @@ export interface UiColors {
   statusWorking: string;
   statusNeedsYou: string;
   statusIdle: string;
+  statusBackground: string;
   danger: string;
   warn: string;
   merged: string;

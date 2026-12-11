@@ -28,8 +28,7 @@ import { useWorkspaceStore } from "../state/workspaceStore";
 import { percent, useAgentActivity } from "./ActivityPanel";
 import { AskingLine } from "./AskingLine";
 import { showOnWall } from "./showOnWall";
-import { STATUS_LABEL, StatusMark, restStatus, shellList, waitingOn } from "./StatusMark";
-import { elapsed } from "./time";
+import { STATUS_LABEL, StatusMark, restStatus, shellList, statusWords } from "./StatusMark";
 
 type Props = {
   /** The tab whose wall it is the Tasks side of, and whose cards it shows. */
@@ -671,12 +670,10 @@ function LaneRow({
           </div>
           {a.status && (
             <div
-              className={`tb-lane-meta ${restStatus(a.status)}`}
+              className={`tb-lane-meta ${a.status}`}
               title={a.status === "background" ? shellList(a.background, now) : undefined}
             >
-              {STATUS_LABEL[a.status]}
-              {a.sinceMs ? ` · ${elapsed(a.sinceMs, now)}` : ""}
-              {a.status === "background" && waitingOn(a.background) ? `, ${waitingOn(a.background)}` : ""}
+              {statusWords(a, now)}
             </div>
           )}
         </>
