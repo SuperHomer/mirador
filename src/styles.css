@@ -4870,6 +4870,7 @@ button.inbox-update:hover {
   white-space: nowrap;
 }
 
+.agent-bar-shells,
 .agent-bar-subagents,
 .agent-bar-setup {
   margin-left: auto;
@@ -4883,14 +4884,26 @@ button.inbox-update:hover {
   cursor: pointer;
 }
 
+.agent-bar-shells:hover,
 .agent-bar-subagents:hover,
 .agent-bar-setup:hover {
   color: var(--text);
 }
 
+.agent-bar-shells.open,
 .agent-bar-subagents.open {
   background: var(--overlay);
   color: var(--text);
+}
+
+/* Both pills: the pair goes right, Subagents beside Shells. */
+.agent-bar-shells + .agent-bar-subagents {
+  margin-left: 6px;
+}
+
+/* The shells' panel has no filter chips above its list. */
+.shell-sheet .subagent-sheet-list {
+  margin-top: 8px;
 }
 
 /* An agent's subagents, slid over the right of its terminal. */

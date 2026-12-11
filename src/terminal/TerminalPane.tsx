@@ -19,7 +19,8 @@ import {
 import { useConfigStore } from "../state/configStore";
 import { useWorkspaceStore } from "../state/workspaceStore";
 import { useAgentActivity } from "../agents/ActivityPanel";
-import { AgentStatusBar } from "../agents/AgentStatusBar";
+import { AgentStatusBar, Sheet } from "../agents/AgentStatusBar";
+import { ShellSheet } from "../agents/ShellSheet";
 import { SubagentSheet } from "../agents/SubagentSheet";
 import { useNow } from "../agents/time";
 import { atFullSize, useBoardStore } from "../state/boardStore";
@@ -681,7 +682,7 @@ export const TerminalPane = memo(function TerminalPane({
   const withBar = !!agent && visible && !onBoard && !lent && !walled;
   const { activity } = useAgentActivity(paneId, withBar && !!agent?.hasActivity);
   const now = useNow(withBar);
-  const [sheetOpen, setSheetOpen] = useState(false);
+  const [sheet, setSheet] = useState<Sheet>(null);
 
   // Also on becoming visible, and on coming back from the wall: showing an
   // agent alone from its tile means typing to it next.
@@ -703,12 +704,15 @@ export const TerminalPane = memo(function TerminalPane({
           ref={containerRef}
           style={visible ? undefined : OFFSCREEN}
         />
-        {withBar && sheetOpen && (
+        {withBar && sheet === "subagents" && (
           <SubagentSheet
             activity={activity}
             now={now}
-            onClose={() => setSheetOpen(false)}
+            onClose={() => setSheet(null)}
           />
+        )}
+        {withBar && sheet === "shells" && agent && agent.background.length > 0 && (
+          <ShellSheet background={agent.background} now={now} onClose={() => setSheet(null)} />
         )}
       </div>
       {withBar && agent && (
@@ -716,8 +720,8 @@ export const TerminalPane = memo(function TerminalPane({
           agent={agent}
           activity={activity}
           now={now}
-          sheetOpen={sheetOpen}
-          onToggleSheet={() => setSheetOpen(!sheetOpen)}
+          sheet={sheet}
+          onToggleSheet={(kind) => setSheet((s) => (s === kind ? null : kind))}
         />
       )}
       {remoteHost ? (

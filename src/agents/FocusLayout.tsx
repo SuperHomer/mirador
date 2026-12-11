@@ -3,8 +3,9 @@ import { AgentInfo, agentLabel, focusPane, markPaneRead, RailPosition, TabSnapsh
 import { useUiStore, WallFilter } from "../state/uiStore";
 import { getTerminal } from "../terminal/registry";
 import { useAgentActivity } from "./ActivityPanel";
-import { AgentStatusBar, ContextMeter } from "./AgentStatusBar";
+import { AgentStatusBar, ContextMeter, Sheet } from "./AgentStatusBar";
 import { StatusMark, restStatus, shellList, statusWords, waitingOn } from "./StatusMark";
+import { ShellSheet } from "./ShellSheet";
 import { SubagentSheet } from "./SubagentSheet";
 import { elapsed } from "./time";
 import { AskingLine } from "./AskingLine";
@@ -348,7 +349,7 @@ function FocusedTile({
 }) {
   const pane = agent.paneId;
   const { hostRef, shown } = useLentTerminal(pane, visible, { fit: true });
-  const [sheetOpen, setSheetOpen] = useState(false);
+  const [sheet, setSheet] = useState<Sheet>(null);
   const { activity } = useAgentActivity(pane, visible && agent.hasActivity);
   const status = agent.status;
   // What each shell runs: the status beside it already says how many.
@@ -404,16 +405,17 @@ function FocusedTile({
           <div className="focus-term-host" ref={hostRef} />
           {!shown && <span className="wall-term-missing">shown elsewhere</span>}
         </div>
-        {sheetOpen && (
-          <SubagentSheet activity={activity} now={now} onClose={() => setSheetOpen(false)} />
+        {sheet === "subagents" && <SubagentSheet activity={activity} now={now} onClose={() => setSheet(null)} />}
+        {sheet === "shells" && agent.background.length > 0 && (
+          <ShellSheet background={agent.background} now={now} onClose={() => setSheet(null)} />
         )}
       </div>
       <AgentStatusBar
         agent={agent}
         activity={activity}
         now={now}
-        sheetOpen={sheetOpen}
-        onToggleSheet={() => setSheetOpen(!sheetOpen)}
+        sheet={sheet}
+        onToggleSheet={(kind) => setSheet((s) => (s === kind ? null : kind))}
       />
     </div>
   );

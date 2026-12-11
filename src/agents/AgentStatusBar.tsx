@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import { AgentActivity, AgentInfo, HARNESS_LABEL, sendQueuedNow } from "../bindings";
 import { reportFailure } from "../state/uiStore";
 import { useClaudeStore } from "../state/claudeStore";
@@ -30,25 +31,29 @@ export function ContextMeter({ activity }: { activity: AgentActivity | null }) {
   );
 }
 
+/** Which panel the bar has open over the terminal: one at a time. */
+export type Sheet = "subagents" | "shells" | null;
+
 /**
  * The foot of an agent's tile: what it runs (harness, model, effort), how
  * full its context is, what it has used, and — for a Claude Code agent —
- * the way to its subagents. Says "not reported" where the harness gives
+ * the way to its subagents, and to the shells it left running in the
+ * background while it has any. Says "not reported" where the harness gives
  * nothing to read.
  */
 export function AgentStatusBar({
   agent,
   activity,
   now,
-  sheetOpen,
+  sheet,
   onToggleSheet,
   compact = false,
 }: {
   agent: AgentInfo;
   activity: AgentActivity | null;
   now: number;
-  sheetOpen: boolean;
-  onToggleSheet: () => void;
+  sheet: Sheet;
+  onToggleSheet: (kind: Exclude<Sheet, null>) => void;
   /** A grid tile's footer: the model, the context and the subagents,
    *  without the chips, the effort or the usage. */
   compact?: boolean;
@@ -61,13 +66,30 @@ export function AgentStatusBar({
   const end = agent.status === "working" ? now : (session?.lastMs ?? null);
   const subagents = agent.harness === "claude" && agent.hasActivity;
   const waiting = <QueuedLabel paneId={agent.paneId} count={agent.queued} />;
-  const pill = subagents && (
-    <button
-      className={`agent-bar-subagents${sheetOpen ? " open" : ""}`}
-      onClick={onToggleSheet}
-    >
-      Subagents {activity?.subagents.length ?? 0} {sheetOpen ? "▾" : "▸"}
-    </button>
+  const shells = agent.background.length;
+  // The last shell ended with its panel open: closed, not left empty.
+  useEffect(() => {
+    if (sheet === "shells" && shells === 0) onToggleSheet("shells");
+  }, [sheet, shells, onToggleSheet]);
+  const pill = (
+    <>
+      {shells > 0 && (
+        <button
+          className={`agent-bar-shells${sheet === "shells" ? " open" : ""}`}
+          onClick={() => onToggleSheet("shells")}
+        >
+          Shells {shells} {sheet === "shells" ? "▾" : "▸"}
+        </button>
+      )}
+      {subagents && (
+        <button
+          className={`agent-bar-subagents${sheet === "subagents" ? " open" : ""}`}
+          onClick={() => onToggleSheet("subagents")}
+        >
+          Subagents {activity?.subagents.length ?? 0} {sheet === "subagents" ? "▾" : "▸"}
+        </button>
+      )}
+    </>
   );
   if (compact) {
     return (
