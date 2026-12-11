@@ -1721,8 +1721,21 @@ export const browserHistory = (
 ) => invoke<void>("browser_history", { paneId, action });
 export const storeScrollback = (paneId: string, data: string) =>
   invoke<void>("store_scrollback", { paneId, data });
+/** A pane's scrollback from the previous session (`SavedScrollback`). */
+export interface SavedScrollback {
+  /** What the terminal is fed, the size record taken off. */
+  data: string;
+  /** The size it was saved at; null when the save does not say, or says
+   *  one no pane could have had. */
+  size: SavedSize | null;
+}
+/** The size a scrollback was saved at: the terminal's. */
+export interface SavedSize {
+  cols: number;
+  rows: number;
+}
 export const loadScrollback = (paneId: string) =>
-  invoke<string | null>("load_scrollback", { paneId });
+  invoke<SavedScrollback | null>("load_scrollback", { paneId });
 export const writePty = (paneId: string, data: string) =>
   invoke<void>("write_pty", { paneId, data });
 export const resizePty = (paneId: string, cols: number, rows: number) =>

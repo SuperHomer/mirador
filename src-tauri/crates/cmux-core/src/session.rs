@@ -5,7 +5,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use cmux_protocol::{BoardPoint, BoardRect, Camera, Node, TaskLayout, View, WallMode, WallView};
+use cmux_protocol::{
+    BoardPoint, BoardRect, Camera, Node, SavedScrollback, SavedSize, TaskLayout, View, WallMode, WallView,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::state::{PaneMeta, Tab, Workspace};
@@ -417,8 +419,44 @@ pub fn save_scrollback(pane_id: &str, data: &str) -> std::io::Result<()> {
     atomic_write(&scrollback_path(pane_id), data.as_bytes())
 }
 
-pub fn load_scrollback(pane_id: &str) -> Option<String> {
-    std::fs::read_to_string(scrollback_path(pane_id)).ok()
+pub fn load_scrollback(pane_id: &str) -> Option<SavedScrollback> {
+    std::fs::read_to_string(scrollback_path(pane_id)).ok().map(|saved| read_scrollback(&saved))
+}
+
+/// What goes ahead of a save: the size it was taken at, as
+/// `COLSxROWS` then BEL. An OSC no terminal acts on, so a version that does
+/// not know it writes it into xterm harmlessly. The page writes it
+/// (`scrollbackRecord` in `src/terminal/registry.ts`).
+const SIZE_RECORD: &str = "\x1b]5379;mirador-size=";
+
+/// The widest and tallest saved size replayed at it. The frontend draws no
+/// line of its own wider either (`WRITE_COLS_MAX` in `TerminalPane.tsx`).
+/// The page resizes its terminal to the size a save names, and an edited
+/// or corrupt file naming 9999x9999 would have it allocate a hundred
+/// million cells.
+const SAVED_COLS_MAX: u16 = 500;
+const SAVED_ROWS_MAX: u16 = 500;
+
+/// A save split into what the terminal is fed and the size it says it was
+/// taken at. With no record, or a record never ended, all of it is data; a
+/// record naming no size a pane could have had is dropped, and the data
+/// after it replayed at the pane's own size.
+pub fn read_scrollback(saved: &str) -> SavedScrollback {
+    let Some((record, data)) = saved.strip_prefix(SIZE_RECORD).and_then(|rest| rest.split_once('\x07')) else {
+        return SavedScrollback { data: saved.to_string(), size: None };
+    };
+    // Digits only: `parse` would also take a sign.
+    let number = |s: &str| {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse::<u16>().ok()
+    };
+    let size = record
+        .split_once('x')
+        .and_then(|(cols, rows)| Some(SavedSize { cols: number(cols)?, rows: number(rows)? }))
+        .filter(|s| (2..=SAVED_COLS_MAX).contains(&s.cols) && (1..=SAVED_ROWS_MAX).contains(&s.rows));
+    SavedScrollback { data: data.to_string(), size }
 }
 
 pub fn delete_scrollback(pane_id: &str) {
@@ -445,6 +483,38 @@ pub fn gc_scrollback(live_panes: &[String]) {
 mod tests {
     use super::*;
     use cmux_protocol::SplitDir;
+
+    #[test]
+    fn a_save_with_no_record_is_all_data() {
+        let back = read_scrollback("$ ls\r\n");
+        assert_eq!(back, SavedScrollback { data: "$ ls\r\n".into(), size: None });
+    }
+
+    #[test]
+    fn a_save_gives_the_size_it_was_taken_at() {
+        let back = read_scrollback("\x1b]5379;mirador-size=120x40\x07$ ls");
+        assert_eq!(back, SavedScrollback { data: "$ ls".into(), size: Some(SavedSize { cols: 120, rows: 40 }) });
+        let edge = read_scrollback("\x1b]5379;mirador-size=500x500\x07x");
+        assert_eq!(edge.size, Some(SavedSize { cols: 500, rows: 500 }));
+    }
+
+    #[test]
+    fn a_size_no_pane_could_have_is_no_size_but_still_taken_off() {
+        let records = [
+            "501x40", "120x501", "9999x9999", "99999999x40", "1x40", "120x0", "0x0", "x40", "120x", "120x40x2", "+12x40",
+            "big", "",
+        ];
+        for record in records {
+            let back = read_scrollback(&format!("\x1b]5379;mirador-size={record}\x07$ ls"));
+            assert_eq!(back, SavedScrollback { data: "$ ls".into(), size: None }, "{record:?}");
+        }
+    }
+
+    #[test]
+    fn a_record_never_ended_is_all_data() {
+        let saved = "\x1b]5379;mirador-size=120x40$ ls";
+        assert_eq!(read_scrollback(saved), SavedScrollback { data: saved.into(), size: None });
+    }
 
     #[test]
     fn a_team_comes_back_with_its_tab() {
