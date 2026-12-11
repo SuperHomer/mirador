@@ -1239,19 +1239,27 @@ fn handoff_to_an_idle_claude_code_goes_in() {
 /// send succeeds and the message runs. Sent as soon as the first send
 /// returns and Claude Code says it is at work: the 0.8B model, given no
 /// tools, ends a turn in seconds whatever it is asked, so the first
-/// message carries filler that takes it seconds to read.
+/// message carries filler that takes it seconds to read. Its answer is a
+/// single word, so that the read alone makes the turn long: counting to
+/// 300 instead outran REPLY on the macOS runner, which generates slowly
+/// (#391).
 #[test]
 fn handoff_to_a_working_claude_code_is_not_called_stuck() {
     let Some((sb, first, scout)) = claude_up_role("lmclaudebusy") else { return };
-    let long = format!("Count from 1 to 300, one number per line. Notes, to ignore: {}", "lorem ipsum dolor ".repeat(1500));
+    let long = format!("Reply with the word OMEGA. Notes, to ignore: {}", "lorem ipsum dolor ".repeat(1500));
     let (code, _, err) = sb.mira(Some(&first), &["agent", "send", &scout, &long]);
     assert_eq!(code, 0, "{err}");
     sb.wait_for("Claude Code at work", Duration::from_secs(10), || (agent(&sb, &scout)["status"] == "working").then_some(()));
     let (code, out, err) = sb.mira(Some(&first), &["agent", "send", &scout, "Reply with the word DELTA."]);
     let screen = sb.screen(&scout).unwrap_or_default();
     assert_eq!(code, 0, "{out}{err}\n{screen}");
+    let answered = claude_conversations(&sb).into_iter().any(|(_, turns)| {
+        let Some(at) = turns.iter().rposition(|t| t.user && t.text.contains("word OMEGA")) else { return false };
+        turns[at..].iter().any(|t| !t.user && !t.text.trim().is_empty())
+    });
+    assert!(!answered, "the first turn was over before the send, so this tests nothing\n{screen}");
     // The first turn ends first, under its own bound: on a slow runner it
     // alone can take most of REPLY.
-    wait_answer(&sb, "Claude Code's answer to the first", &scout, claude_conversations, "Count from 1 to 300");
+    wait_answer(&sb, "Claude Code's answer to the first", &scout, claude_conversations, "word OMEGA");
     wait_answer(&sb, "Claude Code's answer to the second", &scout, claude_conversations, "word DELTA");
 }
