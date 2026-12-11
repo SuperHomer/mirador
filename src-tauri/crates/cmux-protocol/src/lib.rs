@@ -3180,6 +3180,25 @@ pub struct GpuProcess {
     pub memory_used_bytes: Option<u64>,
 }
 
+/// A pane's scrollback from the previous session, as the page replays it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedScrollback {
+    /// What the terminal is fed, the size record taken off.
+    pub data: String,
+    /// The size the save was taken at, the only one its serialized form is
+    /// right at; none when the save does not say, or says a size no pane
+    /// could have had.
+    pub size: Option<SavedSize>,
+}
+
+/// The size a scrollback was saved at: the terminal's, in cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedSize {
+    pub cols: u16,
+    pub rows: u16,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

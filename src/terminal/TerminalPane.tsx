@@ -9,7 +9,6 @@ import { listenForImagePaste } from "./pasteImage";
 import {
   fitTerminal,
   isLent,
-  readSavedScrollback,
   reclaimTerminal,
   replayScrollback,
   registerTerminal,
@@ -97,7 +96,8 @@ const IDLE_MODE_RESET =
  */
 const WRITE_COLS = 80;
 const WRITE_ROWS = 24;
-/** No line of Mirador's is drawn wider than this, however long. */
+/** No line of Mirador's is drawn wider than this, however long; nor is a
+ *  saved scrollback replayed wider (`SAVED_COLS_MAX` in `session.rs`). */
 const WRITE_COLS_MAX = 500;
 
 /** Back to the normal screen, from the alternate one. */
@@ -375,7 +375,7 @@ export const TerminalPane = memo(function TerminalPane({
             // serialized form is right at (`saveAllScrollbacks`), not at the
             // size the pane mounted at; Mirador's line after it at least as
             // wide; then the pane's own size (`writeAt`, `idleCols`).
-            const { data, size } = readSavedScrollback(saved);
+            const { data, size } = saved;
             const cols = Math.max(size?.cols ?? 0, term.cols, WRITE_COLS);
             const rows = Math.max(size?.rows ?? 0, term.rows, WRITE_ROWS);
             await writeAt(cols, rows, async () => {

@@ -3483,7 +3483,10 @@ pub async fn store_scrollback(pane_id: String, data: String) {
 
 /// Scrollback from the previous session, if any.
 #[tauri::command]
-pub async fn load_scrollback(state: State<'_, AppState>, pane_id: String) -> Result<Option<String>, ()> {
+pub async fn load_scrollback(
+    state: State<'_, AppState>,
+    pane_id: String,
+) -> Result<Option<cmux_protocol::SavedScrollback>, ()> {
     // A pane reattaching to its holder gets the holder's replay, which is
     // newer than any saved scrollback; showing both would print the same
     // history twice.

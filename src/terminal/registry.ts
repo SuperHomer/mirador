@@ -5,7 +5,7 @@ import type { IBuffer, IBufferCell, IBufferLine } from "@xterm/xterm";
 import { Terminal } from "@xterm/xterm";
 import { SerializeAddon } from "@xterm/addon-serialize";
 import { SearchAddon } from "@xterm/addon-search";
-import { storeScrollback } from "../bindings";
+import { storeScrollback, type SavedSize } from "../bindings";
 
 /** Sizes the terminal to wherever it is drawn: the pane's own fit, which
  *  knows when not to (`TerminalPane`), and says whether it did. */
@@ -339,27 +339,13 @@ export function clippedToWidth(term: Terminal): Terminal {
   return new Proxy(term, { get: (t, k) => (k === "buffer" ? buffers : bound(t, k)) });
 }
 
-/** The size a save was taken at: the terminal's. */
-export interface SavedSize {
-  cols: number;
-  rows: number;
-}
-
-/** The record of the size `term` is saved at, to go ahead of the save. */
+/**
+ * The record of the size `term` is saved at, to go ahead of the save. Read
+ * back in Rust (`read_scrollback` in cmux-core's `session.rs`), which
+ * `loadScrollback` returns split: change the two together.
+ */
 export function scrollbackRecord(term: Terminal): string {
   return `${SIZE_RECORD}${term.cols}x${term.rows}\x07`;
-}
-
-/** A saved scrollback, and the size it was taken at when the save says. */
-export function readSavedScrollback(saved: string): { data: string; size: SavedSize | null } {
-  const end = saved.startsWith(SIZE_RECORD) ? saved.indexOf("\x07") : -1;
-  if (end < 0) return { data: saved, size: null };
-  const data = saved.slice(end + 1);
-  const match = /^(\d{1,4})x(\d{1,4})$/.exec(saved.slice(SIZE_RECORD.length, end));
-  const cols = Number(match?.[1]);
-  const rows = Number(match?.[2]);
-  // A size no terminal had is no size: the data is replayed as it is.
-  return match && cols >= 2 && rows >= 1 ? { data, size: { cols, rows } } : { data, size: null };
 }
 
 /**
