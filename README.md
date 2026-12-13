@@ -785,8 +785,9 @@ model_reasoning_effort=… --profile … -c developer_instructions=…`, `pi
 --model … --thinking … --append-system-prompt … --name <role>`, or
 `opencode --standalone` with its model and prompt in
 `OPENCODE_CONFIG_CONTENT`, or `MIRA_AGY_PROMPT=<prompt file> agy --model …
---effort …`, whose prompt agy's `SessionStart` hook hands it (not on
-Windows yet). (`mira
+--effort …`, whose prompt agy's `SessionStart` hook hands it (in PowerShell
+the variable is set for that one command and put back after; cmd cannot,
+so a role with a prompt is refused there). (`mira
 agent new --tab` gives it a tab of its own instead.) Codex also gets a
 permissions profile — the one it would run on anyway, plus Mirador's socket
 and nothing else — so `mira agent send` and `wait` work from inside its

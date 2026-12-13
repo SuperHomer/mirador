@@ -591,10 +591,9 @@ fn problem_of(role: &AgentRole, ways: &[AgentWay]) -> Option<String> {
     if role.harness == Harness::OpenCode && cfg!(windows) {
         return Some("an OpenCode role is not done on Windows yet".into());
     }
-    // Its prompt too (`MIRA_AGY_PROMPT=<file> agy`).
-    if role.harness == Harness::Antigravity && cfg!(windows) {
-        return Some("an Antigravity role is not done on Windows yet".into());
-    }
+    // An Antigravity role's prompt goes through the environment too, but
+    // set by the shell's own form (`agents::with_launch_env`), PowerShell's
+    // included; a shell with none (cmd) is refused at the start.
     if role.profile.is_some() && role.harness != Harness::Codex {
         return Some(format!("`profile` is Codex's: a {} role has none", role.harness.label()));
     }
@@ -1194,11 +1193,7 @@ mod tests {
             problem(AgentRole { effort: Some("ultra".into()), ..agy.clone() }).as_deref(),
             Some("effort `ultra` is not one Antigravity takes: low, medium, high, xhigh, max")
         );
-        if cfg!(windows) {
-            assert_eq!(problem(ok).as_deref(), Some("an Antigravity role is not done on Windows yet"));
-            // Refused there before the rest is looked at.
-            return;
-        }
+        // On Windows too: PowerShell sets its prompt's variable.
         assert_eq!(problem(ok), None);
         assert_eq!(
             problem(AgentRole { profile: Some("fast".into()), ..agy.clone() }).as_deref(),
