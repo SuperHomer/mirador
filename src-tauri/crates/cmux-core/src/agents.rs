@@ -347,7 +347,7 @@ pub fn sessions_dir(transcript: Option<&std::path::Path>) -> Option<std::path::P
 
 /// The config directory a transcript lies under, when it is where Claude
 /// Code writes one: `<config>/projects/<project>/<session>.jsonl`.
-fn transcript_config_dir(transcript: &std::path::Path) -> Option<&std::path::Path> {
+pub(crate) fn transcript_config_dir(transcript: &std::path::Path) -> Option<&std::path::Path> {
     let mut up = transcript.ancestors().skip(2);
     let projects = up.next()?;
     (projects.file_name()? == "projects").then(|| up.next())?
