@@ -14,10 +14,10 @@
  * as pips; and the footer's Inbox, a tray and its count, peach while
  * anyone waits, and Commands. Over a tab's content, though not on the
  * board, the bar: the sidebar's toggle, the tab's name and branch, and
- * + New, which is where a new tab or agent comes from. Status,
- * what an agent waits on and its context are Claude Code's: a Codex
- * agent's mark is the muted ring of a status not known, and its status bar
- * says what it does not report. In Grid every tile is full size: an
+ * + New, which is where a new tab or agent comes from. Status and
+ * context are a Codex's too; what an agent waits on is Claude Code's. A
+ * status not known is the muted ring, and a status bar with no context
+ * says it is not reported. In Grid every tile is full size: an
  * agent's with its compact status bar, a tool's with none.
  */
 
@@ -36,7 +36,7 @@ export type MockAgent = {
   asking?: string;
   model: string;
   effort?: string;
-  /** How full its context is, in percent; Claude Code's only. */
+  /** How full its context is, in percent; a Claude Code's or a Codex's. */
   context?: number;
   /** How many subagents it started; Claude Code's only. */
   subagents?: number;

@@ -6,8 +6,8 @@
  * team's ⚑ tab current with its members nested under it, each with its
  * status mark, a grey harness mark and how long in its status. The wall
  * draws the lead large with its status bar and the others in the rail, as
- * FocusLayout does; the Codex reviewer reports no status or context, so
- * its mark is the muted ring and its bar says so. A handed message opens
+ * FocusLayout does; the Codex reviewer is idle after its review, with
+ * its context, as a Codex reports both. A handed message opens
  * with the line `mira agent send` really prefixes. The team file is the
  * built-in one (cmux-core/builtin/teams/omakase.md) word for word, except
  * that the charter is one line, so it reflows at phone width.
@@ -78,12 +78,12 @@ The planner owns the task: it splits it into small steps and hands them to the w
 export const MARK = { claude: { text: "✳", color: "var(--subtext)" }, codex: { text: ">_", color: "var(--subtext)" } };
 
 /** The team's members as the wall and the sidebar show them: the planner
-    working, the worker idle after its step, the Codex reviewer with no
-    status to report. */
+    working, the worker idle after its step, the Codex reviewer idle
+    after its review. */
 export const TEAM_AGENTS: MockAgent[] = [
   { ...MEMBERS[0], status: "working", since: "38s", model: "Opus 5.5", context: 34 },
   { ...MEMBERS[1], status: "idle", since: "2m", model: "Opus 5.5", context: 61 },
-  { ...MEMBERS[2], status: null, model: "gpt-6-luna" },
+  { ...MEMBERS[2], status: "idle", since: "1m", model: "gpt-6-luna", context: 27 },
 ];
 
 /** The api tab's agent, waiting on a permission. */
