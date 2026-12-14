@@ -1319,7 +1319,7 @@ fn attach_pane_blocking(
     // Remote panes run `ssh -tt <host>`; command panes run their command
     // directly in the PTY (exit detection, output capture); shell panes get
     // an interactive login shell.
-    let (cwd, pane_command, remote_host, remote_command, remote_dir) = {
+    let (cwd, pane_command, remote_host, remote_command, remote_dir, claude_config_dir) = {
         let meta = state.meta.lock().unwrap();
         let m = meta.get(&pane_id);
         (
@@ -1328,6 +1328,7 @@ fn attach_pane_blocking(
             m.and_then(|m| m.remote_host.clone()),
             m.and_then(|m| m.remote_command.clone()),
             m.and_then(|m| m.remote_dir.clone()),
+            m.and_then(|m| m.local_config_dir().map(String::from)),
         )
     };
     // What `ssh -tt` runs there: an agent's attach, a shell in a directory,
@@ -1426,10 +1427,24 @@ fn attach_pane_blocking(
         instead.or(cwd)
     };
 
+    // A restored Claude Code's resume, run on a keypress, runs in the
+    // config directory its session is kept in, as a typed one does. The
+    // pane, its run history and its output keep the command as saved.
+    let run_line = match (pane_command.as_deref(), claude_config_dir.as_deref()) {
+        (Some(cmd), Some(dir)) => {
+            let notice = cmux_core::agents::conversation_gone(cmux_protocol::Harness::Claude);
+            let notice = cmux_core::pty::shell::say_first(&notice);
+            let set = |l: &str| cmux_core::pty::shell::with_env("CLAUDE_CONFIG_DIR", dir, l);
+            let line = cmux_core::agents::with_claude_config_dir(cmd, &notice, set);
+            Some(line)
+        }
+        (cmd, _) => cmd.map(String::from),
+    };
+
     let command_builder = match remote_host.as_deref() {
         // Remote pane: the system ssh handles auth/agent/2FA/ProxyJump.
         Some(host) => Some(cmux_core::ssh::interactive_command(host, ssh_command.as_deref())),
-        None => pane_command
+        None => run_line
             .as_deref()
             .map(|cmd| cmux_core::pty::shell::run_command(cmd, cwd.as_deref())),
     };
@@ -1453,7 +1468,7 @@ fn attach_pane_blocking(
         }
     }
 
-    let program = match (remote_host.as_deref(), pane_command.as_deref()) {
+    let program = match (remote_host.as_deref(), run_line.as_deref()) {
         (Some(host), _) => Program::Ssh(host.to_string(), ssh_command.clone()),
         (None, Some(cmd)) => Program::Command(cmd.to_string()),
         (None, None) => Program::Shell,
