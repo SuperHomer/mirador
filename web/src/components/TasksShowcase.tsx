@@ -227,7 +227,7 @@ const TURNS: { when: string; number: number; state: string; took: string; prompt
 const AGENTS: { name: string; status: Status; meta: string; on?: boolean }[] = [
   { name: "planner", status: "needsYou", meta: "Claude Code" },
   { name: "worker", status: "working", meta: "4 turns", on: true },
-  { name: "reviewer", status: null, meta: "Codex" },
+  { name: "reviewer", status: "idle", meta: "Codex" },
 ];
 
 function TurnSummary({ turn }: { turn: (typeof TURNS)[number] }) {
