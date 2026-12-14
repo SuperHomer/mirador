@@ -228,6 +228,13 @@ pub fn run() {
     let default_claude_dir = cmux_core::claude_integration::claude_dir();
     let claude_notice = cmux_core::agents::conversation_gone(cmux_protocol::Harness::Claude);
     let claude_notice = cmux_core::pty::shell::say_first(&claude_notice);
+    // Where a Claude Code conversation may be kept: the default directory,
+    // then the accounts the Usage pane shows, those the panes name among
+    // them.
+    let seen: Vec<std::path::PathBuf> = meta.values().flat_map(PaneMeta::claude_dirs).collect();
+    let homes = cmux_core::usage::claude_homes_here(&seen);
+    let homes = homes.into_iter().map(|h| h.dir);
+    let known_claude_dirs: Vec<_> = default_claude_dir.iter().cloned().chain(homes).collect();
     for (id, m) in meta.iter_mut() {
         let role = m.agent_role.as_deref().and_then(|name| {
             catalogs
@@ -298,6 +305,8 @@ pub fn run() {
         // recorded it (an older session file names no directory): here,
         // before a lost session's transcript is dropped below.
         m.fill_config_dir_from_transcript(default_claude_dir.as_deref());
+        // And where it is, when that is not where its record says.
+        m.locate_claude_session(default_claude_dir.as_deref(), &known_claude_dirs);
         // A Codex thread with no rollout left under the Codex home cannot
         // be resumed: the pane starts a new one, and says so. That home is
         // the one the app's own environment names (CODEX_HOME, else

@@ -1165,6 +1165,20 @@ pub fn claude_session_gone(transcript: Option<&std::path::Path>, id: &str) -> bo
     transcript_config_dir(transcript).is_some_and(|config| config.join("projects").is_dir()) && !transcript.exists()
 }
 
+/// The transcript of the session `id` under the config directory
+/// `config`, where Claude Code writes one: an existing
+/// `<config>/projects/<project>/<id>.jsonl`, in whichever project. None
+/// for an id that is not a plain file name.
+pub fn find_claude_transcript(config: &std::path::Path, id: &str) -> Option<std::path::PathBuf> {
+    if !is_safe_id(id) {
+        return None;
+    }
+    let name = format!("{id}.jsonl");
+    let projects = std::fs::read_dir(config.join("projects")).ok()?;
+    let mut transcripts = projects.flatten().map(|p| p.path().join(&name));
+    transcripts.find(|t| t.is_file())
+}
+
 /// Whether Claude Code's daemon is known to have lost the job `job`: the
 /// hooks reported `transcript` for its session, which says the config
 /// directory it runs under, that directory's `jobs` is there, and the
@@ -2013,6 +2027,30 @@ mod tests {
         // A transcript of another session, or not where Claude Code writes one.
         assert!(!claude_session_gone(known, "s2"));
         assert!(!claude_session_gone(Some(&root.join(".claude-work/s1.jsonl")), "s1"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Only `<config>/projects/<project>/<id>.jsonl` is the transcript of
+    /// the session `id`, and only for an id that is a plain file name.
+    #[test]
+    fn finds_a_sessions_transcript_in_any_project() {
+        let root = std::env::temp_dir().join(format!("mira-find-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let write = |path: &std::path::Path| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        };
+        // Directly under projects, and two levels down: not where Claude
+        // Code writes one.
+        write(&root.join("projects/s1.jsonl"));
+        write(&root.join("projects/w/sub/s1.jsonl"));
+        assert_eq!(find_claude_transcript(&root, "s1"), None);
+        let transcript = root.join("projects/w/s1.jsonl");
+        write(&transcript);
+        assert_eq!(find_claude_transcript(&root, "s1"), Some(transcript));
+        assert_eq!(find_claude_transcript(&root, "s2"), None);
+        assert_eq!(find_claude_transcript(&root, "../w/s1"), None);
+        assert_eq!(find_claude_transcript(&root.join("none"), "s1"), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 

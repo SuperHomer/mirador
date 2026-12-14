@@ -440,6 +440,86 @@ impl PaneMeta {
         self.agent_config_dir = crate::claude_integration::absolute_config_dir(config);
     }
 
+    /// Points a local Claude Code pane's record at the config directory
+    /// that holds its conversation, when the one it would resume in does
+    /// not: its `agent_config_dir`, else `default` (`~/.claude`). Its
+    /// `<id>.jsonl` is looked for in the `known` directories, and taken
+    /// only when exactly one has it: in two, which one the pane was on
+    /// cannot be told. The default is recorded as None, since a resume
+    /// names it by setting nothing. Found nowhere, or found where the pane
+    /// already is (in any project), nothing changes: it resumes there, or
+    /// starts anew as a lost session does. Relative directories are not
+    /// searched: they name no one place.
+    pub fn locate_claude_session(
+        &mut self,
+        default: Option<&std::path::Path>,
+        known: &[std::path::PathBuf],
+    ) {
+        if self.remote_host.is_some() {
+            return;
+        }
+        let session = self.agent_session.as_deref();
+        let Some(id) = session.and_then(|s| s.strip_prefix("claude-fg:")) else {
+            return;
+        };
+        let recorded_dir = self.agent_config_dir.as_deref().map(std::path::Path::new);
+        let Some(here) = recorded_dir.or(default) else {
+            return;
+        };
+        let same_dir = crate::usage::same_dir;
+        // The cheap check first, one file: the transcript recorded is there.
+        let recorded = self.agent_transcript.as_deref();
+        let recorded = recorded.filter(|t| t.file_stem().is_some_and(|s| s == id));
+        let config = recorded.and_then(crate::agents::transcript_config_dir);
+        let under_here = config.is_some_and(|c| same_dir(c, here));
+        if (under_here && recorded.is_some_and(|t| t.is_file()))
+            || crate::agents::find_claude_transcript(here, id).is_some()
+        {
+            return;
+        }
+        let mut searched = vec![here];
+        let mut found = Vec::new();
+        for dir in known.iter().filter(|d| d.is_absolute()) {
+            if searched.iter().any(|s| same_dir(s, dir)) {
+                continue;
+            }
+            searched.push(dir);
+            if let Some(transcript) = crate::agents::find_claude_transcript(dir, id) {
+                found.push((dir, transcript));
+            }
+        }
+        // One directory spelled twice (letter case, a link, `..`) finds one
+        // file twice: it is one match, under the first spelling, so the
+        // default keeps the form `default` gives it.
+        let mut real_files = Vec::new();
+        found.retain(|(_, transcript)| {
+            let real = std::fs::canonicalize(transcript).unwrap_or_else(|_| transcript.clone());
+            let first = !real_files.contains(&real);
+            real_files.push(real);
+            first
+        });
+        if found.len() != 1 {
+            return;
+        }
+        let (dir, transcript) = found.remove(0);
+        let Some(dir_text) = dir.to_str() else { return };
+        let is_default = default.is_some_and(|d| same_dir(d, dir));
+        self.agent_config_dir = (!is_default).then(|| dir_text.to_string());
+        self.agent_transcript = Some(transcript);
+    }
+
+    /// The Claude Code config directories a local pane names: the one
+    /// recorded for it and the one its transcript lies under. A remote
+    /// pane's are paths on the other computer: none.
+    pub fn claude_dirs(&self) -> Vec<std::path::PathBuf> {
+        if self.remote_host.is_some() {
+            return Vec::new();
+        }
+        let recorded = self.agent_config_dir.as_deref().map(Into::into);
+        let transcript = crate::agents::claude_config_dir(None, self.agent_transcript.as_deref());
+        recorded.into_iter().chain(transcript).collect()
+    }
+
     /// Applies what the process table shows on the pane's terminal now —
     /// `running` is its agent, if any — and says whether anything a
     /// snapshot shows changed. `auto_resume` is
@@ -2115,6 +2195,154 @@ mod tests {
             assert_eq!(filled(Some(record), "projects/w/s1.jsonl"), None);
         }
         assert_eq!(filled(None, "projects/w/s1.jsonl"), None);
+    }
+
+    /// The default directory and two others, `.claude-a` and `.claude-b`,
+    /// all known, under a folder of their own for the test `name`.
+    fn known_claude_dirs(name: &str) -> (std::path::PathBuf, [std::path::PathBuf; 3]) {
+        let root = std::env::temp_dir().join(format!("mira-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dirs = [".claude", ".claude-a", ".claude-b"].map(|d| root.join(d));
+        (root, dirs)
+    }
+
+    /// Where session `s1`'s transcript lies under the config directory `dir`.
+    fn s1_in(dir: &std::path::Path) -> std::path::PathBuf {
+        dir.join("projects/w/s1.jsonl")
+    }
+
+    /// An empty file at `path`, with its folders.
+    fn touch(path: &std::path::Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "").unwrap();
+    }
+
+    /// The record names a transcript under the default directory that is
+    /// not there, and one other known directory has it: the pane resumes
+    /// there, and its session is no longer taken for lost.
+    #[test]
+    fn a_session_found_in_one_other_known_dir_is_resumed_there() {
+        use crate::agents::claude_session_gone;
+        let (root, known) = known_claude_dirs("locate-one");
+        let [default, a, _] = &known;
+        std::fs::create_dir_all(default.join("projects")).unwrap();
+        touch(&s1_in(a));
+        let mut m = claude_pane_with(s1_in(default));
+        assert!(claude_session_gone(m.agent_transcript.as_deref(), "s1"));
+        m.locate_claude_session(Some(default.as_path()), &known);
+        assert_eq!(m.agent_config_dir.as_deref(), a.to_str());
+        assert_eq!(m.agent_transcript, Some(s1_in(a)));
+        assert!(!claude_session_gone(m.agent_transcript.as_deref(), "s1"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A record from before transcripts were kept names none: found in
+    /// one other known directory, it is moved there too.
+    #[test]
+    fn a_session_with_no_transcript_recorded_is_found_too() {
+        let (root, known) = known_claude_dirs("locate-old");
+        let [default, a, _] = &known;
+        touch(&s1_in(a));
+        let mut m = claude_pane_with(s1_in(default));
+        m.agent_transcript = None;
+        m.locate_claude_session(Some(default.as_path()), &known);
+        assert_eq!(m.agent_config_dir.as_deref(), a.to_str());
+        assert_eq!(m.agent_transcript, Some(s1_in(a)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Found only in the default directory, the session is resumed there
+    /// by setting nothing: the recorded directory goes.
+    #[test]
+    fn a_session_found_in_the_default_dir_is_recorded_as_none() {
+        let (root, known) = known_claude_dirs("locate-default");
+        let [default, a, _] = &known;
+        touch(&s1_in(default));
+        let mut m = claude_pane_with(s1_in(a));
+        m.agent_config_dir = a.to_str().map(String::from);
+        m.locate_claude_session(Some(default.as_path()), &known);
+        assert_eq!(m.agent_config_dir, None);
+        assert_eq!(m.agent_transcript, Some(s1_in(default)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Found in two other directories, which one the pane was on cannot
+    /// be told; found where it already is, or nowhere, there is nothing to
+    /// move. The record stays as it was each time.
+    #[test]
+    fn a_session_found_twice_here_or_nowhere_is_left_alone() {
+        let (root, known) = known_claude_dirs("locate-alone");
+        let [default, a, b] = &known;
+        let pane = || claude_pane_with(s1_in(default));
+        let located = |mut m: PaneMeta| {
+            m.locate_claude_session(Some(default.as_path()), &known);
+            (m.agent_config_dir, m.agent_transcript)
+        };
+        let before = (None, Some(s1_in(default)));
+        assert_eq!(located(pane()), before, "found nowhere");
+        touch(&s1_in(a));
+        touch(&s1_in(b));
+        assert_eq!(located(pane()), before, "found in two others");
+        touch(&s1_in(default));
+        std::fs::remove_file(s1_in(b)).unwrap();
+        assert_eq!(located(pane()), before, "found here and in another");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// One directory listed twice, in two spellings that `same_dir` does
+    /// not equate, finds one file: that is one match, and the record moves.
+    #[test]
+    fn a_directory_listed_twice_is_one_match() {
+        let (root, known) = known_claude_dirs("locate-spelled");
+        let [default, a, _] = &known;
+        touch(&s1_in(a));
+        // A path with `..` resolves only through a folder that exists, on
+        // Linux and macOS.
+        std::fs::create_dir_all(root.join("x")).unwrap();
+        let listed = [default.clone(), a.clone(), root.join("x/../.claude-a")];
+        let mut m = claude_pane_with(s1_in(default));
+        m.locate_claude_session(Some(default.as_path()), &listed);
+        assert_eq!(m.agent_config_dir.as_deref(), a.to_str());
+        assert_eq!(m.agent_transcript, Some(s1_in(a)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Only a local pane's foreground session is looked for.
+    #[test]
+    fn only_a_local_claude_session_is_looked_for() {
+        let (root, known) = known_claude_dirs("locate-others");
+        let [default, a, _] = &known;
+        touch(&s1_in(a));
+        let pane = || claude_pane_with(s1_in(default));
+        let located = |mut m: PaneMeta| {
+            m.locate_claude_session(Some(default.as_path()), &known);
+            (m.agent_config_dir, m.agent_transcript)
+        };
+        let before = (None, Some(s1_in(default)));
+        assert_eq!(located(pane()).1, Some(s1_in(a)), "a local one is");
+        let mut remote = pane();
+        remote.remote_host = Some("devbox".into());
+        assert_eq!(located(remote), before);
+        for session in ["claude-bg:s1", "codex:s1"] {
+            let mut m = pane();
+            m.agent_session = Some(session.into());
+            assert_eq!(located(m), before, "{session}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The directories a pane names are looked in at restore: the one
+    /// recorded and its transcript's. A remote pane's are on another
+    /// computer.
+    #[test]
+    fn a_local_pane_names_its_claude_dirs_a_remote_one_none() {
+        let miro = std::env::temp_dir().join(".claude-miro");
+        let work = std::env::temp_dir().join(".claude-work");
+        let mut m = claude_pane_with(s1_in(&miro));
+        m.agent_config_dir = work.to_str().map(String::from);
+        assert_eq!(m.claude_dirs(), vec![work, miro]);
+        m.remote_host = Some("devbox".into());
+        assert_eq!(m.claude_dirs(), Vec::<std::path::PathBuf>::new());
     }
 
     #[test]
