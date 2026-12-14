@@ -225,6 +225,7 @@ pub fn run() {
     // keeps its prompt only until it is compacted.
     let mut catalogs: HashMap<Option<String>, cmux_protocol::RoleCatalog> = HashMap::new();
     let mut other_harness: HashMap<String, cmux_protocol::Harness> = HashMap::new();
+    let default_claude_dir = cmux_core::claude_integration::claude_dir();
     for (id, m) in meta.iter_mut() {
         let role = m.agent_role.as_deref().and_then(|name| {
             catalogs
@@ -291,6 +292,10 @@ pub fn run() {
             // on Windows no process table ever says so.
             m.agent_harness = Some(resumes);
         }
+        // Where the session is kept, from its transcript when no hook
+        // recorded it (an older session file names no directory): here,
+        // before a lost session's transcript is dropped below.
+        m.fill_config_dir_from_transcript(default_claude_dir.as_deref());
         // A Codex thread with no rollout left under the Codex home cannot
         // be resumed: the pane starts a new one, and says so. That home is
         // the one the app's own environment names (CODEX_HOME, else

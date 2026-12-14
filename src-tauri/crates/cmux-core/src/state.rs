@@ -411,6 +411,35 @@ impl PaneMeta {
         self.agent_config_dir.as_deref().filter(|_| self.remote_host.is_none())
     }
 
+    /// Gives a local Claude Code pane with no `agent_config_dir` the one
+    /// its session's transcript lies under, `<config>/projects/<project>/<id>.jsonl`.
+    /// A session file from before the directory was kept has the
+    /// transcript alone, and the resume would look for the conversation in
+    /// `default` (`~/.claude`), where another account's is not. Never
+    /// `default` itself: a resume names it by setting nothing, whereas a
+    /// `CLAUDE_CONFIG_DIR` naming it moves `.claude.json` inside it. With
+    /// `default` unknown, nothing. The transcript need not exist: a lost
+    /// session starts its new conversation on the same account.
+    pub fn fill_config_dir_from_transcript(&mut self, default: Option<&std::path::Path>) {
+        if self.agent_config_dir.is_some() || self.remote_host.is_some() {
+            return;
+        }
+        let session = self.agent_session.as_deref();
+        let Some(id) = session.and_then(|s| s.strip_prefix("claude-fg:")) else {
+            return;
+        };
+        let Some(default) = default else { return };
+        let config = self
+            .agent_transcript
+            .as_deref()
+            .filter(|t| t.file_stem().is_some_and(|stem| stem == id))
+            .and_then(crate::agents::transcript_config_dir)
+            .filter(|config| !crate::usage::same_dir(config, default))
+            .and_then(|config| config.to_str())
+            .map(String::from);
+        self.agent_config_dir = crate::claude_integration::absolute_config_dir(config);
+    }
+
     /// Applies what the process table shows on the pane's terminal now —
     /// `running` is its agent, if any — and says whether anything a
     /// snapshot shows changed. `auto_resume` is
@@ -2006,6 +2035,86 @@ mod tests {
         assert_eq!(remote.local_config_dir(), None);
         assert_eq!(remote.agent_config_dir.as_deref(), Some(dir.as_str()), "still recorded");
         assert_eq!(PaneMeta::default().local_config_dir(), None);
+    }
+
+    /// A Claude Code pane whose config directory was never recorded, only
+    /// its transcript, so its resume would look for it in `~/.claude`.
+    fn claude_pane_with(transcript: std::path::PathBuf) -> PaneMeta {
+        PaneMeta {
+            agent_session: Some("claude-fg:s1".into()),
+            agent_transcript: Some(transcript),
+            ..Default::default()
+        }
+    }
+
+    /// A session file from before the config directory was kept: its
+    /// transcript, which need not exist, says where the conversation is.
+    #[test]
+    fn a_claude_pane_with_no_config_dir_takes_its_transcripts() {
+        let default = std::env::temp_dir().join(".claude");
+        let miro = std::env::temp_dir().join(".claude-miro");
+        let mut m = claude_pane_with(miro.join("projects/w/s1.jsonl"));
+        m.fill_config_dir_from_transcript(Some(&default));
+        assert_eq!(m.agent_config_dir.as_deref(), miro.to_str());
+        // So its hooks are repaired at launch too.
+        assert_eq!(m.local_config_dir(), miro.to_str());
+    }
+
+    /// `~/.claude` is named by setting nothing: `CLAUDE_CONFIG_DIR` set to
+    /// it would read `.claude.json` from inside it.
+    #[test]
+    fn a_transcript_under_the_default_dir_names_no_config_dir() {
+        let default = std::env::temp_dir().join(".claude");
+        let mut m = claude_pane_with(default.join("projects/w/s1.jsonl"));
+        m.fill_config_dir_from_transcript(Some(&default));
+        assert_eq!(m.agent_config_dir, None);
+        // With no default known, there is nothing to tell it from.
+        let miro = std::env::temp_dir().join(".claude-miro");
+        let mut m = claude_pane_with(miro.join("projects/w/s1.jsonl"));
+        m.fill_config_dir_from_transcript(None);
+        assert_eq!(m.agent_config_dir, None);
+    }
+
+    /// A recorded directory is what the hooks said, and a remote pane's
+    /// transcript is a path on the other computer: neither is touched.
+    #[test]
+    fn a_recorded_or_remote_config_dir_is_left_alone() {
+        let default = std::env::temp_dir().join(".claude");
+        let miro = std::env::temp_dir().join(".claude-miro");
+        let work = std::env::temp_dir().join(".claude-work");
+        let mut recorded = claude_pane_with(miro.join("projects/w/s1.jsonl"));
+        recorded.agent_config_dir = work.to_str().map(String::from);
+        recorded.fill_config_dir_from_transcript(Some(&default));
+        assert_eq!(recorded.agent_config_dir.as_deref(), work.to_str());
+        let mut remote = claude_pane_with(miro.join("projects/w/s1.jsonl"));
+        remote.remote_host = Some("devbox".into());
+        remote.fill_config_dir_from_transcript(Some(&default));
+        assert_eq!(remote.agent_config_dir, None);
+    }
+
+    /// Only a transcript of the pane's own foreground session, where Claude
+    /// Code writes one, says where that session is kept.
+    #[test]
+    fn only_the_sessions_own_transcript_names_a_config_dir() {
+        let default = std::env::temp_dir().join(".claude");
+        let miro = std::env::temp_dir().join(".claude-miro");
+        let filled = |record: Option<&str>, transcript: &str| {
+            let mut m = claude_pane_with(miro.join(transcript));
+            m.agent_session = record.map(String::from);
+            m.fill_config_dir_from_transcript(Some(&default));
+            m.agent_config_dir
+        };
+        let own = Some("claude-fg:s1");
+        assert!(filled(own, "projects/w/s1.jsonl").is_some());
+        // Another session's, and two not where Claude Code writes one.
+        assert_eq!(filled(own, "projects/w/s2.jsonl"), None);
+        assert_eq!(filled(own, "s1.jsonl"), None);
+        assert_eq!(filled(own, "logs/w/s1.jsonl"), None);
+        // A daemon job, a record from before `claude-fg`, a Codex thread.
+        for record in ["claude-bg:s1", "claude:s1", "codex:s1"] {
+            assert_eq!(filled(Some(record), "projects/w/s1.jsonl"), None);
+        }
+        assert_eq!(filled(None, "projects/w/s1.jsonl"), None);
     }
 
     #[test]
