@@ -1201,8 +1201,7 @@ pub fn restore_pane(
     // or the pane would come back as a command pane on every launch after
     // the session is gone.
     let command = command.filter(|c| {
-        !c.starts_with("claude --resume ")
-            && !c.starts_with("claude attach ")
+        !resumes_claude(c)
             && !c.starts_with("codex resume ")
             && !c.starts_with("agy --conversation ")
             && !says_conversation_gone(c)
@@ -1242,6 +1241,30 @@ pub fn restore_pane(
             startup_input: None,
         }
     }
+}
+
+/// `line`, a restored Claude Code pane's typed resume or the command it
+/// runs on a keypress, run in the pane's config directory: `in_dir` sets
+/// it for a line (`shell::with_env` with the directory). Only a line that
+/// starts the app's own Claude Code is changed: its resume or daemon
+/// attach whole, and its new start after `notice`, the shell's words for a
+/// lost Claude Code conversation, which stays first: set before the
+/// `echo`, a POSIX shell would give the variable to the echo alone. Any
+/// other line comes back as it is.
+pub fn with_claude_config_dir(line: &str, notice: &str, in_dir: impl Fn(&str) -> String) -> String {
+    if resumes_claude(line) {
+        return in_dir(line);
+    }
+    match line.strip_prefix(notice) {
+        Some(start) => format!("{notice}{}", in_dir(start)),
+        None => line.to_string(),
+    }
+}
+
+/// Whether `command` is a Claude Code resume this app writes: a session's
+/// (`claude --resume`) or a daemon job's (`claude attach`).
+fn resumes_claude(command: &str) -> bool {
+    command.starts_with("claude --resume ") || command.starts_with("claude attach ")
 }
 
 /// Whether `command` is a new start after a lost conversation, in any
@@ -2061,6 +2084,44 @@ mod tests {
             assert_eq!(restore_pane(Some(&saved), false, Some("claude-fg:s2"), flags, None, false, false).command, Some(format!("claude --resume s2{role}")), "{saved}");
             assert_eq!(restore_pane(Some(&saved), false, Some("claude-fg:s2"), flags, None, true, false).startup_input, Some(format!("claude --resume s2{role}")), "{saved}");
             assert_eq!(restore_pane(Some(&saved), false, None, flags, None, false, false), Restored::default(), "{saved}");
+        }
+    }
+
+    /// A restored Claude Code runs in its config directory whether its
+    /// resume is typed or waits for a keypress: the resume and a daemon
+    /// job's attach whole, a new start after a lost session with the
+    /// notice first, so a POSIX shell does not give the variable to the
+    /// echo alone.
+    #[test]
+    fn a_claude_line_runs_in_its_config_directory() {
+        let notice = format!("echo '{}'; ", conversation_gone(Harness::Claude));
+        let in_dir = |line: &str| format!("DIR {line}");
+        let run = |line: &str| with_claude_config_dir(line, &notice, in_dir);
+        // The lines as the restore writes them, so a change to their text
+        // shows here.
+        let flags = ResumeFlags {
+            model: Some("opus"),
+            ..Default::default()
+        };
+        let resume = restore_command("claude-fg:s1", flags).unwrap();
+        assert_eq!(run(&resume), "DIR claude --resume s1 --model opus");
+        let attach = restore_command("claude-bg:j9", ResumeFlags::default()).unwrap();
+        assert_eq!(run(&attach), "DIR claude attach j9");
+        let (session, gone) = (Some("claude-fg:s1"), Some(notice.as_str()));
+        let restored = restore_pane(None, false, session, flags, gone, true, true);
+        let fresh = restored.startup_input.unwrap();
+        assert_eq!(run(&fresh), format!("{notice}DIR claude --model opus"));
+    }
+
+    /// Any other line a pane runs is not Claude Code's to set a directory
+    /// for: a real command pane, another harness's resume or new start.
+    #[test]
+    fn any_other_line_runs_as_it_is() {
+        let notice = format!("echo '{}'; ", conversation_gone(Harness::Claude));
+        let in_dir = |line: &str| format!("DIR {line}");
+        let codex_gone = format!("echo '{}'; codex", conversation_gone(Harness::Codex));
+        for line in ["npm test", "codex resume t1", &codex_gone, "claude"] {
+            assert_eq!(with_claude_config_dir(line, &notice, in_dir), line);
         }
     }
 

@@ -226,6 +226,8 @@ pub fn run() {
     let mut catalogs: HashMap<Option<String>, cmux_protocol::RoleCatalog> = HashMap::new();
     let mut other_harness: HashMap<String, cmux_protocol::Harness> = HashMap::new();
     let default_claude_dir = cmux_core::claude_integration::claude_dir();
+    let claude_notice = cmux_core::agents::conversation_gone(cmux_protocol::Harness::Claude);
+    let claude_notice = cmux_core::pty::shell::say_first(&claude_notice);
     for (id, m) in meta.iter_mut() {
         let role = m.agent_role.as_deref().and_then(|name| {
             catalogs
@@ -350,17 +352,16 @@ pub fn run() {
         // A Claude Code a wrapper started with its own config directory is
         // resumed there, the only place its session is kept, and the shell
         // keeps its own — unless the directory could not be typed safely,
-        // and the resume goes without.
-        // After the notice of a lost session, if any: set before its `echo`,
-        // a POSIX shell would give the variable to the echo alone.
-        m.startup_input = restored.startup_input.map(|line| match m.agent_config_dir.as_deref() {
-            Some(dir) if resumes == cmux_protocol::Harness::Claude => {
-                let (said, start) =
-                    gone_notice.as_deref().and_then(|n| Some((n, line.strip_prefix(n)?))).unwrap_or(("", line.as_str()));
-                format!("{said}{}", cmux_core::pty::shell::with_env("CLAUDE_CONFIG_DIR", dir, start))
+        // and the resume goes without. A resume that waits for a keypress
+        // instead is given it as it starts (`commands::attach_pane`).
+        m.startup_input = match (restored.startup_input, m.agent_config_dir.as_deref()) {
+            (Some(line), Some(dir)) => {
+                let set = |l: &str| cmux_core::pty::shell::with_env("CLAUDE_CONFIG_DIR", dir, l);
+                let line = cmux_core::agents::with_claude_config_dir(&line, &claude_notice, set);
+                Some(line)
             }
-            _ => line,
-        });
+            (line, _) => line,
+        };
     }
     // A Claude reads its hooks as its session starts, so each config
     // directory a resume goes back to has `SessionEnd` before anything is
