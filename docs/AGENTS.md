@@ -1336,7 +1336,9 @@ no network, and never a credential — only the shape of the login.
   minutes, in the background, and only where agy is installed (on the
   login shell's PATH or in `~/.local/bin`) and `~/.gemini/antigravity-cli`
   exists. Nothing on its stdin, killed after 5 s: an agy not signed in
-  waits for a code. Until it has answered, or when it fails, there is no
+  waits for a code. Its updater is off for that run
+  (`AGY_CLI_DISABLE_AUTO_UPDATE=true`): on Windows it opens a console
+  window. Until it has answered, or when it fails, there is no
   Antigravity row. Each bucket is a window (`weekly`), used by the share
   not left, "as of" when agy answered. agy counts no tokens Mirador can
   read, so its last 5 hours and 7 days show 0.
