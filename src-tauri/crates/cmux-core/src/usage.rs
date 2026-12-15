@@ -660,8 +660,14 @@ fn agy_program(home: &Path) -> Option<PathBuf> {
 /// Asks `program` (agy) for its quota, with nothing on its stdin and
 /// `deadline` to answer. None when it fails, says nothing we read, or
 /// waits — for a sign-in, say.
+///
+/// Its updater is off for this run. `agy usage` may start it, in the
+/// background and out of `CREATE_NO_WINDOW`'s reach: on Windows it opens a
+/// console window of its own. An agy the person starts is left as they set
+/// it. The value is `true` because agy ignores `1`.
 fn read_antigravity(program: &Path, deadline: std::time::Duration) -> Option<AccountUsage> {
-    let out = crate::gpu::run(&program.to_string_lossy(), &["usage", "--json"], deadline).ok()?;
+    let env = [("AGY_CLI_DISABLE_AUTO_UPDATE", "true")];
+    let out = crate::gpu::run_with_env(&program.to_string_lossy(), &["usage", "--json"], &env, deadline).ok()?;
     let now_ms = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
     antigravity_usage(&out, now_ms)
 }
@@ -1570,6 +1576,36 @@ mod tests {
         let started = std::time::Instant::now();
         assert_eq!(read_antigravity(&waits, std::time::Duration::from_millis(300)), None);
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Asking for the quota does not start agy's updater, which opens a
+    /// console window on Windows: this agy answers only with it off.
+    #[test]
+    fn asks_agy_with_its_updater_off() {
+        let dir = std::env::temp_dir().join(format!("mira-agy-updater-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Found next to the script, so no temp path is read as script text.
+        std::fs::write(dir.join("usage.json"), AGY_USAGE).unwrap();
+        #[cfg(windows)]
+        let agy = {
+            let path = dir.join("agy.cmd");
+            let body = "@if \"%AGY_CLI_DISABLE_AUTO_UPDATE%\"==\"true\" type \"%~dp0usage.json\"\r\n";
+            std::fs::write(&path, body).unwrap();
+            path
+        };
+        #[cfg(unix)]
+        let agy = {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.join("agy");
+            let body = "#!/bin/sh\n[ \"$AGY_CLI_DISABLE_AUTO_UPDATE\" = true ] && cat \"$(dirname \"$0\")/usage.json\"\n";
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let usage = read_antigravity(&agy, std::time::Duration::from_secs(5));
+        assert_eq!(usage.map(|u| u.limits.len()), Some(1));
         let _ = std::fs::remove_dir_all(&dir);
     }
     use std::io::Write;
