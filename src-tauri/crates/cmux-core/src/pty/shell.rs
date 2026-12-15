@@ -585,6 +585,38 @@ fn with_env_for(kind: Kind, name: &str, value: &str, line: &str) -> String {
     }
 }
 
+/// `line`, typed into a pane's interactive shell, run with the variable
+/// `name` set to `value` — quoted for that shell as any argument is
+/// ([`quote_arg`]), so a path holding a `'` (a home named O'Brien) arrives
+/// as itself — and the shell's own as it was again after. Unlike
+/// [`with_env`], None rather than the line without it, where the shell has
+/// no way to set one for one command ([`Kind::Cmd`]) or the value is not
+/// one line: for a start that must not go on without it, as an Antigravity
+/// role's prompt (`agents::with_launch_env`).
+pub fn env_for(name: &str, value: &str, line: &str) -> Option<String> {
+    let program = configured()
+        .map(|(shell, _)| shell)
+        .unwrap_or_else(platform_default);
+    env_for_program(&program, name, value, line)
+}
+
+fn env_for_program(program: &str, name: &str, value: &str, line: &str) -> Option<String> {
+    if value.is_empty() || value.chars().any(char::is_control) {
+        return None;
+    }
+    let quoted = quote_for_program(program, value);
+    match Kind::of(program) {
+        // For that one command: the shell's own is never touched.
+        Kind::Posix => Some(format!("{name}={quoted} {line}")),
+        // As `with_env_for`'s: put back after, even on a failure or ^C.
+        Kind::PowerShell => Some(format!(
+            "& {{ $was = $env:{name}; $env:{name} = {quoted}; try {{ {line} }} finally {{ $env:{name} = $was }} }}"
+        )),
+        // cmd has no `finally` to put it back with, and a `set` would stay.
+        Kind::Cmd => None,
+    }
+}
+
 /// Whether `value` reads as itself between the single quotes
 /// [`with_env_for`] puts it in. Rather than escape each shell's corner
 /// cases, refuse what could end the quotes — PowerShell's typographic ones included, and a
@@ -851,6 +883,55 @@ mod tests {
         );
         // cmd could not put it back: the line goes without.
         assert_eq!(run(Kind::Cmd, r"C:\Users\me\.claude miro"), "claude --resume a1");
+    }
+
+    /// `env_for` quotes the value as the shell quotes any argument, a
+    /// quote in it included, and says when it cannot, rather than dropping
+    /// the variable.
+    #[test]
+    fn sets_a_variable_quoted_for_its_shell_or_says_it_cannot() {
+        let line = "agy --model 'm' -i 'go'";
+        let file = r"C:\Users\O'Brien\AppData\Roaming\mirador\prompts\scout.md";
+        assert_eq!(
+            env_for_program("/bin/zsh", "MIRA_AGY_PROMPT", file, line).unwrap(),
+            format!(r"MIRA_AGY_PROMPT='C:\Users\O'\''Brien\AppData\Roaming\mirador\prompts\scout.md' {line}")
+        );
+        assert_eq!(
+            env_for_program("/opt/homebrew/bin/fish", "MIRA_AGY_PROMPT", "/home/James' Files/scout.md", line).unwrap(),
+            format!(r"MIRA_AGY_PROMPT='/home/James\' Files/scout.md' {line}")
+        );
+        assert_eq!(
+            env_for_program(r"C:\Program Files\PowerShell\7\pwsh.exe", "MIRA_AGY_PROMPT", file, line).unwrap(),
+            format!(
+                r"& {{ $was = $env:MIRA_AGY_PROMPT; $env:MIRA_AGY_PROMPT = 'C:\Users\O''Brien\AppData\Roaming\mirador\prompts\scout.md'; try {{ {line} }} finally {{ $env:MIRA_AGY_PROMPT = $was }} }}"
+            )
+        );
+        for program in ["/bin/zsh", r"C:\Program Files\PowerShell\7\pwsh.exe"] {
+            assert_eq!(env_for_program(program, "MIRA_AGY_PROMPT", "a\nb", line), None, "{program}");
+            assert_eq!(env_for_program(program, "MIRA_AGY_PROMPT", "", line), None, "{program}");
+        }
+        assert_eq!(env_for_program(r"C:\Windows\System32\cmd.exe", "MIRA_AGY_PROMPT", file, line), None);
+    }
+
+    /// The child gets the path itself, a quote in it included.
+    #[cfg(windows)]
+    #[test]
+    fn powershell_hands_a_quoted_path_to_the_child_as_itself() {
+        // ASCII only: cmd's `set` prints in the console's code page.
+        let value = r"C:\Users\O'Brien\mirador prompts\scout.md";
+        let shells = [Some("pwsh.exe"), Some("powershell.exe")];
+        let line = env_for_program("pwsh.exe", "MIRADOR_ENV_FOR_TEST", value, "cmd /D /C set MIRADOR_ENV_FOR_TEST").unwrap();
+        let mut ran = false;
+        for shell in shells.into_iter().flatten() {
+            let Ok(out) = std::process::Command::new(shell).args(["-NoProfile", "-NonInteractive", "-Command", &line]).output()
+            else {
+                continue;
+            };
+            ran = true;
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(text.lines().any(|l| l.trim_end() == format!("MIRADOR_ENV_FOR_TEST={value}")), "{shell}: {text}");
+        }
+        assert!(ran, "no PowerShell to run");
     }
 
     /// What could end its quotes, read as something else inside them, or

@@ -613,8 +613,10 @@ pub fn refuse_plain_on_remote(plain: Harness) -> Result<(), String> {
 /// whose TUI takes no message otherwise; and `-i` for agy, which runs it
 /// and stays interactive.
 ///
-/// An Antigravity role's prompt is in [`AGY_PROMPT`], put before `agy`:
-/// agy takes no prompt on its command line.
+/// An Antigravity role's prompt is in [`AGY_PROMPT`], which this line
+/// leaves out: agy takes no prompt on its command line, and how a variable
+/// is set for one command depends on the shell, so [`with_launch_env`]
+/// puts it on.
 ///
 /// `session` is the conversation a Pi or an OpenCode works in, an id
 /// Mirador picks ([`new_session`]) so that it can resume it later
@@ -644,11 +646,6 @@ pub fn launch_command(
     if let (Harness::OpenCode, Some(role)) = (harness, role) {
         let prompt = prompt.map(str::trim).filter(|p| !p.is_empty());
         line.push_str(&format!("OPENCODE_CONFIG_CONTENT={} ", quote(&opencode_config(role, prompt, prompt_file))));
-    }
-    // agy has no flag for a prompt: its SessionStart hook reads the file
-    // this names (`mira agy-hook`) and gives it to agy as a system message.
-    if let (Harness::Antigravity, Some(_), Some(file)) = (harness, role, prompt_file) {
-        line.push_str(&format!("{AGY_PROMPT}={} ", quote(&file.to_string_lossy())));
     }
     line.push_str(match harness {
         Harness::Codex => "codex",
@@ -758,6 +755,35 @@ pub fn launch_command(
     };
     arg(&mut line, message, task.unwrap_or(""));
     line
+}
+
+/// `line`, a [`launch_command`] built from the same `role`, `plain` and
+/// `prompt_file`, run with the variable its start needs, by `set_env`: the
+/// shell's way to set one for one command ([`crate::pty::shell::env_for`]),
+/// None where it has none. Only an Antigravity role needs one: agy has no
+/// flag for a prompt, so its SessionStart hook reads the file
+/// [`AGY_PROMPT`] names (`mira agy-hook`) and gives it to agy as a system
+/// message. A shell that cannot set it — cmd, which has no way to put the
+/// shell's own back after — refuses the start, rather than starting an agy
+/// with none of its role's prompt.
+pub fn with_launch_env(
+    role: Option<&AgentRole>,
+    plain: Harness,
+    prompt_file: Option<&std::path::Path>,
+    line: String,
+    set_env: impl Fn(&str, &str, &str) -> Option<String>,
+) -> Result<String, String> {
+    let harness = role.map_or(plain, |r| r.harness);
+    let (Harness::Antigravity, Some(_), Some(file)) = (harness, role, prompt_file) else {
+        return Ok(line);
+    };
+    let file = file.to_string_lossy();
+    set_env(AGY_PROMPT, &file, &line).ok_or_else(|| {
+        format!(
+            "an Antigravity role's prompt reaches agy in {AGY_PROMPT}, which this shell cannot set for one command \
+             ({file}): cmd has no way to; set PowerShell or a POSIX shell as Mirador's shell"
+        )
+    })
 }
 
 /// The config an OpenCode role runs with, given in `OPENCODE_CONFIG_CONTENT`
@@ -1072,6 +1098,11 @@ pub struct ResumeFlags<'a> {
     pub settings: Option<&'a str>,
     pub prompt: Option<&'a str>,
     pub launch: Option<&'a str>,
+    /// The line that starts it afresh after its conversation is lost, where
+    /// that is not `launch`: an Antigravity role's, run with its prompt's
+    /// variable ([`with_launch_env`]), which a resume leaves out. `launch`
+    /// when None.
+    pub relaunch: Option<&'a str>,
 }
 
 /// What to type into a restored pane to bring its session back. The id is
@@ -1221,7 +1252,7 @@ pub fn restore_pane(
     // or an OpenCode's start on their id needs no such thing.
     let input = restore_command(session, flags).map(|resume| match (gone_notice, session.split_once(':')) {
         (Some(notice), Some(("codex", _))) => format!("{notice}{}", flags.launch.unwrap_or("codex")),
-        (Some(notice), Some(("antigravity", _))) => format!("{notice}{}", flags.launch.unwrap_or("agy")),
+        (Some(notice), Some(("antigravity", _))) => format!("{notice}{}", flags.relaunch.or(flags.launch).unwrap_or("agy")),
         (Some(notice), Some(("claude-fg" | "claude-bg", _))) => format!("{notice}claude{}", claude_flags(flags)),
         _ => resume,
     });
@@ -1269,11 +1300,12 @@ fn resumes_by_id(command: &str) -> bool {
 pub const AGY_PROMPT: &str = "MIRA_AGY_PROMPT";
 
 /// `launch`, a line starting agy fresh, made to resume the conversation
-/// `id`: `--conversation <id>` after `agy`, its flags kept. The
-/// [`AGY_PROMPT`] put before it is dropped: the prompt was given at the
-/// conversation's start and stays in it, and given again it would be
-/// added again. None when `launch` does not start agy. `id` is checked by
-/// the caller.
+/// `id`: `--conversation <id>` after `agy`, its flags kept. A resume is
+/// built from the line without [`with_launch_env`]'s variable — the prompt
+/// was given at the conversation's start and stays in it, and given again
+/// it would be added again — but one put before it in the POSIX form is
+/// dropped all the same. None when `launch` does not start agy. `id` is
+/// checked by the caller.
 pub(crate) fn agy_resume_line(id: &str, launch: &str) -> Option<String> {
     let at = match launch.strip_prefix(AGY_PROMPT).filter(|rest| rest.starts_with('=')) {
         // Mirador's own prompt file, under its data directory: no
@@ -1542,6 +1574,7 @@ mod tests {
             settings: Some("'/p/r.settings.json'"),
             prompt: Some("'/p/r.md'"),
             launch: None,
+            relaunch: None,
         };
         assert_eq!(
             restore_command("claude-fg:abc-1", ResumeFlags { model: Some("'opus'"), ..Default::default() }).as_deref(),
@@ -1937,13 +1970,25 @@ mod tests {
         let file = std::env::temp_dir().join("prompts/scout.md");
         let settings = std::env::temp_dir().join("s.json");
         let line = launch_command(Some(&role), Harness::Claude, Some("You scout."), Some(&file), Some(&settings), Some("go"), None, None, None, q);
+        assert_eq!(line, "agy --model 'gemini-4-hydrogen-high' --effort 'high' -i 'go'");
+        // The variable is the shell's to set, by its own form.
+        let posix = |name: &str, value: &str, line: &str| Some(format!("{name}={} {line}", q(value)));
         assert_eq!(
-            line,
-            format!("{AGY_PROMPT}={} agy --model 'gemini-4-hydrogen-high' --effort 'high' -i 'go'", q(&file.to_string_lossy()))
+            with_launch_env(Some(&role), Harness::Claude, Some(&file), line.clone(), posix),
+            Ok(format!("{AGY_PROMPT}={} {line}", q(&file.to_string_lossy())))
         );
+        // A shell that cannot set it refuses the start, naming why.
+        let err = with_launch_env(Some(&role), Harness::Claude, Some(&file), line.clone(), |_, _, _| None).unwrap_err();
+        assert!(err.contains(AGY_PROMPT) && err.contains("PowerShell"), "{err}");
         // No prompt file, no variable: the prompt is never put inline.
         let bare = launch_command(Some(&role), Harness::Claude, Some("You scout."), None, None, None, None, None, None, q);
         assert_eq!(bare, "agy --model 'gemini-4-hydrogen-high' --effort 'high'");
+        let never = |_: &str, _: &str, _: &str| -> Option<String> { panic!("no variable to set") };
+        assert_eq!(with_launch_env(Some(&role), Harness::Claude, None, bare.clone(), never), Ok(bare));
+        // Nor for any other harness, or a plain agy.
+        let codex = AgentRole { harness: Harness::Codex, ..role.clone() };
+        assert_eq!(with_launch_env(Some(&codex), Harness::Claude, Some(&file), "codex".into(), never), Ok("codex".into()));
+        assert_eq!(with_launch_env(None, Harness::Antigravity, Some(&file), "agy".into(), never), Ok("agy".into()));
     }
 
     /// A role's agy resumes on its flags, without its prompt's variable:
@@ -1955,12 +2000,25 @@ mod tests {
         let record = format!("antigravity:{id}");
         let role = AgentRole { name: "scout".into(), harness: Harness::Antigravity, model: Some("m".into()), ..Default::default() };
         let file = std::env::temp_dir().join("Mirador data/prompts/scout.md");
-        let launch = launch_command(Some(&role), Harness::Claude, None, Some(&file), None, None, None, None, None, q);
+        let bare = launch_command(Some(&role), Harness::Claude, None, Some(&file), None, None, None, None, None, q);
+        let posix = |name: &str, value: &str, line: &str| Some(format!("{name}={} {line}", q(value)));
+        let launch = with_launch_env(Some(&role), Harness::Claude, Some(&file), bare.clone(), posix).unwrap();
         let env = format!("{AGY_PROMPT}={} ", q(&file.to_string_lossy()));
         assert_eq!(launch, format!("{env}agy --model 'm'"));
+        // An older line with the variable on it in POSIX form still resumes.
         let flags = ResumeFlags { launch: Some(&launch), ..Default::default() };
         let resume = format!("agy --conversation {id} --model 'm'");
         assert_eq!(restore_command(&record, flags), Some(resume.clone()));
+        // The restore's own: the resume on the bare line, the variable (in
+        // any shell's form) only on the fresh start after a lost one.
+        let ps = format!(
+            "& {{ $was = $env:{AGY_PROMPT}; $env:{AGY_PROMPT} = 'C:\\James'' Files\\scout.md'; try {{ {bare} }} finally {{ $env:{AGY_PROMPT} = $was }} }}"
+        );
+        let split = ResumeFlags { launch: Some(&bare), relaunch: Some(&ps), ..Default::default() };
+        assert_eq!(restore_command(&record, split), Some(resume.clone()));
+        assert_eq!(restore_pane(None, false, Some(&record), split, None, false, true).startup_input, Some(resume.clone()));
+        let notice = "echo 'The previous Antigravity conversation was not found, starting a new one.'; ";
+        assert_eq!(restore_pane(None, false, Some(&record), split, Some(notice), false, false).command, Some(format!("{notice}{ps}")));
         assert_eq!(restore_pane(None, false, Some(&record), flags, None, false, true).startup_input, Some(resume.clone()));
         // Saved back as a command pane by Windows: derived again, not kept.
         assert_eq!(restore_pane(Some(&resume), false, None, flags, None, false, false), Restored::default());
@@ -2038,6 +2096,7 @@ mod tests {
             settings: Some("'/p/r.settings.json'"),
             prompt: Some("'/p/r.md'"),
             launch: None,
+            relaunch: None,
         };
         let role = " --model 'opus' --effort 'max' --settings '/p/r.settings.json' --append-system-prompt-file '/p/r.md'";
         assert_eq!(conversation_gone(Harness::Claude), "The previous Claude Code conversation was not found, starting a new one.");
