@@ -232,7 +232,11 @@ pub fn run() {
                 .or_insert_with(|| cmux_core::roles::catalog(m.cwd.as_deref().map(std::path::Path::new)))
                 .roles
                 .iter()
-                .find(|r| r.name == name)
+                // A role refused since the pane started (a model holding a
+                // quote, a repository's role that gained a profile) is taken
+                // as one no longer found: its limits stay required, and the
+                // pane resumes without its model and effort.
+                .find(|r| r.name == name && r.problem.is_none())
                 .cloned()
         });
         // A pane whose Codex the poller saw on a conversation resumes it as
