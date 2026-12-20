@@ -3124,6 +3124,7 @@ pub(crate) fn prepare_launch(
     let socket = if harness == cmux_protocol::Harness::Codex { codex_socket(role.as_ref(), cwd) } else { None };
     // And told each turn's thread, which Windows has no other way to learn.
     let notify = if harness == cmux_protocol::Harness::Codex { codex_notify(role.as_ref()) } else { None };
+    let resuming = session.is_some();
     let session = session.map(str::to_string).or_else(|| cmux_core::agents::new_session(harness));
     let input = cmux_core::agents::launch_command(
         named.as_ref(),
@@ -3137,6 +3138,16 @@ pub(crate) fn prepare_launch(
         session.as_deref(),
         cmux_core::pty::shell::quote_arg,
     );
+    // An Antigravity role's prompt, in the variable its hook reads, set as
+    // the pane's shell sets one: a fresh start is refused where it cannot
+    // be. Not for a resume from a save (`session` given by the caller),
+    // whose conversation holds the prompt already
+    // (`checkpoints::resume_command` builds on this line as it is).
+    let input = if resuming {
+        input
+    } else {
+        cmux_core::agents::with_launch_env(named.as_ref(), plain, prompt_file.as_deref(), input, cmux_core::pty::shell::env_for)?
+    };
     Ok(Launch {
         input,
         harness,

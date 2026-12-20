@@ -547,13 +547,17 @@ OpenCode's TUI has no flag for a model or a prompt: an OpenCode role runs
 named after it, the default, whose prompt is `{file:<the prompt file>}`.
 It takes no effort, and is not done on Windows yet.
 Antigravity (`agy`) gets `--model` (a name `agy models` lists) and
-`--effort`. It has no flag for a prompt: an Antigravity role starts as
-`MIRA_AGY_PROMPT=<the prompt file> agy`, and the `SessionStart` hook
-`mira hooks setup` puts in agy (section 2) gives agy that file as a system
-message, which it keeps in the conversation — after a `/clear` too, the
-process keeping the variable. So an Antigravity role is refused until
-that hook is set up, and is not done on Windows yet, where the shell does
-not read `NAME=value agy`.
+`--effort`. It has no flag for a prompt: an Antigravity role starts with
+`MIRA_AGY_PROMPT` naming the prompt file, set for that one command in the
+pane's shell's own form (`MIRA_AGY_PROMPT=<file> agy` in a POSIX shell;
+in PowerShell a `$env:` set and put back after, in a `try`/`finally`),
+and the `SessionStart` hook `mira hooks setup` puts in agy (section 2)
+gives agy that file as a system message, which it keeps in the
+conversation — after a `/clear` too, the process keeping the variable. So
+an Antigravity role is refused until that hook is set up; and one with a
+prompt is refused in cmd, which has no way to set a variable for one
+command and put its own back (a resume from a save, which drops the
+variable, still goes ahead there).
 Without a role, `--harness codex`, `pi`, `opencode` or `agy` starts that agent
 plain instead of plain Claude Code (no other harness can be started that
 way, and `--harness` with `--role` is refused: a role names its own).
