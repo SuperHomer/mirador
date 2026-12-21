@@ -710,6 +710,8 @@ fn main() {
         "opencodeConfig": std::env::var("OPENCODE_CONFIG_CONTENT").ok(),
         // And an agy role's prompt file, which our SessionStart hook reads.
         "agyPrompt": std::env::var("MIRA_AGY_PROMPT").ok(),
+        // The account a Claude Code runs on, and so where its session is.
+        "claudeConfigDir": std::env::var("CLAUDE_CONFIG_DIR").ok(),
     }));
     if kind == "agy" {
         agy(&args, pane.as_deref());

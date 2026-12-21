@@ -192,6 +192,73 @@ fn a_role_pane_comes_back_resumed_with_its_model_and_limits() {
     assert_eq!(cmux_e2e::flag(&args, "--append-system-prompt-file"), None, "{args:?}");
 }
 
+/// A Claude Code pane saved by 0.1.53 or before names no config
+/// directory, only its transcript. When that transcript is under another
+/// account's directory (`~/.claude-work/projects/…`), the restore resumes
+/// it there, with `CLAUDE_CONFIG_DIR` set: in `~/.claude` the conversation
+/// is not found.
+#[test]
+fn an_older_claude_pane_resumes_in_its_transcripts_config_dir() {
+    e2e!();
+    let mut sb = Sandbox::new("olddir");
+    sb.launch();
+    let first = sb.first_pane();
+    sb.wait_for("the first pane to mount", LONG, || sb.screen(&first));
+    let pane = sb.call(Request::AgentNew {
+        role: None,
+        harness: None,
+        title: None,
+        task: None,
+        target: None,
+        pane_id: Some(first.clone()),
+        host: None,
+        dir: None,
+        on: None,
+    })["paneId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let session = sb.wait_for("the session hook", LONG, || {
+        sb.agent_events()
+            .into_iter()
+            .find(|e| e["event"] == "hooked" && e["pane"] == pane.as_str() && e["ok"] == true)
+            .and_then(|e| e["session"].as_str().map(String::from))
+    });
+    sb.wait_for("the session to be saved", LONG, || {
+        saved_pane(&sb, &pane).filter(|p| p["agent_session"] == format!("claude-fg:{session}").as_str())
+    });
+    sb.quit();
+
+    // As 0.1.53 left it: the transcript under the other account, no
+    // directory recorded.
+    let work = sb.home.join(".claude-work");
+    let transcript = work.join("projects/fake").join(format!("{session}.jsonl"));
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    std::fs::write(&transcript, "{\"type\":\"summary\"}\n").unwrap();
+    let file = ["Library/Application Support/Mirador", ".local/share/mirador"]
+        .iter()
+        .map(|d| sb.home.join(d).join("session.json"))
+        .find(|f| f.is_file())
+        .unwrap();
+    let mut saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    let entry = saved["panes"][pane.as_str()].as_object_mut().unwrap();
+    entry.remove("agent_config_dir");
+    entry.insert("agent_transcript".into(), Value::from(transcript.to_string_lossy()));
+    std::fs::write(&file, saved.to_string()).unwrap();
+
+    sb.launch();
+    let resumed = sb.wait_for("the pane to resume", LONG, || {
+        sb.agent_events().into_iter().find(|e| {
+            e["event"] == "start"
+                && e["pane"] == pane.as_str()
+                && e["args"].as_array().is_some_and(|a| a.iter().any(|x| x == "--resume"))
+        })
+    });
+    let args: Vec<String> = serde_json::from_value(resumed["args"].clone()).unwrap();
+    assert_eq!(cmux_e2e::flag(&args, "--resume").as_deref(), Some(session.as_str()), "{args:?}");
+    assert_eq!(resumed["claudeConfigDir"], work.to_string_lossy().as_ref(), "{resumed}");
+}
+
 /// A shell pane `cd`d somewhere is there after a restart (#374), when
 /// its shell reports its directory (OSC 7). With `persistSessions` on,
 /// the shell outlives the quit and is reattached, the path where the
