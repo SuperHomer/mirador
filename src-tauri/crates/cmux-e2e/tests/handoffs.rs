@@ -1001,8 +1001,9 @@ fn a_message_sent_now_goes_into_the_turn() {
 #[test]
 fn a_queued_messages_wait_is_for_its_own_turn() {
     e2e!();
+    const TURN_MS: u64 = 1500;
     let mut sb = Sandbox::new("senddraftwait");
-    sb.set_env("E2E_TURN_MS", "1500");
+    sb.set_env("E2E_TURN_MS", &TURN_MS.to_string());
     sb.launch();
     let first = sb.first_pane();
     let pane = sb.call(Request::AgentNew {
@@ -1041,12 +1042,24 @@ fn a_queued_messages_wait_is_for_its_own_turn() {
     sb.wait_for("the send to be queued", LONG, || {
         (sb.call(Request::AgentQueued { message_id: early + 2 })["ahead"] == 2).then_some(())
     });
+    let entered = std::time::Instant::now();
     sb.type_into(&pane, "\r");
     let (code, err) = waiter.join().unwrap().unwrap();
     assert_eq!(code, Some(0), "{err}");
+    // Each of the four turns sleeps E2E_TURN_MS before its stop hook, so a
+    // wait that ends on the last one cannot end sooner; one ending on
+    // `middle`'s stop, where `later` goes in, ends a turn short.
+    assert!(
+        entered.elapsed() >= 4 * Duration::from_millis(TURN_MS),
+        "the wait ended before the last turn could"
+    );
     // Every turn — the draft's, then each message's — done when the wait
     // ends: neither the draft's nor an earlier message's ended it.
     let texts: Vec<String> = sb.events("message", &pane).iter().map(|m| m["text"].as_str().unwrap_or_default().to_string()).collect();
     assert_eq!(texts, ["pa", "early", "middle", "later"]);
-    assert_eq!(sb.events("turn-done", &pane).len(), 4, "the wait ended on the last message's turn");
+    // Waited for, not counted at once: the fake logs `turn-done` after its
+    // stop hook, and that hook is what ends the wait.
+    sb.wait_for("the wait ended on the last message's turn", LONG, || {
+        (sb.events("turn-done", &pane).len() == 4).then_some(())
+    });
 }
