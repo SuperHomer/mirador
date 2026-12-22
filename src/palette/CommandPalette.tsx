@@ -497,6 +497,9 @@ export function CommandPalette() {
   const pathStep = useMemo<Step | null>(() => {
     if (!pending || !chosen) return null;
     const { place, on, dir } = chosen;
+    // On this computer, the person's default folder comes first, so that
+    // Enter takes it (`start_places` says why).
+    const defaultDir = place.kind === "local" ? pending.places.defaultDir : null;
     return {
       id: "path",
       title: "Path",
@@ -506,6 +509,16 @@ export function CommandPalette() {
       placeholder: "Which directory…",
       empty: "No matching path",
       entries: [
+        ...(defaultDir
+          ? [
+              {
+                id: "path:default",
+                title: "Default folder",
+                hint: defaultDir,
+                run: () => pending.go({ kind: "local", dir: defaultDir }, null),
+              },
+            ]
+          : []),
         { id: "path:current", title: "Current path", hint: dir ?? "", run: () => pending.go(place, on) },
         place.kind === "local"
           ? {

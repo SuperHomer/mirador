@@ -226,8 +226,10 @@ pub fn status_event(pane: &str, before: Option<AgentStatus>, after: Option<Agent
     use AgentStatus::*;
     let end = |end| Some(TaskEventKind::TurnEnded { pane: pane.to_string(), end });
     match (before?, after?) {
-        (Working | NeedsYou, Idle) => end(TurnEnd::Done),
-        (Working | Idle, NeedsYou) => end(TurnEnd::NeedsYou),
+        // Ending with shells in the background is a turn's end all the
+        // same, and a shell ending after it ends no turn.
+        (Working | NeedsYou, Idle | Background) => end(TurnEnd::Done),
+        (Working | Idle | Background, NeedsYou) => end(TurnEnd::NeedsYou),
         (NeedsYou, Working) => Some(TaskEventKind::Resumed { pane: pane.to_string() }),
         _ => None,
     }
@@ -819,6 +821,11 @@ All of it.");
         assert_eq!(at(Some(NeedsYou), Some(Idle)), ended(TurnEnd::Done));
         assert_eq!(at(Some(Working), Some(NeedsYou)), ended(TurnEnd::NeedsYou));
         assert_eq!(at(Some(NeedsYou), Some(Working)), Some(TaskEventKind::Resumed { pane: "p".into() }));
+        assert_eq!(at(Some(Working), Some(Background)), ended(TurnEnd::Done));
+        assert_eq!(at(Some(Background), Some(NeedsYou)), ended(TurnEnd::NeedsYou));
+        assert_eq!(at(Some(Idle), Some(Background)), None);
+        assert_eq!(at(Some(Background), Some(Idle)), None);
+        assert_eq!(at(Some(Background), Some(Working)), None);
         // Starting a turn is the task's; an unknown status says nothing.
         assert_eq!(at(Some(Idle), Some(Working)), None);
         assert_eq!(at(None, Some(Idle)), None);

@@ -1,36 +1,21 @@
 // An image pasted into a pane is typed as a path, the way a dropped file
-// is: Rust saves it as a file, and the quoted path goes in as a paste, so
-// an agent like Claude Code attaches it.
+// is: Rust saves it as a file and answers its path quoted for the pane's
+// shell, which goes in as a paste, so an agent like Claude Code attaches it.
 import type { Terminal } from "@xterm/xterm";
 import { pasteImage } from "../bindings";
 import { reportFailure } from "../state/uiStore";
 
-const isWindows = navigator.platform.toUpperCase().startsWith("WIN");
-
-/**
- * A dropped or pasted path, quoted to stay in one piece. Elsewhere than
- * Windows, POSIX single quotes, each `'` closed and escaped: one literal
- * word. On Windows, double quotes (a name cannot contain `"`) only keep a
- * path with spaces together; the shell still expands what is inside — `$`
- * and backticks in PowerShell and Git Bash, `%…%` (and `!…!` with delayed
- * expansion) in cmd. Those are rare in paths, and quoting each shell its
- * own way would mean knowing which shell each pane runs.
- */
-export function quotePath(path: string): string {
-  if (isWindows) return `"${path}"`;
-  return `'${path.replaceAll("'", `'\\''`)}'`;
-}
-
 /**
  * Saves `image` for `pane` and types its path into `term`. Rust decides
- * where the file goes from the pane, and refuses what is not an image or
- * is too large; that shows as any failed action does.
+ * where the file goes from the pane and how its path is quoted, and
+ * refuses what is not an image, is too large, or has a path the pane's
+ * shell cannot take; that shows as any failed action does.
  */
 export function typeImagePath(term: Terminal, pane: string, image: Blob) {
   void image
     .arrayBuffer()
     .then((bytes) => pasteImage(pane, bytes))
-    .then((path) => term.paste(quotePath(path) + " "))
+    .then((text) => term.paste(text))
     .catch((e) => reportFailure("Paste image", e));
 }
 

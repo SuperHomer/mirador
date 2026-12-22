@@ -30,7 +30,7 @@ type Props = {
 };
 
 /** How much a status wants you, to show a member's most urgent seat. */
-const URGENCY: AgentStatus[] = ["needsYou", "working", "idle"];
+const URGENCY: AgentStatus[] = ["needsYou", "working", "idle", "background"];
 
 /**
  * A team file as a form (17a): its members as cards, its way, layout and

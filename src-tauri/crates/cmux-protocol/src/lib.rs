@@ -362,6 +362,9 @@ pub struct StartWhere {
 #[serde(rename_all = "camelCase")]
 pub struct StartPlaces {
     pub here: Option<String>,
+    /// The person's `defaultCwd` folder, offered first on this computer,
+    /// when it is not `here`.
+    pub default_dir: Option<String>,
     pub computers: Vec<StartWhere>,
     pub pane_remote: Option<StartWhere>,
     /// Why no remote can run this start, when none can: the places are
@@ -406,6 +409,9 @@ pub struct RemotePane {
 
 /// Automation socket request. One JSON object per line; `pane_id: None`
 /// targets the focused pane of the active tab.
+// One is read per socket line and handled at once, never stored in bulk,
+// so a large variant costs nothing worth boxing every hook's fields for.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
@@ -634,6 +640,16 @@ pub enum Request {
         context_tokens: Option<u64>,
         #[serde(default)]
         context_window: Option<u64>,
+        /// The `CLAUDE_CONFIG_DIR` the session runs under, when one is set:
+        /// its conversations are kept there, so a resume must set it again.
+        /// Absent for the default (`~/.claude`) and from older CLIs.
+        #[serde(default)]
+        config_dir: Option<String>,
+        /// A SessionEnd hook's `reason` ("prompt_input_exit", "clear", …):
+        /// only an exit forgets the session. Absent from older CLIs, whose
+        /// session ends then forget nothing.
+        #[serde(default)]
+        reason: Option<String>,
         /// The user messages of the turn a stop ends, from a harness that
         /// says (a Codex's notify `input-messages`): how a message handed
         /// to it with `codex queue` is known to have run. Absent from
@@ -644,6 +660,13 @@ pub enum Request {
         /// notify `turn-id`). Absent from older CLIs.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn_id: Option<String>,
+        /// The directory Claude Code started in, sent with its SessionStart
+        /// on a startup or a resume (`agents::claude_launch_cwd`): the
+        /// agent pane's own, which its shell, busy running Claude, never
+        /// reports, and where a restore resumes it. Later hooks' `cwd`
+        /// follows the agent's `cd` and is not sent. Absent from older CLIs.
+        #[serde(default)]
+        cwd: Option<String>,
     },
     /// Starts an agent in a new pane (a split of the calling pane, or a new
     /// tab): plain Claude Code, or a role's harness, model and prompt.
@@ -1395,6 +1418,10 @@ pub enum AgentStatus {
     NeedsYou,
     /// Finished its turn, waiting for the next prompt.
     Idle,
+    /// Finished its turn with shells it started in the background still
+    /// running. Never reported by a hook: derived from Idle and the
+    /// shells listed (`PaneMeta::status`).
+    Background,
 }
 
 /// What an agent's notification is about.
@@ -2542,6 +2569,9 @@ pub struct UiColors {
     pub status_working: String,
     pub status_needs_you: String,
     pub status_idle: String,
+    /// An agent whose turn ended with shells still running in the
+    /// background: the theme's teal, the colour of its `--hue-5`.
+    pub status_background: String,
     pub danger: String,
     pub warn: String,
     pub merged: String,
@@ -3171,6 +3201,25 @@ pub struct GpuProcess {
     pub pid: u32,
     pub name: String,
     pub memory_used_bytes: Option<u64>,
+}
+
+/// A pane's scrollback from the previous session, as the page replays it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedScrollback {
+    /// What the terminal is fed, the size record taken off.
+    pub data: String,
+    /// The size the save was taken at, the only one its serialized form is
+    /// right at; none when the save does not say, or says a size no pane
+    /// could have had.
+    pub size: Option<SavedSize>,
+}
+
+/// The size a scrollback was saved at: the terminal's, in cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedSize {
+    pub cols: u16,
+    pub rows: u16,
 }
 
 #[cfg(test)]

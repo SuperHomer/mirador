@@ -255,7 +255,7 @@ pub fn send(
     cmux_core::handoff::can_receive(status, force).map_err(|e| format!("{to}: {e}"))?;
     let to_tab = state.workspace.lock().unwrap().tab_of_pane(&pane).map(|t| t.id.clone());
     let from = caller.as_deref().and_then(|c| sender_in(state, c, to_tab.as_deref()));
-    let (paste, enter) = cmux_core::handoff::keystrokes(message, from.as_deref())?;
+    let (paste, enter) = cmux_core::handoff::keystrokes(message, from.as_deref(), harness, cmux_core::handoff::CODEX_READS_KEYS)?;
     let sent = cmux_core::handoff::message_text(message, from.as_deref())?;
     let id = state.next_queued.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut message = Message {

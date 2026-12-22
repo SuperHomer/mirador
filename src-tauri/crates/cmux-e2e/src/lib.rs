@@ -469,8 +469,19 @@ impl Sandbox {
 
     /// Quits the app, ending its panes, and waits for it to exit.
     pub fn quit(&mut self) {
+        self.quit_ending(true);
+    }
+
+    /// Quits the app as a person does with `persistSessions` on: each
+    /// pane's holder keeps its process, and the next launch reattaches it.
+    /// Drop ends those left.
+    pub fn quit_keeping_sessions(&mut self) {
+        self.quit_ending(false);
+    }
+
+    fn quit_ending(&mut self, end_sessions: bool) {
         let Some(mut app) = self.app.take() else { return };
-        let _ = self.request(Request::Quit { end_sessions: true });
+        let _ = self.request(Request::Quit { end_sessions });
         let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline {
             if app.try_wait().ok().flatten().is_some() {
@@ -815,6 +826,9 @@ impl Sandbox {
 impl Drop for Sandbox {
     fn drop(&mut self) {
         self.quit();
+        // Holders a quit kept (`quit_keeping_sessions`) when the test
+        // failed before the app came back to end them.
+        cmux_core::hold::end_all_in(&self.runtime.join("mirador/holders"), Duration::from_secs(10));
         // An agent on the remote runs under a holder there, which a quit
         // ends only when asked to and able to. Those left are ended here,
         // each waited for until it reports its child gone: a holder left

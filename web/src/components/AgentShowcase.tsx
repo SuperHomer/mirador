@@ -6,9 +6,9 @@
  * are MockAgents.tsx's, drawn from the app's own components. The tab's
  * agents are nested under it, then its tools; on the wall the agents come
  * in team order, then the tools, on one page of six. A Claude Code agent
- * says how it stands and what it asks or works on; the Codex one reports
- * no status or context, so its mark is the muted ring and its tile says
- * nothing it could not know. Its terminals' lines are what each program
+ * says how it stands and what it asks or works on; the Codex one says
+ * whether it works and how full its context is, and its tile says nothing
+ * more it could not know. Its terminals' lines are what each program
  * prints, shortened.
  */
 
@@ -57,8 +57,10 @@ const AGENTS: MockAgent[] = [
   {
     name: "codex",
     harness: "codex",
-    status: null,
+    status: "working",
+    since: "2m",
     model: "gpt-6-luna",
+    context: 22,
     lines: [
       { text: "› store order amounts in cents", color: "var(--text)" },
       { text: "• Ran rg -n amount src/db" },
@@ -166,7 +168,7 @@ export default function AgentShowcase() {
           terminals, not previews, and take your keystrokes, so you answer a
           permission prompt by typing into the agent’s own terminal without leaving
           the wall; a Claude Code agent’s also says what it is doing — working, idle,
-          or waiting on you, and what for. In Focus the agent that needs
+          or waiting on you or on background shells, and what for. In Focus the agent that needs
           you is drawn large, the rest in a rail beside it, and the wall moves on to
           whoever needs you next unless you pin one; in Grid they come in pages of 4,
           6 or 9. The tab’s other panes come too, after the agents, as Tools —

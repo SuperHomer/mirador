@@ -3,14 +3,14 @@ import { Channel } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { FitAddon } from "@xterm/addon-fit";
 import type { WebglAddon } from "@xterm/addon-webgl";
-import { SerializeAddon } from "@xterm/addon-serialize";
 import { SearchAddon } from "@xterm/addon-search";
-import { createTerminal, attachRenderer, applyConfig } from "./xtermFactory";
+import { createTerminal, attachRenderer, applyConfig, cellWidth } from "./xtermFactory";
 import { listenForImagePaste } from "./pasteImage";
 import {
   fitTerminal,
   isLent,
   reclaimTerminal,
+  replayScrollback,
   registerTerminal,
   setPaneShown,
   unregisterTerminal,
@@ -19,7 +19,8 @@ import {
 import { useConfigStore } from "../state/configStore";
 import { useWorkspaceStore } from "../state/workspaceStore";
 import { useAgentActivity } from "../agents/ActivityPanel";
-import { AgentStatusBar } from "../agents/AgentStatusBar";
+import { AgentStatusBar, Sheet } from "../agents/AgentStatusBar";
+import { ShellSheet } from "../agents/ShellSheet";
 import { SubagentSheet } from "../agents/SubagentSheet";
 import { useNow } from "../agents/time";
 import { atFullSize, useBoardStore } from "../state/boardStore";
@@ -76,7 +77,11 @@ const OFFSCREEN: React.CSSProperties = { transform: "translateX(-200vw)" };
  * every mouse move as input, which an idle pane reads as "a key was pressed".
  * Focus reporting and bracketed paste manufacture input the same way, and app
  * cursor keys would misdirect the arrows. The screen buffer (?1049) is left
- * alone on purpose — the restored screen is what the user wants to look at.
+ * alone: while nothing runs in the pane, its last screen is what the user
+ * wants to look at. Only that long — whatever starts in the pane next starts
+ * on the normal screen (`LEAVE_ALT_SCREEN`). Left on the alternate one, a
+ * shell or a resumed agent drew over the old screen with no scrollback, and
+ * xterm, which sends the wheel there as arrow keys, scrolled its history.
  */
 const IDLE_MODE_RESET =
   "\x1b[?9l\x1b[?1000l\x1b[?1001l\x1b[?1002l\x1b[?1003l" + // mouse tracking
@@ -85,6 +90,25 @@ const IDLE_MODE_RESET =
   "\x1b[?2004l" + // bracketed paste
   "\x1b[?1l" + // application cursor keys
   "\x1b[?25h"; // cursor visible
+
+/**
+ * The size a saved scrollback with no size recorded is replayed at, and
+ * the least Mirador writes its own lines at: xterm's own default.
+ */
+const WRITE_COLS = 80;
+const WRITE_ROWS = 24;
+/** No line of Mirador's is drawn wider than this, however long; nor is a
+ *  saved scrollback replayed wider (`SAVED_COLS_MAX` in `session.rs`). */
+const WRITE_COLS_MAX = 500;
+
+/** Back to the normal screen, from the alternate one. */
+const LEAVE_ALT_SCREEN = "\x1b[?1049l";
+
+/** The columns `text` takes: its escape sequences none, its characters as
+ *  wide as the terminal draws them (a CJK character two). */
+function textWidth(text: string): number {
+  return cellWidth(text.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, ""));
+}
 
 interface Props {
   paneId: string;
@@ -156,6 +180,9 @@ export const TerminalPane = memo(function TerminalPane({
     // dropped while it holds — there is nothing to write to.
     let exited = true;
     let attaching = false;
+    // Attaches started on this mount: a line of Mirador's waiting to be
+    // written belongs to the one it was asked under (`say`).
+    let attaches = 0;
     // A remote agent's pane reattaches by itself when ssh loses the
     // connection: after `retryDelay`, doubled each time a reconnect is
     // lost again soon, and back to the shortest once one has held. Not
@@ -167,17 +194,126 @@ export const TerminalPane = memo(function TerminalPane({
 
     const term = createTerminal(cfg, paneId);
     termRef.current = term;
-    const serialize = new SerializeAddon();
-    term.loadAddon(serialize);
-    const fit = new FitAddon();
-    term.loadAddon(fit);
+    const fitAddon = new FitAddon();
+    term.loadAddon(fitAddon);
     const search = new SearchAddon();
     term.loadAddon(search);
+    // While a saved scrollback is replayed at its own size (`writeAt`),
+    // nothing fits the terminal under it.
+    let sizeHeld = false;
+    /**
+     * While no process backs the pane and it shows the alternate screen —
+     * a restored agent's last screen, or a dead one's — the terminal is kept
+     * at least this wide: the width Mirador wrote that screen and its own
+     * lines at. The pane cuts it off at its edge.
+     *
+     * What is written at a narrow size stays that narrow on the alternate
+     * screen, which xterm never rewraps, and xterm drops whatever lies past
+     * the width the next time it widens. A pane that mounted narrow — the
+     * window small at launch, a thin split — kept its restored screen and
+     * "press any key to rerun" wrapped at two columns once it was wide.
+     */
+    let idleCols = 0;
+    /**
+     * While `idleCols` holds, the size the terminal would have without it:
+     * its box's, at the last fit, or the size it had where nothing fits it
+     * (a rail thumbnail keeps its terminal's size). A process that takes
+     * the pane over gets this, never Mirador's width (`dropIdleWidth`).
+     */
+    let unfloored: { cols: number; rows: number } | null = null;
+    /**
+     * Sizes the terminal, and so its PTY, to the box it is drawn in — never
+     * narrower than `idleCols`, and never to a box with no width or height.
+     * That is a box not laid out (or under `display: none`), not a size:
+     * FitAddon makes anything under three cells two columns by one row.
+     * Whether it was sized.
+     */
+    const fit = {
+      fit: (): boolean => {
+        const box = term.element?.parentElement;
+        if (sizeHeld || !box || box.clientWidth === 0 || box.clientHeight === 0) return false;
+        const dims = fitAddon.proposeDimensions();
+        if (!dims || isNaN(dims.cols) || isNaN(dims.rows)) return false;
+        if (!idleCols) {
+          fitAddon.fit();
+          return true;
+        }
+        unfloored = { cols: dims.cols, rows: dims.rows };
+        term.resize(Math.max(dims.cols, idleCols), dims.rows);
+        return true;
+      },
+    };
     term.open(container);
-    registerTerminal(paneId, term, serialize, fit, search, container, visibleRef.current);
+    registerTerminal(paneId, term, fit, search, container, visibleRef.current);
     const stopImagePaste = listenForImagePaste(term, paneId);
     // The renderer is the visibility effect's job.
     fit.fit();
+
+    const writeDone = (data: string) => new Promise<void>((resolve) => term.write(data, resolve));
+    /**
+     * Writes with the terminal `cols` × `rows`, then fits it to wherever it
+     * is drawn now. Only before a PTY backs the pane, so no program sees the
+     * size change.
+     *
+     * Straight to the box's size, not back through the size it had first:
+     * an alternate screen has no scrollback, so a pane that mounted three
+     * rows tall and grew while this wrote would have lost all but three of
+     * its restored rows on the way. Where nothing fits it (a rail thumbnail
+     * keeps its size; a box with no size), a normal screen goes back to the
+     * size it had, rewrapping; an alternate one keeps this size, and its
+     * process will get the old one (`unfloored`).
+     */
+    const writeAt = async (cols: number, rows: number, write: () => Promise<void>) => {
+      const before = { cols: term.cols, rows: term.rows };
+      sizeHeld = true;
+      term.resize(cols, rows);
+      try {
+        await write();
+      } finally {
+        sizeHeld = false;
+        if (!disposed && !fitTerminal(paneId)) {
+          if (term.buffer.active.type === "alternate") unfloored ??= before;
+          else term.resize(before.cols, before.rows);
+        }
+      }
+    };
+    /**
+     * One of Mirador's own lines. Onto the alternate screen of a pane with
+     * no process, at a width that holds it whole (`idleCols`); the normal
+     * screen rewraps it anyway. What is still queued is drawn first: it may
+     * change screens. A line an attach has overtaken meanwhile is dropped:
+     * an exit hint still waiting when a key started the next process would
+     * land on that process's screen.
+     */
+    const say = async (line: string) => {
+      const asked = attaches;
+      await writeDone("");
+      if (disposed || asked !== attaches) return;
+      if (exited && term.buffer.active.type === "alternate") {
+        keepIdleWidth(Math.min(textWidth(line) + 1, WRITE_COLS_MAX));
+      }
+      return writeDone(`${line}\r\n`);
+    };
+    const keepIdleWidth = (cols: number) => {
+      idleCols = Math.max(idleCols, cols);
+      if (term.cols >= idleCols) return;
+      // Directly, not by a fit: a rail thumbnail keeps its terminal's size.
+      unfloored ??= { cols: term.cols, rows: term.rows };
+      term.resize(idleCols, term.rows);
+    };
+    /**
+     * A process is about to back the pane: the terminal takes its box's
+     * size, or where nothing fits it, the size it had before Mirador widened
+     * it. A rail thumbnail's reconnecting SSH agent otherwise started at the
+     * width of its "reconnecting" line.
+     */
+    const dropIdleWidth = () => {
+      if (!idleCols) return;
+      idleCols = 0;
+      const back = unfloored;
+      unfloored = null;
+      if (!fitTerminal(paneId) && back) term.resize(back.cols, back.rows);
+    };
 
     /**
      * One output channel per attach, never shared between them. Rust owns the
@@ -224,6 +360,7 @@ export const TerminalPane = memo(function TerminalPane({
       // lose to "pane already running".
       if (attaching) return;
       attaching = true;
+      attaches++;
       clearTimeout(retryTimer);
       try {
         // Previous session's scrollback, once per pane per app run.
@@ -234,17 +371,60 @@ export const TerminalPane = memo(function TerminalPane({
           // must not mark the pane restored — the live mount does that.
           if (disposed) return;
           restoredScrollback.add(paneId);
-          if (saved) {
-            term.write(saved);
-            term.write(IDLE_MODE_RESET);
-            term.writeln("\r\n\x1b[2m──── session restored ────\x1b[0m");
+          // An empty file is no session to say was restored.
+          if (saved?.data) {
+            // Replayed at the size it was saved at, the only one its
+            // serialized form is right at (`saveAllScrollbacks`), not at the
+            // size the pane mounted at; Mirador's line after it at least as
+            // wide; then the pane's own size (`writeAt`, `idleCols`).
+            const { data, size } = saved;
+            const cols = Math.max(size?.cols ?? 0, term.cols, WRITE_COLS);
+            const rows = Math.max(size?.rows ?? 0, term.rows, WRITE_ROWS);
+            await writeAt(cols, rows, async () => {
+              await replayScrollback(term, data, size);
+              if (disposed) return;
+              // A shell starts anew here, and on the normal screen, as in
+              // any terminal. Left on the alternate screen a restored agent
+              // had, it drew its prompt there, over that agent's last
+              // screen, with no scrollback and never rewrapped. A command
+              // or SSH pane comes back idle and keeps its last screen on
+              // show until a key starts it again.
+              if (!agentCommand && !remoteHost && term.buffer.active.type === "alternate") {
+                await writeDone(LEAVE_ALT_SCREEN);
+              }
+              // Off the cursor's line while still at the saved size, then
+              // wider. A shell's save ends on its prompt, the cursor after
+              // it; a prompt wrapped in a narrow pane, rewrapped with the
+              // cursor on its last row, came back cut short.
+              await writeDone(`${IDLE_MODE_RESET}\r\n`);
+              if (disposed) return;
+              term.resize(cols, rows);
+              await writeDone(`\x1b[2m──── session restored ────\x1b[0m\r\n`);
+              if (term.buffer.active.type === "alternate") idleCols = cols;
+            });
+            if (idleCols) keepIdleWidth(idleCols);
           }
         }
         if (disposed) return;
+        // A key starts the pane's command or shell again: on the normal
+        // screen, as any new process starts, not under the last one's.
+        // What is still queued is drawn first: it may change screens.
+        if (rerun) {
+          await writeDone("");
+          if (disposed) return;
+          if (term.buffer.active.type === "alternate") await writeDone(LEAVE_ALT_SCREEN);
+          dropIdleWidth();
+        }
+        // Again after every wait: a pane closed meanwhile must not attach,
+        // or Rust, finding no pane, would start a shell for nobody.
+        if (disposed) return;
+        // Whatever this attach finds — a live holder included — gets the
+        // pane's own size, never the width an idle screen is held at.
+        const size = idleCols && unfloored ? unfloored : { cols: term.cols, rows: term.rows };
         const status = await attachPane(
           paneId,
-          term.cols,
-          term.rows,
+          size.cols,
+          size.rows,
           newChannel(),
           rerun,
         );
@@ -252,13 +432,15 @@ export const TerminalPane = memo(function TerminalPane({
         if (status === "restored") {
           // Command/remote pane from the previous session: idle until a
           // keypress — never auto-rerun or auto-reconnect on launch.
-          term.writeln(
+          await say(
             remoteHost
               ? `\x1b[2m[press any key to reconnect: ssh ${remoteHost}]\x1b[0m`
               : `\x1b[2m[press any key to rerun: ${agentCommand ?? "command"}]\x1b[0m`,
           );
           return;
         }
+        // A process backs the pane now, at the size it was given.
+        dropIdleWidth();
         // Not before: until the PTY exists, every keystroke written to it is
         // silently dropped.
         exited = false;
@@ -283,7 +465,7 @@ export const TerminalPane = memo(function TerminalPane({
           void writePty(paneId, "\x0c");
         }
       } catch (err) {
-        term.writeln(`\x1b[31mfailed to attach shell: ${err}\x1b[0m`);
+        void say(`\x1b[31mfailed to attach shell: ${err}\x1b[0m`);
       } finally {
         attaching = false;
       }
@@ -408,9 +590,7 @@ export const TerminalPane = memo(function TerminalPane({
             : event.payload.is_command
               ? "press any key to rerun"
               : "press any key to start a new shell";
-        term.writeln(
-          `\r\n${color}[${status}]\x1b[0m \x1b[2m— ${hint}\x1b[0m`,
-        );
+        void say(`\r\n${color}[${status}]\x1b[0m \x1b[2m— ${hint}\x1b[0m`);
       },
     ).then((fn) => {
       if (disposed) fn();
@@ -502,7 +682,7 @@ export const TerminalPane = memo(function TerminalPane({
   const withBar = !!agent && visible && !onBoard && !lent && !walled;
   const { activity } = useAgentActivity(paneId, withBar && !!agent?.hasActivity);
   const now = useNow(withBar);
-  const [sheetOpen, setSheetOpen] = useState(false);
+  const [sheet, setSheet] = useState<Sheet>(null);
 
   // Also on becoming visible, and on coming back from the wall: showing an
   // agent alone from its tile means typing to it next.
@@ -524,12 +704,15 @@ export const TerminalPane = memo(function TerminalPane({
           ref={containerRef}
           style={visible ? undefined : OFFSCREEN}
         />
-        {withBar && sheetOpen && (
+        {withBar && sheet === "subagents" && (
           <SubagentSheet
             activity={activity}
             now={now}
-            onClose={() => setSheetOpen(false)}
+            onClose={() => setSheet(null)}
           />
+        )}
+        {withBar && sheet === "shells" && agent && agent.background.length > 0 && (
+          <ShellSheet background={agent.background} now={now} onClose={() => setSheet(null)} />
         )}
       </div>
       {withBar && agent && (
@@ -537,8 +720,8 @@ export const TerminalPane = memo(function TerminalPane({
           agent={agent}
           activity={activity}
           now={now}
-          sheetOpen={sheetOpen}
-          onToggleSheet={() => setSheetOpen(!sheetOpen)}
+          sheet={sheet}
+          onToggleSheet={(kind) => setSheet((s) => (s === kind ? null : kind))}
         />
       )}
       {remoteHost ? (

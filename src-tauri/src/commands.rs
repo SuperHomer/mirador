@@ -257,7 +257,7 @@ pub fn agent_infos(state: &AppState) -> Vec<cmux_protocol::AgentInfo> {
                 status: m.status(),
                 message: m.agent_message.clone(),
                 asking: m.agent_asking.clone().filter(|_| m.status() == Some(cmux_protocol::AgentStatus::NeedsYou)),
-                background: if m.status() == Some(cmux_protocol::AgentStatus::Idle) {
+                background: if m.status() == Some(cmux_protocol::AgentStatus::Background) {
                     m.agent_background.clone()
                 } else {
                     Vec::new()
@@ -1122,8 +1122,9 @@ pub fn apply_layout(app: AppHandle, state: State<'_, AppState>, tab_id: String, 
     laid_out
 }
 
-/// Saves an image pasted into `pane` and answers the path to type there:
-/// on the pane's remote for an SSH pane (`send_files`). The bytes come as
+/// Saves an image pasted into `pane` and answers the text to type there:
+/// its path, on the pane's remote for an SSH pane, quoted for the shell
+/// the pane types into (`send_files`). The bytes come as
 /// the raw body, not a JSON array of numbers three times their size; a
 /// raw body carries nothing else, so the pane comes in the `mirador-pane`
 /// header.
@@ -1142,12 +1143,13 @@ pub fn paste_image(state: State<'_, AppState>, request: tauri::ipc::Request<'_>)
     crate::send_files::image(&state, pane, bytes)
 }
 
-/// The paths to type into `pane_id` for files dropped on it: their own in
-/// a local pane, copies sent to the remote in an SSH pane. Off the main
-/// thread (`async`): that may be an upload.
+/// The text to type into `pane_id` for files dropped on it: their own
+/// paths in a local pane, copies sent to the remote in an SSH pane, quoted
+/// for the shell the pane types into. Off the main thread (`async`): that
+/// may be an upload.
 #[tauri::command(async)]
-pub fn send_files(state: State<'_, AppState>, pane_id: String, paths: Vec<String>) -> Result<Vec<String>, String> {
-    crate::send_files::files(&state, &pane_id, paths)
+pub fn send_files(state: State<'_, AppState>, pane_id: String, paths: Vec<String>) -> Result<String, String> {
+    crate::send_files::files(&state, &pane_id, paths).map(|sent| sent.text)
 }
 
 #[tauri::command]
@@ -1333,7 +1335,7 @@ fn attach_pane_blocking(
     // Remote panes run `ssh -tt <host>`; command panes run their command
     // directly in the PTY (exit detection, output capture); shell panes get
     // an interactive login shell.
-    let (cwd, pane_command, remote_host, remote_command, remote_dir) = {
+    let (cwd, pane_command, remote_host, remote_command, remote_dir, claude_config_dir) = {
         let meta = state.meta.lock().unwrap();
         let m = meta.get(&pane_id);
         (
@@ -1342,6 +1344,7 @@ fn attach_pane_blocking(
             m.and_then(|m| m.remote_host.clone()),
             m.and_then(|m| m.remote_command.clone()),
             m.and_then(|m| m.remote_dir.clone()),
+            m.and_then(|m| m.local_config_dir().map(String::from)),
         )
     };
     // What `ssh -tt` runs there: an agent's attach, a shell in a directory,
@@ -1422,10 +1425,11 @@ fn attach_pane_blocking(
     // A local pane saved in Windows' own folder starts in the person's
     // folder instead, and is saved there (`instead_of_system_folder`). Only
     // here, where a process is started: a live one, reattached above, is
-    // where it is, and its saved folder says so.
+    // where it is, and its saved folder says so. `allowSystemFolder` lets
+    // it start there.
     #[cfg(windows)]
     let cwd = {
-        let instead = cwd.as_deref().filter(|_| remote_host.is_none()).zip(std::env::var("SystemRoot").ok()).and_then(
+        let instead = cwd.as_deref().filter(|_| remote_host.is_none() && !cmux_core::config::allow_system_folder()).zip(std::env::var("SystemRoot").ok()).and_then(
             |(saved, root)| {
                 cmux_core::cwd::instead_of_system_folder(saved, &root, cmux_core::config::default_cwd, cmux_core::config::home_dir)
             },
@@ -1439,10 +1443,24 @@ fn attach_pane_blocking(
         instead.or(cwd)
     };
 
+    // A restored Claude Code's resume, run on a keypress, runs in the
+    // config directory its session is kept in, as a typed one does. The
+    // pane, its run history and its output keep the command as saved.
+    let run_line = match (pane_command.as_deref(), claude_config_dir.as_deref()) {
+        (Some(cmd), Some(dir)) => {
+            let notice = cmux_core::agents::conversation_gone(cmux_protocol::Harness::Claude);
+            let notice = cmux_core::pty::shell::say_first(&notice);
+            let set = |l: &str| cmux_core::pty::shell::with_env("CLAUDE_CONFIG_DIR", dir, l);
+            let line = cmux_core::agents::with_claude_config_dir(cmd, &notice, set);
+            Some(line)
+        }
+        (cmd, _) => cmd.map(String::from),
+    };
+
     let command_builder = match remote_host.as_deref() {
         // Remote pane: the system ssh handles auth/agent/2FA/ProxyJump.
         Some(host) => Some(cmux_core::ssh::interactive_command(host, ssh_command.as_deref())),
-        None => pane_command
+        None => run_line
             .as_deref()
             .map(|cmd| cmux_core::pty::shell::run_command(cmd, cwd.as_deref())),
     };
@@ -1466,11 +1484,17 @@ fn attach_pane_blocking(
         }
     }
 
-    let program = match (remote_host.as_deref(), pane_command.as_deref()) {
+    let program = match (remote_host.as_deref(), run_line.as_deref()) {
         (Some(host), _) => Program::Ssh(host.to_string(), ssh_command.clone()),
         (None, Some(cmd)) => Program::Command(cmd.to_string()),
         (None, None) => Program::Shell,
     };
+    // A new process from here on, held or not — a failed reattach above
+    // included: not the shell that reported the pane's directory. The
+    // latch is saved, so clearing it is too.
+    if state.meta.lock().unwrap().get_mut(&pane_id).is_some_and(|m| m.fresh_shell()) {
+        state.session_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     if spawn_held(app, &pane_id, cwd.as_deref(), cols, rows, &program, &make_sink) {
         return Ok("spawned".into());
     }
@@ -1844,6 +1868,19 @@ pub fn repair_claude_hooks() {
     match ci::hooks(ci::Action::Repair, &mira, &[]) {
         Ok(_) => eprintln!("mirador: Claude Code hooks updated to call {}", mira.display()),
         Err(e) => eprintln!("mirador: could not repair the Claude Code hooks: {e}"),
+    }
+}
+
+/// [`repair_claude_hooks`] for a Claude Code config directory a Claude
+/// ran under (`CLAUDE_CONFIG_DIR`), which it reads its hooks from: the
+/// hooks there only, and only when they are already ours. Without
+/// `SessionEnd` there, its exit is never reported, and its conversation
+/// would come back on every launch.
+pub fn repair_claude_hooks_in(dir: &str) {
+    match cmux_core::claude_integration::repair_hooks_in(std::path::Path::new(dir), mira_binary().as_deref()) {
+        Ok(done) if done.is_empty() => {}
+        Ok(_) => eprintln!("mirador: Claude Code hooks in {dir} updated"),
+        Err(e) => eprintln!("mirador: could not repair the Claude Code hooks in {dir}: {e}"),
     }
 }
 
@@ -2617,7 +2654,10 @@ pub fn start_places(
 /// a remote are not done and offering one would only fail after the
 /// choice (`reach_remote`). A mirador.json that does not parse lists no
 /// computers and says why, rather than blocking a start that does not
-/// need the file; the pane's remote is then named by its host.
+/// need the file; the pane's remote is then named by its host. The
+/// person's `defaultCwd` comes with every answer, Windows included, for
+/// Path to offer first on this computer when it is another folder than
+/// `here` ([`cmux_core::teams::default_folder`]).
 pub(crate) fn start_places_from(
     state: &AppState,
     pane_id: Option<String>,
@@ -2628,8 +2668,11 @@ pub(crate) fn start_places_from(
     // Where it runs here unless another folder is picked, as the start
     // reads it: offered whatever else is.
     let here = crate::teams::cwd_of(state, pane_id.as_deref());
+    // The person's own default, offered first: the active pane is often
+    // unrelated to the work about to start.
+    let default_dir = cmux_core::teams::default_folder(cmux_core::config::default_cwd(), here.as_deref());
     if cfg!(windows) {
-        return Ok(cmux_protocol::StartPlaces { here, ..Default::default() });
+        return Ok(cmux_protocol::StartPlaces { here, default_dir, ..Default::default() });
     }
     // The pane given, as the start will read it (`remote_of_source`):
     // never the focused one in its place.
@@ -2637,7 +2680,7 @@ pub(crate) fn start_places_from(
     let role = role.filter(|r| !r.trim().is_empty());
     if let (Some(role), Some(source)) = (role.as_deref(), source.as_deref()) {
         if joins_team(state, role, source, false) {
-            return Ok(cmux_protocol::StartPlaces { here, ..Default::default() });
+            return Ok(cmux_protocol::StartPlaces { here, default_dir, ..Default::default() });
         }
     }
     let catalog = || cmux_core::roles::catalog(crate::teams::cwd_of(state, source.as_deref()).as_deref().map(std::path::Path::new));
@@ -2655,7 +2698,8 @@ pub(crate) fn start_places_from(
         cmux_core::agents::refuse_plain_on_remote(cmux_core::agents::plain_harness(harness)?).err()
     };
     let pane_remote = source.and_then(|s| state.meta.lock().unwrap().get(&s).and_then(cmux_core::state::PaneMeta::start_remote));
-    Ok(cmux_core::teams::start_places(crate::settings::saved_config(), pane_remote, here, unavailable))
+    let places = cmux_core::teams::start_places(crate::settings::saved_config(), pane_remote, here, unavailable);
+    Ok(cmux_protocol::StartPlaces { default_dir, ..places })
 }
 
 /// The directories on the remote `place` stands for that complete what
@@ -3111,6 +3155,7 @@ pub(crate) fn prepare_launch(
     let socket = if harness == cmux_protocol::Harness::Codex { codex_socket(role.as_ref(), cwd) } else { None };
     // And told each turn's thread, which Windows has no other way to learn.
     let notify = if harness == cmux_protocol::Harness::Codex { codex_notify(role.as_ref()) } else { None };
+    let resuming = session.is_some();
     let session = session.map(str::to_string).or_else(|| cmux_core::agents::new_session(harness));
     let input = cmux_core::agents::launch_command(
         named.as_ref(),
@@ -3124,6 +3169,16 @@ pub(crate) fn prepare_launch(
         session.as_deref(),
         cmux_core::pty::shell::quote_arg,
     );
+    // An Antigravity role's prompt, in the variable its hook reads, set as
+    // the pane's shell sets one: a fresh start is refused where it cannot
+    // be. Not for a resume from a save (`session` given by the caller),
+    // whose conversation holds the prompt already
+    // (`checkpoints::resume_command` builds on this line as it is).
+    let input = if resuming {
+        input
+    } else {
+        cmux_core::agents::with_launch_env(named.as_ref(), plain, prompt_file.as_deref(), input, cmux_core::pty::shell::env_for)?
+    };
     Ok(Launch {
         input,
         harness,
@@ -3471,7 +3526,10 @@ pub async fn store_scrollback(pane_id: String, data: String) {
 
 /// Scrollback from the previous session, if any.
 #[tauri::command]
-pub async fn load_scrollback(state: State<'_, AppState>, pane_id: String) -> Result<Option<String>, ()> {
+pub async fn load_scrollback(
+    state: State<'_, AppState>,
+    pane_id: String,
+) -> Result<Option<cmux_protocol::SavedScrollback>, ()> {
     // A pane reattaching to its holder gets the holder's replay, which is
     // newer than any saved scrollback; showing both would print the same
     // history twice.

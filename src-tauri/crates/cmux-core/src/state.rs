@@ -20,6 +20,13 @@ pub struct PaneMeta {
     /// never the *process* working directory the poller sees, so on
     /// Windows the two disagree permanently.
     pub cwd_from_shell: bool,
+    /// True while the pane's agent holds the directory Claude Code reported
+    /// starting in: its shell, busy running it, prints no prompt. Kept
+    /// apart from `cwd_from_shell`, which outlives the agent: this goes
+    /// with it, so a shell that reports nothing is followed again. Never
+    /// saved: across a restart nothing may be left to release it (Claude
+    /// can exit while the app is down), and its resume reports it again.
+    pub cwd_from_agent: bool,
     /// Set by OSC 0/2 title sequences.
     pub title: Option<String>,
     /// Command pane: the PTY runs this command directly instead of an
@@ -38,6 +45,20 @@ pub struct PaneMeta {
     /// hooks), "codex:<thread>" for a Codex (from the rollout it holds
     /// open, found by the poller).
     pub agent_session: Option<String>,
+    /// The `CLAUDE_CONFIG_DIR` a Claude Code session ran under, as its
+    /// hooks report it with `agent_session`: where that session is kept,
+    /// so its resume sets it again. None for the default `~/.claude`.
+    pub agent_config_dir: Option<String>,
+    /// True when `agent_session` is a Claude Code session whose exit is
+    /// taken to be reported: its `SessionStart` hook came to this app,
+    /// which sets up the `SessionEnd` hook. Not proof: a Claude that
+    /// outlived an update in its holder read its hooks before there was a
+    /// `SessionEnd`, and a `/clear`, `/compact` or `/resume` in it still
+    /// marks it — it then comes back by itself once, and runs under the
+    /// hook from then on. A session recorded before Mirador heard
+    /// `SessionEnd` may have exited long ago, unseen where no process
+    /// table shows it (Windows), so it is not resumed by itself there.
+    pub agent_ends_reported: bool,
     /// True once the poller has seen that session's process in the pane
     /// this run. When it then disappears the session was exited, and is
     /// forgotten so a restart does not bring back a conversation you left.
@@ -105,7 +126,8 @@ pub struct PaneMeta {
     /// Its role's effort, when the role sets one.
     pub agent_effort: Option<String>,
     /// What the agent's hooks last said it is doing (not persisted: a
-    /// restarted app has not heard from it yet).
+    /// restarted app has not heard from it yet). A NeedsYou the session file
+    /// says is over is dropped (`apply_claude_session`).
     pub agent_status: Option<cmux_protocol::AgentStatus>,
     /// The last Notification message from the agent's hooks.
     pub agent_message: Option<String>,
@@ -121,6 +143,10 @@ pub struct PaneMeta {
     pub agent_session_started_ms: Option<u64>,
     /// Unix millis of the last `agent_status` change.
     pub agent_since_ms: Option<u64>,
+    /// Unix millis of the hooks' last NeedsYou, while it stands. A second
+    /// notice leaves `agent_since_ms` alone (the status did not change), so
+    /// only this says which notice a session file is newer than.
+    pub agent_needs_you_ms: Option<u64>,
     /// Agent-editor pane: the role, way and team files its directory sees,
     /// for editing.
     pub agent_editor: bool,
@@ -219,11 +245,31 @@ impl PaneMeta {
         self.remote_shell_pid = None;
     }
 
+    /// What a new process in the pane's terminal does to it — a fresh
+    /// shell, or a command — as against one reattached through its holder:
+    /// it has reported no directory yet, so the poller follows it until it
+    /// does, and for good when it never does (cmd). Says whether that
+    /// changed the saved state: a latch it cleared, the shell's or the
+    /// agent's.
+    pub fn fresh_shell(&mut self) -> bool {
+        let shell = std::mem::take(&mut self.cwd_from_shell);
+        let agent = std::mem::take(&mut self.cwd_from_agent);
+        shell || agent
+    }
+
+    /// Whether the pane's `cwd` is what its shell (OSC 7) or its agent
+    /// (at its start) reported: then the OS's read of the shell's process,
+    /// which on Windows never follows PowerShell's `cd`, is not taken.
+    pub fn cwd_reported(&self) -> bool {
+        self.cwd_from_shell || self.cwd_from_agent
+    }
+
     /// Takes a directory the pane's shell reported with OSC 7, and says
     /// whether the pane's saved state changed. A local shell's is the
-    /// pane's `cwd`, and latches it (`cwd_from_shell`). A remote shell's is
-    /// a path on another computer: never the `cwd`, which is this
-    /// computer's, only where its splits start (`remote_cwd`).
+    /// pane's `cwd`, and latches it (`cwd_from_shell`, saved too, so its
+    /// first report changes that even in the same directory). A remote
+    /// shell's is a path on another computer: never the `cwd`, which is
+    /// this computer's, only where its splits start (`remote_cwd`).
     pub fn observe_shell_cwd(&mut self, path: String) -> bool {
         if self.remote_host.is_some() {
             self.remote_cwd = Some(path);
@@ -231,11 +277,39 @@ impl PaneMeta {
         }
         // From here on the poller leaves this pane's cwd alone, even
         // between prompts.
-        self.cwd_from_shell = true;
-        if self.cwd.as_deref() == Some(path.as_str()) {
+        let latched = std::mem::replace(&mut self.cwd_from_shell, true);
+        if latched && self.cwd.as_deref() == Some(path.as_str()) {
             return false;
         }
         self.cwd = Some(path);
+        true
+    }
+
+    /// Takes the directory the pane's agent reported starting in (Claude
+    /// Code's SessionStart on a startup or a resume), and says whether the
+    /// pane's saved state changed: the agent's shell, busy running it,
+    /// prints no prompt to report its own. Only the start's: a later
+    /// hook's follows the agent's `cd`, and a pane saved there would
+    /// resume the conversation where it is not kept.
+    /// A local pane's is its `cwd`, claimed for the agent
+    /// (`cwd_from_agent`) until it goes; a remote pane's a path over
+    /// there (`remote_cwd`), as with OSC 7. An empty or relative one says
+    /// nothing and is ignored — on a remote, absolute starts with `/`.
+    pub fn observe_agent_cwd(&mut self, path: &str) -> bool {
+        if self.remote_host.is_some() {
+            if path.starts_with('/') {
+                self.remote_cwd = Some(path.to_string());
+            }
+            return false;
+        }
+        if !std::path::Path::new(path).is_absolute() {
+            return false;
+        }
+        let claimed = std::mem::replace(&mut self.cwd_from_agent, true);
+        if claimed && self.cwd.as_deref() == Some(path) {
+            return false;
+        }
+        self.cwd = Some(path.to_string());
         true
     }
 
@@ -264,11 +338,18 @@ impl PaneMeta {
         self.agent_session.is_some() || self.agent_role.is_some() || self.agent_launched
     }
 
-    /// Forgets everything that makes it an agent, and what it was doing.
+    /// Forgets everything that makes it an agent, and what it was doing —
+    /// its claim on the pane's directory too, so the poller follows the
+    /// shell again unless that reports its own (`cwd_from_shell`, kept).
+    /// Every caller reports the change, so it is saved: `observe_agent`
+    /// returns true when it calls this.
     pub fn clear_agent(&mut self) {
+        self.cwd_from_agent = false;
         self.agent_live = false;
         self.agent_started_at = None;
         self.agent_session = None;
+        self.agent_config_dir = None;
+        self.agent_ends_reported = false;
         self.agent_role = None;
         self.agent_settings = None;
         self.agent_prompt = None;
@@ -289,6 +370,74 @@ impl PaneMeta {
         self.agent_background.clear();
         self.agent_session_started_ms = None;
         self.agent_since_ms = None;
+        self.agent_needs_you_ms = None;
+    }
+
+    /// Takes the session a Claude Code hook reported, `record` (as
+    /// `agents::session_record` writes it), with whether the hook was its
+    /// `SessionStart`. A session that starts is one whose end will be
+    /// reported ([`Self::agent_ends_reported`]); any other hook naming a
+    /// new session says nothing of it, and the mark belongs to the record
+    /// it came with.
+    pub fn take_claude_session(&mut self, record: String, starts: bool) {
+        if starts {
+            self.agent_ends_reported = true;
+        } else if self.agent_session.as_deref() != Some(record.as_str()) {
+            self.agent_ends_reported = false;
+        }
+        self.agent_session = Some(record);
+    }
+
+    /// Takes a SessionEnd hook's report that the session `record` (as
+    /// `agents::session_record` writes it) ended for `reason`, and says
+    /// whether that forgot the agent, as the poller forgets one it sees go.
+    /// Only when Claude exited ([`crate::agents::session_end_exits`]), and
+    /// from the session the pane has: on `/clear` or `/resume` it goes on
+    /// in another, and with no reason — an older `mira`, which reports
+    /// every end — it may have. Another session is newer, its hook first
+    /// to arrive; none leaves nothing to forget.
+    pub fn end_session(&mut self, record: &str, reason: Option<&str>) -> bool {
+        if !crate::agents::session_end_exits(reason) || self.agent_session.as_deref() != Some(record) {
+            return false;
+        }
+        self.clear_agent();
+        true
+    }
+
+    /// The Claude Code config directory whose hooks this computer may
+    /// repair for the pane: its `agent_config_dir`, unless the pane is
+    /// remote, where that is a path on the other computer.
+    pub fn local_config_dir(&self) -> Option<&str> {
+        self.agent_config_dir.as_deref().filter(|_| self.remote_host.is_none())
+    }
+
+    /// Gives a local Claude Code pane with no `agent_config_dir` the one
+    /// its session's transcript lies under, `<config>/projects/<project>/<id>.jsonl`.
+    /// A session file from before the directory was kept has the
+    /// transcript alone, and the resume would look for the conversation in
+    /// `default` (`~/.claude`), where another account's is not. Never
+    /// `default` itself: a resume names it by setting nothing, whereas a
+    /// `CLAUDE_CONFIG_DIR` naming it moves `.claude.json` inside it. With
+    /// `default` unknown, nothing. The transcript need not exist: a lost
+    /// session starts its new conversation on the same account.
+    pub fn fill_config_dir_from_transcript(&mut self, default: Option<&std::path::Path>) {
+        if self.agent_config_dir.is_some() || self.remote_host.is_some() {
+            return;
+        }
+        let session = self.agent_session.as_deref();
+        let Some(id) = session.and_then(|s| s.strip_prefix("claude-fg:")) else {
+            return;
+        };
+        let Some(default) = default else { return };
+        let config = self
+            .agent_transcript
+            .as_deref()
+            .filter(|t| t.file_stem().is_some_and(|stem| stem == id))
+            .and_then(crate::agents::transcript_config_dir)
+            .filter(|config| !crate::usage::same_dir(config, default))
+            .and_then(|config| config.to_str())
+            .map(String::from);
+        self.agent_config_dir = crate::claude_integration::absolute_config_dir(config);
     }
 
     /// Applies what the process table shows on the pane's terminal now —
@@ -420,31 +569,90 @@ impl PaneMeta {
 
     /// Takes the name and status from the Claude Code session file found
     /// for this pane (`agents::find_claude_session`), and says whether
-    /// either changed. None found leaves the last ones: a file being
+    /// anything changed. None found leaves the last ones: a file being
     /// rewritten can be missed for a tick.
+    ///
+    /// The file also ends a wait on the person that no hook ends. A dialog
+    /// answered without a turn (Claude Code's own setup and review screens)
+    /// fires nothing after its Notification, so the hooks' NeedsYou stood
+    /// for good. Claude Code rewrites the file whenever it starts or stops
+    /// waiting: written after the hooks' last NeedsYou, with nothing waited
+    /// for, the wait is over, and the file's status shows again. A file
+    /// read before a newer notice came is older than it, and leaves it. A
+    /// file that does not say when it was written leaves the hooks' word
+    /// standing.
     pub fn apply_claude_session(&mut self, found: Option<&crate::agents::ClaudeSession>) -> bool {
         let Some(found) = found else { return false };
-        let changed =
+        let mut changed =
             self.agent_name != found.name || self.agent_session_status != found.status;
         self.agent_name = found.name.clone();
         self.agent_session_status = found.status;
+        let wait_over = self.agent_status == Some(cmux_protocol::AgentStatus::NeedsYou)
+            && found.waiting_for.is_none()
+            && found.status_updated_ms.zip(self.agent_needs_you_ms).is_some_and(|(file, hook)| file > hook);
+        if wait_over {
+            // With what the hook said it waited on, as a hook's own move
+            // away from NeedsYou drops it.
+            self.agent_status = None;
+            self.agent_message = None;
+            self.agent_asking = None;
+            self.agent_needs_you_ms = None;
+            self.agent_since_ms = found.status_updated_ms;
+            changed = true;
+        }
         changed
+    }
+
+    /// Applies the status a hook event says (`agents::hook_status`), at
+    /// `now_ms`, with the hook's message. `None` leaves the status as it was.
+    pub fn apply_hook_status(
+        &mut self,
+        event: Option<&str>,
+        status: Option<cmux_protocol::AgentStatus>,
+        message: Option<String>,
+        now_ms: u64,
+    ) {
+        use cmux_protocol::AgentStatus::NeedsYou;
+        let Some(status) = status else { return };
+        // A turn's end is news even with the status unchanged: a
+        // Codex reports only that, Idle again each turn, and
+        // `agent wait` ends on a status newer than its start.
+        let turn_ended = matches!(event, Some("stop" | "stop-failure"));
+        if self.agent_status != Some(status) || turn_ended {
+            self.agent_status = Some(status);
+            self.agent_since_ms = Some(now_ms);
+        }
+        // Every notice counts, not only the first: a session file must be
+        // newer than the latest to end the wait (`apply_claude_session`).
+        self.agent_needs_you_ms = (status == NeedsYou).then_some(now_ms);
+        // A message describes what the agent is blocked on; once
+        // it moves on, the message is stale.
+        self.agent_message = match status {
+            NeedsYou => message,
+            _ => None,
+        };
+        if status != NeedsYou {
+            self.agent_asking = None;
+        }
+        if status != cmux_protocol::AgentStatus::Idle {
+            self.agent_background.clear();
+        }
     }
 
     /// Applies the poller's read of the pane's directory and its git
     /// branch (`repo root`, `branch`), and says whether anything changed.
-    /// `from_os`: the directory was read from the OS, because the shell had
-    /// not reported one with OSC 7 when the poll began. If it has since,
-    /// the shell's stands, and so does the branch worked out for it: the
-    /// poll was made for a directory that no longer counts, and the next
-    /// one is made for the right one.
+    /// `from_os`: the directory was read from the OS, because neither the
+    /// shell nor the agent had reported one when the poll began
+    /// ([`Self::cwd_reported`]). If one has since, that stands, and so does
+    /// the branch worked out for it: the poll was made for a directory that
+    /// no longer counts, and the next one is made for the right one.
     pub fn observe_cwd(
         &mut self,
         cwd: Option<String>,
         from_os: bool,
         git: Option<(String, String)>,
     ) -> bool {
-        if from_os && self.cwd_from_shell {
+        if from_os && self.cwd_reported() {
             return false;
         }
         let mut changed = false;
@@ -500,9 +708,15 @@ impl PaneMeta {
     }
 
     /// What the agent is doing: what its hooks said, else what Claude
-    /// Code's session file says.
+    /// Code's session file says. An idle agent with background shells
+    /// still listed is Background: its turn ended, but something it
+    /// started runs on.
     pub fn status(&self) -> Option<cmux_protocol::AgentStatus> {
-        self.agent_status.or(self.agent_session_status)
+        use cmux_protocol::AgentStatus::{Background, Idle};
+        match self.agent_status.or(self.agent_session_status) {
+            Some(Idle) if !self.agent_background.is_empty() => Some(Background),
+            status => status,
+        }
     }
 }
 
@@ -1391,6 +1605,40 @@ mod tests {
         assert_eq!(m.branch.as_deref(), Some("dev"));
     }
 
+    /// A pane latched to what its shell reported keeps it while that shell
+    /// runs — reattached after a restart, say, where the OS still places
+    /// it at its launch. A new process in its place is followed again.
+    #[test]
+    fn only_a_fresh_shell_is_followed_by_the_poller_again() {
+        let latched = || {
+            let mut m = PaneMeta::default();
+            m.observe_shell_cwd("/work".into());
+            m
+        };
+        let mut reattached = latched();
+        assert!(!reattached.observe_cwd(Some("/launch".into()), true, None));
+        assert_eq!(reattached.cwd.as_deref(), Some("/work"));
+
+        let mut fresh = latched();
+        assert!(fresh.fresh_shell(), "a latch cleared is a change to save");
+        assert!(!fresh.fresh_shell(), "none left to clear");
+        assert!(!fresh.cwd_from_shell);
+        assert!(fresh.observe_cwd(Some("/launch".into()), true, None));
+        assert_eq!(fresh.cwd.as_deref(), Some("/launch"));
+
+        // An agent's claim goes with its shell too, and either alone is a
+        // change to save.
+        let work = std::env::temp_dir().join("work").to_string_lossy().into_owned();
+        let mut both = latched();
+        both.observe_agent_cwd(&work);
+        assert!(both.fresh_shell());
+        assert_eq!((both.cwd_from_shell, both.cwd_from_agent), (false, false));
+        let mut agent_only = PaneMeta::default();
+        agent_only.observe_agent_cwd(&work);
+        assert!(agent_only.fresh_shell());
+        assert!(!agent_only.cwd_reported());
+    }
+
     #[test]
     fn a_session_file_names_the_agent_and_stands_in_for_hooks() {
         use cmux_protocol::{AgentStatus, Harness};
@@ -1415,6 +1663,120 @@ mod tests {
         // Gone with the agent.
         m.clear_agent();
         assert_eq!((m.agent_name, m.agent_session_status, m.agent_pid), (None, None, None));
+    }
+
+    #[test]
+    fn an_idle_agent_with_background_shells_is_background_until_they_end() {
+        use cmux_protocol::AgentStatus::{Background, Idle, Working};
+        let mut m = PaneMeta::default();
+        hook(&mut m, "stop", None, None, 1_000);
+        m.agent_background = vec![cmux_protocol::BackgroundTask {
+            id: "b1".into(),
+            summary: "Run the tests".into(),
+            started_ms: Some(900),
+        }];
+        assert_eq!(m.status(), Some(Background));
+        // The status kept is the hook's: only what is shown is derived.
+        assert_eq!(m.agent_status, Some(Idle));
+        // The last shell ends.
+        m.agent_background.clear();
+        assert_eq!(m.status(), Some(Idle));
+        // A turn starts with one still listed: working, and the shells go.
+        m.agent_background = vec![cmux_protocol::BackgroundTask {
+            id: "b2".into(),
+            summary: "Serve".into(),
+            started_ms: None,
+        }];
+        hook(&mut m, "prompt-submit", None, None, 2_000);
+        assert_eq!(m.status(), Some(Working));
+        assert!(m.agent_background.is_empty());
+    }
+
+    /// What `mira claude-hook <event>` does to a pane's status, at `at`.
+    fn hook(m: &mut PaneMeta, event: &str, notification_type: Option<&str>, message: Option<&str>, at: u64) {
+        let status = crate::agents::hook_status(event, notification_type, message);
+        m.apply_hook_status(Some(event), status, message.map(String::from), at);
+    }
+
+    /// A Claude Code session file saying idle, written at `updated`.
+    fn idle_file(waiting_for: Option<&str>, updated: Option<u64>) -> crate::agents::ClaudeSession {
+        crate::agents::ClaudeSession {
+            pid: 42,
+            status: Some(cmux_protocol::AgentStatus::Idle),
+            waiting_for: waiting_for.map(String::from),
+            status_updated_ms: updated,
+            ..Default::default()
+        }
+    }
+
+    const REVIEW: &str = "Auto mode setup is ready for review";
+
+    #[test]
+    fn a_session_file_ends_a_wait_on_the_person_that_no_hook_ends() {
+        use cmux_protocol::AgentStatus;
+        // A Notification hook said it needs the person at 1000.
+        let asked = || {
+            let mut m = PaneMeta::default();
+            hook(&mut m, "notification", Some("elicitation_dialog"), Some(REVIEW), 1_000);
+            m
+        };
+
+        // Rewritten after it, waiting on nothing: the dialog was answered,
+        // and what the file says shows, from when it said so.
+        let mut m = asked();
+        assert_eq!(m.status(), Some(AgentStatus::NeedsYou));
+        assert!(m.apply_claude_session(Some(&idle_file(None, Some(2_000)))));
+        assert_eq!(m.status(), Some(AgentStatus::Idle));
+        assert_eq!((m.agent_message, m.agent_since_ms), (None, Some(2_000)));
+
+        // Still waiting on something: it needs the person yet.
+        let mut m = asked();
+        m.apply_claude_session(Some(&idle_file(Some("dialog open"), Some(2_000))));
+        assert_eq!(m.status(), Some(AgentStatus::NeedsYou));
+
+        // Written before the hook spoke: it says nothing about this wait.
+        let mut m = asked();
+        m.apply_claude_session(Some(&idle_file(None, Some(900))));
+        assert_eq!(m.status(), Some(AgentStatus::NeedsYou));
+
+        // An older Claude Code does not say when it wrote the file.
+        let mut m = asked();
+        m.apply_claude_session(Some(&idle_file(None, None)));
+        assert_eq!(m.status(), Some(AgentStatus::NeedsYou));
+        assert_eq!(m.agent_message.as_deref(), Some(REVIEW));
+
+        // A hook's other statuses are its own to change.
+        let mut m = PaneMeta::default();
+        hook(&mut m, "prompt-submit", None, None, 1_000);
+        m.apply_claude_session(Some(&idle_file(None, Some(2_000))));
+        assert_eq!(m.status(), Some(AgentStatus::Working));
+    }
+
+    /// The poller reads the session files, then applies them: a notice can
+    /// come in between. A second notice does not change the status, so it
+    /// leaves `agent_since_ms` at the first; measured from that, a file
+    /// read before the second ended it, and a message meant for the next
+    /// prompt went into it.
+    #[test]
+    fn a_session_file_read_before_a_second_notice_leaves_that_notice_standing() {
+        use cmux_protocol::{AgentStatus, Asking};
+        let bash = "Claude needs your permission to use Bash";
+        let mut m = PaneMeta::default();
+        hook(&mut m, "notification", Some("elicitation_dialog"), Some(REVIEW), 1_000);
+        // The first notice is answered; the poller reads the file it leaves...
+        let read = idle_file(None, Some(2_000));
+        // ...and a second notice comes before the poller applies it.
+        hook(&mut m, "notification", Some("permission_prompt"), Some(bash), 3_000);
+        let asking = Asking { tool: "Bash".into(), summary: "cargo test".into() };
+        m.agent_asking = Some(asking.clone());
+        m.apply_claude_session(Some(&read));
+        assert_eq!(m.status(), Some(AgentStatus::NeedsYou));
+        assert_eq!(m.agent_message.as_deref(), Some(bash));
+        assert_eq!(m.agent_asking, Some(asking));
+        // A file written after the second ends it.
+        assert!(m.apply_claude_session(Some(&idle_file(None, Some(4_000)))));
+        assert_eq!(m.status(), Some(AgentStatus::Idle));
+        assert_eq!((m.agent_message, m.agent_asking), (None, None));
     }
 
     #[test]
@@ -1604,11 +1966,163 @@ mod tests {
         assert_eq!(seen.harness(), Some(Harness::Codex));
     }
 
+    /// Claude exiting forgets its session, and everything that made the
+    /// pane its agent — only an exit, and only from the session the pane
+    /// has: a newer one's hook may have come first.
+    #[test]
+    fn an_ended_session_is_forgotten_only_if_claude_exited_from_the_panes() {
+        let agent = || PaneMeta {
+            agent_session: Some("claude-fg:s2".into()),
+            agent_config_dir: Some("/home/me/.claude-miro".into()),
+            agent_role: Some("reviewer".into()),
+            agent_settings: Some("/data/prompts/reviewer-1.settings.json".into()),
+            agent_status: Some(cmux_protocol::AgentStatus::Idle),
+            ..Default::default()
+        };
+        let mut m = agent();
+        assert!(m.end_session("claude-fg:s2", Some("prompt_input_exit")));
+        assert!(!m.is_agent());
+        assert_eq!(m.status(), None);
+        assert_eq!((m.agent_session, m.agent_config_dir, m.agent_role, m.agent_settings), (None, None, None, None));
+
+        // Going on in another session, or an older `mira` that does not
+        // say why: the record stays, role and all.
+        for reason in [Some("clear"), Some("resume"), None] {
+            let mut m = agent();
+            assert!(!m.end_session("claude-fg:s2", reason), "{reason:?}");
+            assert_eq!(m.agent_session.as_deref(), Some("claude-fg:s2"), "{reason:?}");
+            assert_eq!(m.agent_role.as_deref(), Some("reviewer"), "{reason:?}");
+        }
+
+        let mut m = agent();
+        assert!(!m.end_session("claude-fg:s1", Some("prompt_input_exit")), "an older session's end");
+        assert_eq!(m.agent_session.as_deref(), Some("claude-fg:s2"));
+        assert_eq!(m.agent_role.as_deref(), Some("reviewer"));
+
+        let mut shell = PaneMeta { cwd: Some("/tmp".into()), ..Default::default() };
+        assert!(!shell.end_session("claude-fg:s2", Some("prompt_input_exit")));
+        assert_eq!(shell.cwd.as_deref(), Some("/tmp"));
+    }
+
+    /// A Claude Code session's exit is known to be reported once its
+    /// `SessionStart` came here; another hook naming a new session carries
+    /// no such news, and the mark goes with the session it came with.
+    #[test]
+    fn a_claude_session_is_marked_as_reporting_its_exit_by_its_start() {
+        let mut m = PaneMeta::default();
+        m.take_claude_session("claude-fg:s1".into(), false);
+        assert!(!m.agent_ends_reported, "first heard of mid-session");
+        m.take_claude_session("claude-fg:s1".into(), true);
+        assert!(m.agent_ends_reported);
+        m.take_claude_session("claude-fg:s1".into(), false);
+        assert!(m.agent_ends_reported, "the same session's other hooks keep it");
+        m.take_claude_session("claude-fg:s2".into(), false);
+        assert_eq!((m.agent_session.as_deref(), m.agent_ends_reported), (Some("claude-fg:s2"), false));
+        m.take_claude_session("claude-fg:s3".into(), true);
+        assert_eq!((m.agent_session.as_deref(), m.agent_ends_reported), (Some("claude-fg:s3"), true));
+        m.clear_agent();
+        assert!(!m.agent_ends_reported);
+    }
+
+    /// A remote pane's config directory is a path on the remote: this
+    /// computer never repairs hooks there.
+    #[test]
+    fn only_a_local_panes_config_dir_is_repaired_here() {
+        let dir = std::env::temp_dir().join(".claude-miro").to_string_lossy().into_owned();
+        let local = PaneMeta { agent_config_dir: Some(dir.clone()), ..Default::default() };
+        assert_eq!(local.local_config_dir(), Some(dir.as_str()));
+        let remote = PaneMeta { remote_host: Some("devbox".into()), ..local.clone() };
+        assert_eq!(remote.local_config_dir(), None);
+        assert_eq!(remote.agent_config_dir.as_deref(), Some(dir.as_str()), "still recorded");
+        assert_eq!(PaneMeta::default().local_config_dir(), None);
+    }
+
+    /// A Claude Code pane whose config directory was never recorded, only
+    /// its transcript, so its resume would look for it in `~/.claude`.
+    fn claude_pane_with(transcript: std::path::PathBuf) -> PaneMeta {
+        PaneMeta {
+            agent_session: Some("claude-fg:s1".into()),
+            agent_transcript: Some(transcript),
+            ..Default::default()
+        }
+    }
+
+    /// A session file from before the config directory was kept: its
+    /// transcript, which need not exist, says where the conversation is.
+    #[test]
+    fn a_claude_pane_with_no_config_dir_takes_its_transcripts() {
+        let default = std::env::temp_dir().join(".claude");
+        let miro = std::env::temp_dir().join(".claude-miro");
+        let mut m = claude_pane_with(miro.join("projects/w/s1.jsonl"));
+        m.fill_config_dir_from_transcript(Some(&default));
+        assert_eq!(m.agent_config_dir.as_deref(), miro.to_str());
+        // So its hooks are repaired at launch too.
+        assert_eq!(m.local_config_dir(), miro.to_str());
+    }
+
+    /// `~/.claude` is named by setting nothing: `CLAUDE_CONFIG_DIR` set to
+    /// it would read `.claude.json` from inside it.
+    #[test]
+    fn a_transcript_under_the_default_dir_names_no_config_dir() {
+        let default = std::env::temp_dir().join(".claude");
+        let mut m = claude_pane_with(default.join("projects/w/s1.jsonl"));
+        m.fill_config_dir_from_transcript(Some(&default));
+        assert_eq!(m.agent_config_dir, None);
+        // With no default known, there is nothing to tell it from.
+        let miro = std::env::temp_dir().join(".claude-miro");
+        let mut m = claude_pane_with(miro.join("projects/w/s1.jsonl"));
+        m.fill_config_dir_from_transcript(None);
+        assert_eq!(m.agent_config_dir, None);
+    }
+
+    /// A recorded directory is what the hooks said, and a remote pane's
+    /// transcript is a path on the other computer: neither is touched.
+    #[test]
+    fn a_recorded_or_remote_config_dir_is_left_alone() {
+        let default = std::env::temp_dir().join(".claude");
+        let miro = std::env::temp_dir().join(".claude-miro");
+        let work = std::env::temp_dir().join(".claude-work");
+        let mut recorded = claude_pane_with(miro.join("projects/w/s1.jsonl"));
+        recorded.agent_config_dir = work.to_str().map(String::from);
+        recorded.fill_config_dir_from_transcript(Some(&default));
+        assert_eq!(recorded.agent_config_dir.as_deref(), work.to_str());
+        let mut remote = claude_pane_with(miro.join("projects/w/s1.jsonl"));
+        remote.remote_host = Some("devbox".into());
+        remote.fill_config_dir_from_transcript(Some(&default));
+        assert_eq!(remote.agent_config_dir, None);
+    }
+
+    /// Only a transcript of the pane's own foreground session, where Claude
+    /// Code writes one, says where that session is kept.
+    #[test]
+    fn only_the_sessions_own_transcript_names_a_config_dir() {
+        let default = std::env::temp_dir().join(".claude");
+        let miro = std::env::temp_dir().join(".claude-miro");
+        let filled = |record: Option<&str>, transcript: &str| {
+            let mut m = claude_pane_with(miro.join(transcript));
+            m.agent_session = record.map(String::from);
+            m.fill_config_dir_from_transcript(Some(&default));
+            m.agent_config_dir
+        };
+        let own = Some("claude-fg:s1");
+        assert!(filled(own, "projects/w/s1.jsonl").is_some());
+        // Another session's, and two not where Claude Code writes one.
+        assert_eq!(filled(own, "projects/w/s2.jsonl"), None);
+        assert_eq!(filled(own, "s1.jsonl"), None);
+        assert_eq!(filled(own, "logs/w/s1.jsonl"), None);
+        // A daemon job, a record from before `claude-fg`, a Codex thread.
+        for record in ["claude-bg:s1", "claude:s1", "codex:s1"] {
+            assert_eq!(filled(Some(record), "projects/w/s1.jsonl"), None);
+        }
+        assert_eq!(filled(None, "projects/w/s1.jsonl"), None);
+    }
+
     #[test]
     fn another_harness_replaces_the_claude_session() {
         use cmux_protocol::Harness;
         let mut m = PaneMeta {
             agent_session: Some("claude-fg:s1".into()),
+            agent_config_dir: Some("/home/me/.claude-miro".into()),
             agent_role: Some("reviewer".into()),
             agent_model: Some("opus".into()),
             agent_effort: Some("high".into()),
@@ -1619,6 +2133,7 @@ mod tests {
         assert_eq!(m.harness(), Some(Harness::OpenCode));
         // Nothing of the Claude agent is left to resume or show.
         assert_eq!(m.agent_session, None);
+        assert_eq!(m.agent_config_dir, None);
         assert_eq!(m.agent_role, None);
         assert_eq!(m.agent_model, None);
         assert_eq!(m.agent_effort, None);
@@ -2137,12 +2652,84 @@ mod tests {
         assert!(local.observe_shell_cwd("/repo".into()));
         assert!(!local.observe_shell_cwd("/repo".into()), "unchanged");
         assert_eq!((local.cwd.as_deref(), local.cwd_from_shell, local.remote_cwd), (Some("/repo"), true, None));
+        // Already there, by the poller's read: latching it is still a change
+        // to what is saved, once.
+        let mut polled = PaneMeta { cwd: Some("/repo".into()), ..Default::default() };
+        assert!(polled.observe_shell_cwd("/repo".into()), "latched");
+        assert!(polled.cwd_from_shell);
+        assert!(!polled.observe_shell_cwd("/repo".into()), "unchanged");
 
         let mut remote = PaneMeta { cwd: Some("/Users/me".into()), remote_host: Some("box".into()), ..Default::default() };
         assert!(!remote.observe_shell_cwd("/srv/app".into()), "nothing saved changed");
         assert_eq!(remote.cwd.as_deref(), Some("/Users/me"));
         assert!(!remote.cwd_from_shell, "the poller still reads this computer's");
         assert_eq!(remote.remote_cwd.as_deref(), Some("/srv/app"));
+    }
+
+    /// The directory a Claude Code hook reports is an agent pane's own: it
+    /// corrects a wrong one saved before, and the poller leaves it alone
+    /// while the agent is there. The claim is the agent's, not the shell's:
+    /// it goes with the agent, and a shell's own OSC 7 latch stays. On a
+    /// remote it is a path over there. One empty or relative says nothing.
+    #[test]
+    fn the_directory_claude_reports_is_its_panes() {
+        let work = std::env::temp_dir().join("work").to_string_lossy().into_owned();
+        let home = std::env::temp_dir().join("home").to_string_lossy().into_owned();
+        let mut agent = PaneMeta { cwd: Some(r"C:\WINDOWS".into()), ..Default::default() };
+        for nothing in ["", "work", "./work"] {
+            assert!(!agent.observe_agent_cwd(nothing), "{nothing:?}");
+        }
+        assert_eq!((agent.cwd.as_deref(), agent.cwd_reported()), (Some(r"C:\WINDOWS"), false));
+        assert!(agent.observe_agent_cwd(&work));
+        assert_eq!((agent.cwd.as_deref(), agent.cwd_from_agent, agent.cwd_from_shell), (Some(work.as_str()), true, false));
+        assert!(!agent.observe_agent_cwd(&work), "unchanged");
+        assert!(!agent.observe_cwd(Some(r"C:\WINDOWS".into()), true, None), "the poller leaves it alone");
+        // The agent gone (/exit), a shell that reports nothing is followed
+        // again: where it `cd`s, the OS says.
+        agent.clear_agent();
+        assert!(agent.observe_cwd(Some(home.clone()), true, None));
+        assert_eq!(agent.cwd.as_deref(), Some(home.as_str()));
+
+        // A shell that reports its own keeps its latch through an agent.
+        let mut reporting = PaneMeta::default();
+        reporting.observe_shell_cwd(home.clone());
+        assert!(reporting.observe_agent_cwd(&work));
+        reporting.clear_agent();
+        assert!(!reporting.observe_cwd(Some(r"C:\WINDOWS".into()), true, None));
+        assert!(reporting.cwd_from_shell);
+
+        let local = std::env::temp_dir().to_string_lossy().into_owned();
+        let mut remote = PaneMeta { cwd: Some(local.clone()), remote_host: Some("box".into()), ..Default::default() };
+        assert!(!remote.observe_agent_cwd("/srv/app"), "nothing saved changed");
+        assert_eq!((remote.cwd.as_deref(), remote.remote_cwd.as_deref()), (Some(local.as_str()), Some("/srv/app")));
+        assert!(!remote.observe_agent_cwd("srv/other"));
+        assert_eq!(remote.remote_cwd.as_deref(), Some("/srv/app"));
+    }
+
+    /// A directory Claude reports on a remote reaches a shell there: a
+    /// split of its pane starts in it (`split_remote`, then the split's
+    /// `remote_dir`, then `ssh::shell_in`). It is the agent's to report,
+    /// so whatever it holds is one quoted word to `cd`, nothing expanded.
+    /// One that is not absolute there — `-` for `$OLDPWD`, `~` for the
+    /// home — never gets that far.
+    #[test]
+    fn a_directory_claude_reports_on_a_remote_reaches_its_shell_quoted() {
+        let mut agent = PaneMeta {
+            remote_host: Some("box".into()),
+            remote_command: Some("claude".into()),
+            remote_dir: Some("~/work".into()),
+            ..Default::default()
+        };
+        agent.observe_agent_cwd("/srv/it's $(touch x)");
+        let (host, dir) = agent.split_remote().unwrap();
+        assert_eq!((host.as_str(), dir.as_deref()), ("box", Some("/srv/it's $(touch x)")));
+        let start = crate::ssh::shell_in(&dir.unwrap());
+        assert!(start.ends_with(r#"; cd '/srv/it'\''s $(touch x)'; exec "$SHELL" -l"#), "{start}");
+
+        for not_absolute in ["-", "-rf", "~", "~/other"] {
+            agent.observe_agent_cwd(not_absolute);
+            assert_eq!(agent.split_remote().unwrap().1.as_deref(), Some("/srv/it's $(touch x)"), "{not_absolute}");
+        }
     }
 
     #[test]

@@ -2279,8 +2279,8 @@ fn now_ms() -> u64 {
 }
 
 /// Polls `pane`'s agent until it has worked and stopped since `started`,
-/// then exits with what happened: 0 idle, 2 needs a person, 3 exited, 124
-/// timed out.
+/// then exits with what happened: 0 idle, 2 needs a person, 3 exited, 4
+/// waiting on shells it left running in the background, 124 timed out.
 /// Waits for a message `agent send` queued for `name` (`pane`), sent at
 /// `sent_ms`, to be worked on, as long as `timeout` seconds in all. Typed,
 /// its turn is the one it starts, not one the person's own prompt starts
@@ -2310,7 +2310,10 @@ fn wait_queued(name: &str, pane: &str, id: u64, sent_ms: u64, timeout: u64) -> R
                 sent_ms,
             );
             let (code, what) = match end {
-                Some(cmux_core::handoff::WaitEnd::Idle) => (0, "finished".to_string()),
+                // Ended by the message's turn, never by a status of shells.
+                Some(cmux_core::handoff::WaitEnd::Idle | cmux_core::handoff::WaitEnd::Background) => {
+                    (0, "finished".to_string())
+                }
                 Some(cmux_core::handoff::WaitEnd::NeedsYou) => (2, "is waiting on a person".to_string()),
                 Some(cmux_core::handoff::WaitEnd::Exited) => (3, "stopped: Codex exited before it finished the message".to_string()),
                 None if std::time::Instant::now() >= deadline => {
@@ -2361,9 +2364,17 @@ fn agent_wait(name: &str, pane: &str, started: u64, timeout: u64) -> Result<(), 
         let since = me.and_then(|a| a["sinceMs"].as_u64());
         if let Some(end) = wait.observe(me.is_some(), status, since) {
             let (code, what) = match end {
-                WaitEnd::Idle => (0, "finished"),
-                WaitEnd::NeedsYou => (2, "is waiting on a person"),
-                WaitEnd::Exited => (3, "exited"),
+                WaitEnd::Idle => (0, "finished".to_string()),
+                WaitEnd::NeedsYou => (2, "is waiting on a person".to_string()),
+                WaitEnd::Exited => (3, "exited".to_string()),
+                // Its turn is over but a shell is not: said, rather than
+                // waited out, because a shell whose end is never written
+                // would hold the wait until its timeout.
+                WaitEnd::Background => (
+                    4,
+                    me.and_then(|a| waiting_on(&a["background"]))
+                        .map_or_else(|| "is waiting on a background shell".to_string(), |w| format!("is {w}")),
+                ),
             };
             eprintln!("{name} {what}");
             std::process::exit(code);
@@ -2569,10 +2580,11 @@ fn render_agents(agents: &[serde_json::Value]) {
             Some("working") => "working",
             Some("needsYou") => "needs-you",
             Some("idle") => "idle",
+            Some("background") => "background",
             _ => "-",
         };
         let mut line = format!(
-            "{}  {:<9}  {:<11}  {:<12}  {}",
+            "{}  {:<10}  {:<11}  {:<12}  {}",
             a["paneId"].as_str().unwrap_or(""),
             status,
             a["harness"].as_str().unwrap_or("claude"),
@@ -3495,6 +3507,11 @@ fn claude_hook(event: &str) -> Result<(), String> {
     let tty = own_tty();
     let pane = own_pane();
     let job = own_job();
+    // A session that ends with Claude going on in another (`/clear`,
+    // `/resume`) is no news to the pane: only an exit is reported. The app
+    // decides again from the reason; this keeps an older app, which would
+    // record the ended session, from hearing of the rest.
+    let goes_on = event == "session-end" && !cmux_core::agents::session_end_exits(payload["reason"].as_str());
 
     if event == "session-start" {
         // Which account the session runs on, for its status line: a file
@@ -3509,7 +3526,7 @@ fn claude_hook(event: &str) -> Result<(), String> {
         );
     }
 
-    if let Some(session_id) = payload["session_id"].as_str() {
+    if let Some(session_id) = payload["session_id"].as_str().filter(|_| !goes_on) {
         let _ = send_request(Request::AgentSession {
             pane_id: pane.clone(),
             tty: tty.clone(),
@@ -3524,8 +3541,13 @@ fn claude_hook(event: &str) -> Result<(), String> {
             model: None,
             context_tokens: None,
             context_window: None,
+            // Claude Code's own, which a hook inherits as it does
+            // CLAUDE_JOB_DIR: a wrapper may have set it.
+            config_dir: std::env::var("CLAUDE_CONFIG_DIR").ok().filter(|d| !d.is_empty()),
+            reason: payload["reason"].as_str().map(String::from),
             input_messages: Vec::new(),
             turn_id: None,
+            cwd: cmux_core::agents::claude_launch_cwd(event, payload["source"].as_str(), payload["cwd"].as_str()),
         });
     }
 
@@ -3604,8 +3626,12 @@ fn agent_hook(harness: cmux_protocol::Harness, event: &str, session_id: Option<S
         model,
         context_tokens,
         context_window,
+        // Claude Code's alone.
+        config_dir: None,
+        reason: None,
         input_messages,
         turn_id,
+        cwd: None,
     });
     let body = match event {
         "stop" => "finished responding",

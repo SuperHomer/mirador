@@ -36,7 +36,6 @@ import {
   readScreenText,
   saveAllScrollbacks,
 } from "./terminal/registry";
-import { quotePath } from "./terminal/pasteImage";
 import { FindBar } from "./terminal/FindBar";
 import { renderedMarkdown } from "./markdown/MarkdownPane";
 import { renderedFileTree } from "./filetree/FileTreePane";
@@ -145,10 +144,9 @@ export default function App() {
         ?.closest<HTMLElement>("[data-pane]")?.dataset.pane;
       if (!pane) return;
       // Rust answers what to type: the paths themselves in a local pane,
-      // the copies it sent there in an SSH pane.
-      const paths = e.payload.paths;
-      void sendFiles(pane, paths)
-        .then((typed) => getTerminal(pane)?.paste(typed.map(quotePath).join(" ") + " "))
+      // the copies it sent there in an SSH pane, quoted for its shell.
+      void sendFiles(pane, e.payload.paths)
+        .then((text) => getTerminal(pane)?.paste(text))
         .catch((err) => reportFailure("Drop files", err));
     });
     // `mira send-file`: typed by the terminal, as a drop is, so xterm

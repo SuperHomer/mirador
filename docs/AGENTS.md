@@ -44,7 +44,11 @@ This installs two skills in `~/.claude/skills/` — `/mira-diff` for you and
   Claude's message (needs-permission, idle, …)
 - **Stop** → "finished responding" notification when a turn completes;
   **StopFailure** → "stopped on an error" when an API error ends it
-- **SessionStart** → records the Claude session id on the pane
+- **SessionStart** → records the Claude session id on the pane;
+  **SessionEnd** → Claude exited, so a restart does not bring that session
+  back (not on `/clear` or `/resume`, where it goes on in another, nor
+  for an end Claude reports as `other`, such as its console window
+  being closed)
 - **UserPromptSubmit**, **PostToolUse**, **PostToolUseFailure** → the
   agent wall's status: working, or back to work after a permission prompt.
   The tool hooks fire on every tool call; the app answers them without a
@@ -111,9 +115,14 @@ hosts, so trusting it put every tab's session on the same pane.
 **Session resume**: because session ids are recorded per pane, restarting
 Mirador brings each agent pane back as the shell it was, with `claude
 --resume <id>` (or `claude attach <job>`) typed in for you — no keypress,
-and `/exit` leaves you at a prompt. A session you exited before quitting is
-forgotten, so it does not come back. On Windows, which cannot yet see Claude
-exit, the pane waits for a keypress instead.
+and `/exit` leaves you at a prompt, on every platform. A session you exited
+before quitting is forgotten, so it does not come back: its `SessionEnd`
+hook says so. A Claude Code started with `CLAUDE_CONFIG_DIR` resumes with
+it set again, for that command only. On Windows, which cannot see a Codex,
+Pi or OpenCode exit, their panes wait for a keypress instead — and so does
+a Claude Code session that started before Mirador heard its `SessionEnd`
+(saved by an older version), which may have ended unseen; once resumed,
+it starts under the hook and comes back by itself after that.
 
 **Codex, Pi, OpenCode and Antigravity.** Setup also wires each of these that is
 installed — its directory exists; none is created — so a turn's end
@@ -538,13 +547,17 @@ OpenCode's TUI has no flag for a model or a prompt: an OpenCode role runs
 named after it, the default, whose prompt is `{file:<the prompt file>}`.
 It takes no effort, and is not done on Windows yet.
 Antigravity (`agy`) gets `--model` (a name `agy models` lists) and
-`--effort`. It has no flag for a prompt: an Antigravity role starts as
-`MIRA_AGY_PROMPT=<the prompt file> agy`, and the `SessionStart` hook
-`mira hooks setup` puts in agy (section 2) gives agy that file as a system
-message, which it keeps in the conversation — after a `/clear` too, the
-process keeping the variable. So an Antigravity role is refused until
-that hook is set up, and is not done on Windows yet, where the shell does
-not read `NAME=value agy`.
+`--effort`. It has no flag for a prompt: an Antigravity role starts with
+`MIRA_AGY_PROMPT` naming the prompt file, set for that one command in the
+pane's shell's own form (`MIRA_AGY_PROMPT=<file> agy` in a POSIX shell;
+in PowerShell a `$env:` set and put back after, in a `try`/`finally`),
+and the `SessionStart` hook `mira hooks setup` puts in agy (section 2)
+gives agy that file as a system message, which it keeps in the
+conversation — after a `/clear` too, the process keeping the variable. So
+an Antigravity role is refused until that hook is set up; and one with a
+prompt is refused in cmd, which has no way to set a variable for one
+command and put its own back (a resume from a save, which drops the
+variable, still goes ahead there).
 Without a role, `--harness codex`, `pi`, `opencode` or `agy` starts that agent
 plain instead of plain Claude Code (no other harness can be started that
 way, and `--harness` with `--role` is refused: a role names its own).
@@ -624,8 +637,9 @@ leaves replies out, and a closing line with the session and its
 subagents together.
 
 For Claude Code, `agent list` reads what the hooks reported: `working`, `needs-you` (with the
-message, e.g. the tool awaiting permission), `idle`, or `-` before the first
-hook. `--json` adds the cwd, branch and when the status last changed,
+message, e.g. the tool awaiting permission), `idle`, `background` (its
+turn ended with shells it started in the background still running, named
+after it), or `-` before the first hook. `--json` adds the cwd, branch and when the status last changed,
 and for a Claude Code agent here the account it runs on: `account`, its
 usage row's label, and `claudeConfigDir`, null on the default account.
 
@@ -886,7 +900,7 @@ team's page and Import… beside Teams, through the system's file dialogs.
 ```bash
 mira agent send <name|pane> <message…> [--force] [--now] [--title <t>] [--wait [--timeout N]]
 mira agent send-queued <name|pane>            # type its queued messages now
-mira agent wait <name|pane> [--timeout N]     # 0 idle, 2 needs you, 3 exited, 124 timeout
+mira agent wait <name|pane> [--timeout N]     # 0 idle, 2 needs you, 3 exited, 4 waiting on background shells, 124 timeout
 mira agent clear [name | --pane <id>] [--force]  # a new conversation; this pane's agent by default
 ```
 
@@ -1039,7 +1053,11 @@ after it started, or after it saw the agent working — so a wait begun
 right after a `send` does not end on the idle from before the message. It
 reads status from the hooks `mira hooks setup` wires (Claude Code's,
 Codex's notify, Pi's extension, OpenCode's plugin, agy's hooks); an agent
-without them only ends a wait by exiting.
+without them only ends a wait by exiting. An agent whose turn ended with
+shells still running in the background ends it with exit 4, naming them
+(`dev is waiting on 1 background shell: Run the tests`), rather than
+waiting for them: a shell whose end is never written would hold the wait
+until its timeout. Another `wait` waits for its next change.
 
 `clear` finds the agent as `send` does and types its harness's
 new-conversation command as plain keystrokes — `/clear` for Claude Code,
@@ -1071,7 +1089,8 @@ tab `<team>/<name>` or its pane id — or `you`), the agent it went to (its
 team member name, else its session's, else its role's, else its
 harness's: `claude`, `codex`), and
 its tab and team. It logs a Claude Code agent's turn ending when its
-status changes: working or needs-you to idle is done, anything to
+status changes: working or needs-you to idle (or to background, its
+shells still running) is done, anything to
 needs-you is needs-you, needs-you back to working is a resume — that
 status from its hooks or else its session file. A Codex agent has no
 status, but writes each turn's end to its rollout (see *The trail*
@@ -1321,7 +1340,9 @@ no network, and never a credential — only the shape of the login.
   minutes, in the background, and only where agy is installed (on the
   login shell's PATH or in `~/.local/bin`) and `~/.gemini/antigravity-cli`
   exists. Nothing on its stdin, killed after 5 s: an agy not signed in
-  waits for a code. Until it has answered, or when it fails, there is no
+  waits for a code. Its updater is off for that run
+  (`AGY_CLI_DISABLE_AUTO_UPDATE=true`): on Windows it opens a console
+  window. Until it has answered, or when it fails, there is no
   Antigravity row. Each bucket is a window (`weekly`), used by the share
   not left, "as of" when agy answered. agy counts no tokens Mirador can
   read, so its last 5 hours and 7 days show 0.

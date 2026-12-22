@@ -34,12 +34,13 @@ pub fn team_order(agents: &[&AgentInfo], team: Option<&TeamRun>) -> Vec<String> 
 }
 
 /// `order` (pane ids in team order) by how much each agent wants you:
-/// needs you, working, idle, then no known status; ties keep team order.
+/// needs you, working, idle (or waiting on background shells), then no
+/// known status; ties keep team order.
 pub fn urgency(agents: &[&AgentInfo], order: &[String]) -> Vec<String> {
     let rank = |pane: &str| match agents.iter().find(|a| a.pane_id == pane).and_then(|a| a.status) {
         Some(AgentStatus::NeedsYou) => 0,
         Some(AgentStatus::Working) => 1,
-        Some(AgentStatus::Idle) => 2,
+        Some(AgentStatus::Idle | AgentStatus::Background) => 2,
         None => 3,
     };
     let mut by_urgency = order.to_vec();

@@ -116,18 +116,6 @@ pub fn save(dir: &Path, bytes: &[u8], now: SystemTime) -> Result<PathBuf, String
     }
 }
 
-/// `path` quoted to be typed into a pane as one word, as the frontend's
-/// `quotePath` quotes a dropped file's: POSIX single quotes, each `'`
-/// closed and escaped; on Windows, double quotes, which only keep a path
-/// with spaces together (a name cannot hold `"`).
-pub fn quote_path(path: &str) -> String {
-    if cfg!(windows) {
-        format!("\"{path}\"")
-    } else {
-        format!("'{}'", path.replace('\'', "'\\''"))
-    }
-}
-
 /// Deletes the pastes in `dir` older than `max_age`, and answers how many
 /// went. Anything else there is left alone, and no `dir` is no pastes.
 pub fn prune(dir: &Path, max_age: Duration, now: SystemTime) -> usize {
@@ -344,12 +332,5 @@ mod tests {
         assert!(check_size("notes.txt", MAX_BYTES as u64).is_ok());
         let err = check_size("big.bin", MAX_BYTES as u64 + 1).unwrap_err();
         assert!(err.starts_with("big.bin is 21 MB"), "{err}");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_path_is_quoted_as_one_word() {
-        assert_eq!(quote_path("/tmp/a b.png"), "'/tmp/a b.png'");
-        assert_eq!(quote_path("/tmp/it's.png"), "'/tmp/it'\\''s.png'");
     }
 }

@@ -581,6 +581,16 @@ fn problem_of(role: &AgentRole, ways: &[AgentWay]) -> Option<String> {
             ));
         }
     }
+    // The model goes on the launch line, and Windows PowerShell 5.1 passes
+    // a native program an embedded `"` unescaped, and lets a trailing `\`
+    // escape the quote it adds: a repository's role could hand the agent
+    // flags of its own. Refused everywhere, so a role means the same on
+    // every platform.
+    if let Some(model) = role.model.as_ref().filter(|m| m.contains(['"', '\\'])) {
+        return Some(format!(
+            "model `{model}` holds a `\"` or `\\`, which a shell on Windows would not pass as one word"
+        ));
+    }
     // Its model goes in its config (`agents::opencode_config`), which names
     // one only with its provider.
     if let Some(model) = role.model.as_ref().filter(|m| role.harness == Harness::OpenCode && !m.contains('/')) {
@@ -591,10 +601,9 @@ fn problem_of(role: &AgentRole, ways: &[AgentWay]) -> Option<String> {
     if role.harness == Harness::OpenCode && cfg!(windows) {
         return Some("an OpenCode role is not done on Windows yet".into());
     }
-    // Its prompt too (`MIRA_AGY_PROMPT=<file> agy`).
-    if role.harness == Harness::Antigravity && cfg!(windows) {
-        return Some("an Antigravity role is not done on Windows yet".into());
-    }
+    // An Antigravity role's prompt goes through the environment too, but
+    // set by the shell's own form (`agents::with_launch_env`), PowerShell's
+    // included; a shell with none (cmd) is refused at the start.
     if role.profile.is_some() && role.harness != Harness::Codex {
         return Some(format!("`profile` is Codex's: a {} role has none", role.harness.label()));
     }
@@ -1194,11 +1203,7 @@ mod tests {
             problem(AgentRole { effort: Some("ultra".into()), ..agy.clone() }).as_deref(),
             Some("effort `ultra` is not one Antigravity takes: low, medium, high, xhigh, max")
         );
-        if cfg!(windows) {
-            assert_eq!(problem(ok).as_deref(), Some("an Antigravity role is not done on Windows yet"));
-            // Refused there before the rest is looked at.
-            return;
-        }
+        // On Windows too: PowerShell sets its prompt's variable.
         assert_eq!(problem(ok), None);
         assert_eq!(
             problem(AgentRole { profile: Some("fast".into()), ..agy.clone() }).as_deref(),
@@ -1207,6 +1212,25 @@ mod tests {
         let limited = AgentRole { tools: Some(ToolRules::default()), ..agy.clone() };
         assert!(problem(limited).is_some_and(|p| p.starts_with("a Antigravity role cannot limit")));
         assert!(problem(AgentRole { mira: Some(false), ..agy }).is_some());
+    }
+
+    /// A model with a `"` or a `\` could become more than one argument on
+    /// Windows, so it is refused for every harness; real names pass.
+    #[test]
+    fn a_model_with_a_quote_or_a_backslash_is_refused() {
+        let role = |harness, model: &str| AgentRole {
+            name: "dev".into(),
+            harness,
+            model: Some(model.into()),
+            ..Default::default()
+        };
+        let problem = |r: AgentRole| problem_of(&r, &[]);
+        for harness in [Harness::Claude, Harness::Codex, Harness::Pi] {
+            assert!(problem(role(harness, r#"x" --some-flag "y"#)).is_some_and(|p| p.contains("holds a `\"`")));
+            assert!(problem(role(harness, r"x\")).is_some_and(|p| p.contains("holds a `\"`")));
+        }
+        assert_eq!(problem(role(Harness::Claude, "claude-opus-5-5")), None);
+        assert_eq!(problem(role(Harness::Pi, "provider/model:tag")), None);
     }
 
     /// Only Claude Code is given Mirador's `mira` rules, so only its role

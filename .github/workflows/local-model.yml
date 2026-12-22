@@ -189,6 +189,8 @@ jobs:
           name: local-model-sandboxes
           path: local-model-failed
           if-no-files-found: ignore
+          # The session stores are dot-directories (home/.codex, home/.claude).
+          include-hidden-files: true
 
   # The daily run against the latest Codex and Claude Code failed: say so
   # where someone will see it, once, and add each later failure to it.

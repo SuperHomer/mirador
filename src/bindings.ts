@@ -294,7 +294,9 @@ export interface MarkdownPaneInfo {
   path: string;
 }
 
-export type AgentStatus = "working" | "needsYou" | "idle";
+/** `background`: its turn ended with shells it started in the background
+ *  still running. */
+export type AgentStatus = "working" | "needsYou" | "idle" | "background";
 
 /** A tool call an agent asks permission for, summed up as in its trail. */
 export interface Asking {
@@ -832,6 +834,7 @@ export interface UiColors {
   statusWorking: string;
   statusNeedsYou: string;
   statusIdle: string;
+  statusBackground: string;
   danger: string;
   warn: string;
   merged: string;
@@ -1063,15 +1066,19 @@ export const whatsNew = (version: string, since: string | null) =>
 export const releaseImage = (url: string) =>
   invoke<ArrayBuffer>("release_image", { url });
 /**
- * Saves a pasted image for `paneId` and answers the path to type: on the
- * pane's remote for an SSH pane. The bytes go raw, not as a JSON array of
- * numbers; a raw body carries nothing else, so the pane goes in a header.
+ * Saves a pasted image for `paneId` and answers the text to type: its
+ * path, on the pane's remote for an SSH pane, quoted for the pane's shell.
+ * The bytes go raw, not as a JSON array of numbers; a raw body carries
+ * nothing else, so the pane goes in a header.
  */
 export const pasteImage = (paneId: string, bytes: ArrayBuffer) =>
   invoke<string>("paste_image", bytes, { headers: { "mirador-pane": paneId } });
-/** The paths to type for files dropped on `paneId`: theirs, or on an SSH pane, the copies sent to its remote. */
+/**
+ * The text to type for files dropped on `paneId`: their paths, or on an
+ * SSH pane the copies sent to its remote, quoted for the pane's shell.
+ */
 export const sendFiles = (paneId: string, paths: string[]) =>
-  invoke<string[]>("send_files", { paneId, paths });
+  invoke<string>("send_files", { paneId, paths });
 /** Omit `version` for the running build; pass one to preview an update's. */
 export const openWhatsNew = (
   version: string | null = null,
@@ -1519,6 +1526,8 @@ export interface StartWhere {
  *  saved computer is it. */
 export interface StartPlaces {
   here: string | null;
+  /** The person's `defaultCwd` folder, offered first here, when it is not `here`. */
+  defaultDir: string | null;
   computers: StartWhere[];
   paneRemote: StartWhere | null;
   /** Why no remote can run this start: the places are listed, not picked. */
@@ -1727,8 +1736,21 @@ export const browserHistory = (
 ) => invoke<void>("browser_history", { paneId, action });
 export const storeScrollback = (paneId: string, data: string) =>
   invoke<void>("store_scrollback", { paneId, data });
+/** A pane's scrollback from the previous session (`SavedScrollback`). */
+export interface SavedScrollback {
+  /** What the terminal is fed, the size record taken off. */
+  data: string;
+  /** The size it was saved at; null when the save does not say, or says
+   *  one no pane could have had. */
+  size: SavedSize | null;
+}
+/** The size a scrollback was saved at: the terminal's. */
+export interface SavedSize {
+  cols: number;
+  rows: number;
+}
 export const loadScrollback = (paneId: string) =>
-  invoke<string | null>("load_scrollback", { paneId });
+  invoke<SavedScrollback | null>("load_scrollback", { paneId });
 export const writePty = (paneId: string, data: string) =>
   invoke<void>("write_pty", { paneId, data });
 export const resizePty = (paneId: string, cols: number, rows: number) =>

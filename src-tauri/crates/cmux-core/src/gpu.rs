@@ -120,8 +120,19 @@ fn apple() -> GpuReport {
 /// while it runs: ioreg writes tens of KB, near a pipe's buffer, and a
 /// pipe left unread would hold it up as surely as a hang.
 pub(crate) fn run(program: &str, args: &[&str], deadline: Duration) -> io::Result<String> {
+    run_with_env(program, args, &[], deadline)
+}
+
+/// [`run`], with `env` set for the program on top of the app's own.
+pub(crate) fn run_with_env(
+    program: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    deadline: Duration,
+) -> io::Result<String> {
     let mut child = command(program)
         .args(args)
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

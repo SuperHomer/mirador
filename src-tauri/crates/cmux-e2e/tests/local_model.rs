@@ -1120,11 +1120,15 @@ fn handoff_to_an_idle_codex_is_handed_to_it() {
 /// its own id, the message the second's prompt. The turn is long by what
 /// it has to read, filler that takes the model seconds, not by a tool
 /// call: given a `sleep`, the 0.8B model goes on calling `write_stdin` on
-/// sessions that do not exist, and the turn never ends.
+/// sessions that do not exist, and the turn never ends. The filler is long
+/// enough that Codex is still reading it when the message is sent, and
+/// short enough to end well inside REPLY on the macOS runner, which reads
+/// some 30 tokens a second at that size: three times as much took it
+/// about 300s (#391).
 #[test]
 fn handoff_to_a_working_codex_runs_as_its_own_turn() {
     let Some((sb, first, coder)) = codex_with_a_thread("lmcodexbusy") else { return };
-    let long_ask = format!("Reply with the word SLEPT. Notes, to ignore: {}", "lorem ipsum dolor ".repeat(3000));
+    let long_ask = format!("Reply with the word SLEPT. Notes, to ignore: {}", "lorem ipsum dolor ".repeat(1000));
     send_request(&sb, &first, &coder, &long_ask);
     let long = |t: &CodexTurn| t.prompts.iter().any(|p| p.contains("word SLEPT"));
     sb.wait_for("the long turn to start", REPLY, || codex_turns(&sb).iter().any(long).then_some(()));
@@ -1235,19 +1239,27 @@ fn handoff_to_an_idle_claude_code_goes_in() {
 /// send succeeds and the message runs. Sent as soon as the first send
 /// returns and Claude Code says it is at work: the 0.8B model, given no
 /// tools, ends a turn in seconds whatever it is asked, so the first
-/// message carries filler that takes it seconds to read.
+/// message carries filler that takes it seconds to read. Its answer is a
+/// single word, so that the read alone makes the turn long: counting to
+/// 300 instead outran REPLY on the macOS runner, which generates slowly
+/// (#391).
 #[test]
 fn handoff_to_a_working_claude_code_is_not_called_stuck() {
     let Some((sb, first, scout)) = claude_up_role("lmclaudebusy") else { return };
-    let long = format!("Count from 1 to 300, one number per line. Notes, to ignore: {}", "lorem ipsum dolor ".repeat(1500));
+    let long = format!("Reply with the word OMEGA. Notes, to ignore: {}", "lorem ipsum dolor ".repeat(1500));
     let (code, _, err) = sb.mira(Some(&first), &["agent", "send", &scout, &long]);
     assert_eq!(code, 0, "{err}");
     sb.wait_for("Claude Code at work", Duration::from_secs(10), || (agent(&sb, &scout)["status"] == "working").then_some(()));
     let (code, out, err) = sb.mira(Some(&first), &["agent", "send", &scout, "Reply with the word DELTA."]);
     let screen = sb.screen(&scout).unwrap_or_default();
     assert_eq!(code, 0, "{out}{err}\n{screen}");
+    let answered = claude_conversations(&sb).into_iter().any(|(_, turns)| {
+        let Some(at) = turns.iter().rposition(|t| t.user && t.text.contains("word OMEGA")) else { return false };
+        turns[at..].iter().any(|t| !t.user && !t.text.trim().is_empty())
+    });
+    assert!(!answered, "the first turn was over before the send, so this tests nothing\n{screen}");
     // The first turn ends first, under its own bound: on a slow runner it
     // alone can take most of REPLY.
-    wait_answer(&sb, "Claude Code's answer to the first", &scout, claude_conversations, "Count from 1 to 300");
+    wait_answer(&sb, "Claude Code's answer to the first", &scout, claude_conversations, "word OMEGA");
     wait_answer(&sb, "Claude Code's answer to the second", &scout, claude_conversations, "word DELTA");
 }

@@ -64,10 +64,15 @@ pub struct Config {
     /// the next launch. On unless set to `false`; read when a pane opens,
     /// so changing it applies to new panes.
     pub persist_sessions: Option<bool>,
-    /// Windows only: the ConPTY panes run under, "system" (the default:
-    /// Windows' own), "auto" (the first conpty.dll Windows finds, PATH
-    /// included, else the system's), or the absolute path of a folder
-    /// holding conpty.dll and OpenConsole.exe. See `pty::conpty`.
+    /// Windows only: let panes start in the Windows folder (`%SystemRoot%`)
+    /// or its System32. Off unless set to `true`: a pane saved there starts
+    /// in `defaultCwd` or the home folder, and the app leaves that folder
+    /// when it starts.
+    pub allow_system_folder: Option<bool>,
+    /// Windows only: the ConPTY panes run under, "auto" (the default: the
+    /// first conpty.dll Windows finds, PATH included, else the system's),
+    /// "system", or the absolute path of a folder holding conpty.dll and
+    /// OpenConsole.exe. See `pty::conpty`.
     pub conpty: Option<String>,
     /// How many agents a page of the wall's Grid layout holds: 4, 6 or 9.
     /// Anything else is 4.
@@ -248,6 +253,18 @@ pub fn persist_sessions() -> bool {
 /// on by default since.
 fn persist_sessions_in(cfg: &Config) -> bool {
     cfg.persist_sessions.unwrap_or(true)
+}
+
+/// The `allowSystemFolder` key: whether panes may start in Windows' own
+/// folder. Read when a pane starts and when the app starts.
+pub fn allow_system_folder() -> bool {
+    allow_system_folder_in(&load().0)
+}
+
+/// Off unless the user said `true`: a process started in `%SystemRoot%`
+/// loses the person's project, so running one there has to be asked for.
+fn allow_system_folder_in(cfg: &Config) -> bool {
+    cfg.allow_system_folder.unwrap_or(false)
 }
 
 /// Where a new tab's first pane starts, from the `defaultCwd` config key.
@@ -1081,6 +1098,15 @@ mod tests {
     }
 
     #[test]
+    fn the_system_folder_is_refused_unless_allowed() {
+        assert!(!allow_system_folder_in(&Config::default()));
+        let on: Config = serde_json::from_str(r#"{ "allowSystemFolder": true }"#).unwrap();
+        assert!(allow_system_folder_in(&on));
+        let off: Config = serde_json::from_str(r#"{ "allowSystemFolder": false }"#).unwrap();
+        assert!(!allow_system_folder_in(&off));
+    }
+
+    #[test]
     fn setting_agents_per_tab_changes_only_that_key() {
         let dir = std::env::temp_dir().join(format!("mirador-cfg-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1385,6 +1411,7 @@ mod tests {
                 ("statusWorking", "#1e66f5"),  // blue
                 ("statusNeedsYou", "#fe640b"), // peach
                 ("statusIdle", "#40a02b"),     // green
+                ("statusBackground", "#179299"), // teal
                 ("danger", "#d20f39"),         // red
                 ("warn", "#df8e1d"),           // yellow
                 ("merged", "#8839ef"),         // mauve
@@ -1418,6 +1445,7 @@ mod tests {
                 ("statusWorking", "#7aa2f7"),  // blue
                 ("statusNeedsYou", "#ff9e64"), // orange
                 ("statusIdle", "#9ece6a"),     // green
+                ("statusBackground", "#7dcfff"), // cyan
                 ("danger", "#f7768e"),         // red
                 ("warn", "#e0af68"),           // yellow
                 ("merged", "#bb9af7"),         // magenta
@@ -1453,6 +1481,7 @@ mod tests {
                 ("statusWorking", "#83a598"),  // bright_blue
                 ("statusNeedsYou", "#fe8019"), // bright_orange
                 ("statusIdle", "#b8bb26"),     // bright_green
+                ("statusBackground", "#8ec07c"), // bright_aqua
                 ("danger", "#fb4934"),         // bright_red
                 ("warn", "#fabd2f"),           // bright_yellow
                 ("merged", "#d3869b"),         // bright_purple
@@ -1487,6 +1516,7 @@ mod tests {
                 ("statusWorking", "#88c0d0"),  // nord8
                 ("statusNeedsYou", "#d08770"), // nord12
                 ("statusIdle", "#a3be8c"),     // nord14
+                ("statusBackground", "#88c0d0"), // nord8
                 ("danger", "#bf616a"),         // nord11
                 ("warn", "#ebcb8b"),           // nord13
                 ("merged", "#b48ead"),         // nord15
