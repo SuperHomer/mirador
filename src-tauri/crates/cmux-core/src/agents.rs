@@ -1326,17 +1326,10 @@ pub const AGY_PROMPT: &str = "MIRA_AGY_PROMPT";
 /// `id`: `--conversation <id>` after `agy`, its flags kept. A resume is
 /// built from the line without [`with_launch_env`]'s variable — the prompt
 /// was given at the conversation's start and stays in it, and given again
-/// it would be added again — but one put before it in the POSIX form is
-/// dropped all the same. None when `launch` does not start agy. `id` is
-/// checked by the caller.
+/// it would be added again. None when `launch` does not start agy. `id`
+/// is checked by the caller.
 pub(crate) fn agy_resume_line(id: &str, launch: &str) -> Option<String> {
-    let at = match launch.strip_prefix(AGY_PROMPT).filter(|rest| rest.starts_with('=')) {
-        // Mirador's own prompt file, under its data directory: no
-        // ` agy` in its path.
-        Some(_) => launch.find(" agy")? + 1,
-        None => 0,
-    };
-    crate::checkpoints::resume_line("agy", "--conversation", id, &launch[at..])
+    crate::checkpoints::resume_line("agy", "--conversation", id, launch)
 }
 
 /// The job id from a `CLAUDE_JOB_DIR` (`…/jobs/<job>`).
@@ -2028,10 +2021,7 @@ mod tests {
         let launch = with_launch_env(Some(&role), Harness::Claude, Some(&file), bare.clone(), posix).unwrap();
         let env = format!("{AGY_PROMPT}={} ", q(&file.to_string_lossy()));
         assert_eq!(launch, format!("{env}agy --model 'm'"));
-        // An older line with the variable on it in POSIX form still resumes.
-        let flags = ResumeFlags { launch: Some(&launch), ..Default::default() };
         let resume = format!("agy --conversation {id} --model 'm'");
-        assert_eq!(restore_command(&record, flags), Some(resume.clone()));
         // The restore's own: the resume on the bare line, the variable (in
         // any shell's form) only on the fresh start after a lost one.
         let ps = format!(
@@ -2042,14 +2032,17 @@ mod tests {
         assert_eq!(restore_pane(None, false, Some(&record), split, None, false, true).startup_input, Some(resume.clone()));
         let notice = "echo 'The previous Antigravity conversation was not found, starting a new one.'; ";
         assert_eq!(restore_pane(None, false, Some(&record), split, Some(notice), false, false).command, Some(format!("{notice}{ps}")));
-        assert_eq!(restore_pane(None, false, Some(&record), flags, None, false, true).startup_input, Some(resume.clone()));
         // Saved back as a command pane by Windows: derived again, not kept.
-        assert_eq!(restore_pane(Some(&resume), false, None, flags, None, false, false), Restored::default());
+        assert_eq!(restore_pane(Some(&resume), false, None, split, None, false, false), Restored::default());
         // A lost conversation starts fresh, which needs the prompt again.
-        let notice = "echo 'The previous Antigravity conversation was not found, starting a new one.'; ";
-        assert_eq!(restore_pane(None, false, Some(&record), flags, Some(notice), false, true).startup_input, Some(format!("{notice}{launch}")));
+        let posix = ResumeFlags { launch: Some(&bare), relaunch: Some(&launch), ..Default::default() };
+        assert_eq!(restore_pane(None, false, Some(&record), posix, Some(notice), false, true).startup_input, Some(format!("{notice}{launch}")));
+        // Where the shell cannot set it (no relaunch), on the bare line, as
+        // when the prompt file is gone.
+        let cmd = ResumeFlags { launch: Some(&bare), ..Default::default() };
+        assert_eq!(restore_pane(None, false, Some(&record), cmd, Some(notice), false, true).startup_input, Some(format!("{notice}{bare}")));
         // Not agy's line: nothing to resume with.
-        assert_eq!(agy_resume_line(id, &format!("{AGY_PROMPT}='x' claude")), None);
+        assert_eq!(agy_resume_line(id, "claude"), None);
         assert_eq!(agy_resume_line(id, "agyx"), None);
     }
 

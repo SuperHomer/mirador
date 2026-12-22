@@ -228,10 +228,6 @@ pub fn run() {
     let default_claude_dir = cmux_core::claude_integration::claude_dir();
     let claude_notice = cmux_core::agents::conversation_gone(cmux_protocol::Harness::Claude);
     let claude_notice = cmux_core::pty::shell::say_first(&claude_notice);
-    // Agent panes not started afresh after a lost conversation, which come
-    // back as shells (an Antigravity role's prompt that this shell cannot
-    // give it).
-    let mut not_restarted: Vec<String> = Vec::new();
     for (id, m) in meta.iter_mut() {
         let role = m.agent_role.as_deref().and_then(|name| {
             catalogs
@@ -299,9 +295,10 @@ pub fn run() {
         });
         // A resume goes on that line, without an Antigravity role's prompt,
         // which its conversation holds already; a fresh start after a lost
-        // conversation needs it, in the variable as the shell sets one. Err
-        // where the shell cannot (cmd): that pane is not started fresh.
-        let relaunch = launch.clone().map(|line| {
+        // conversation needs it, in the variable as the shell sets one.
+        // Where the shell cannot (cmd), it starts on the bare line, as it
+        // does when its prompt file is gone.
+        let relaunch = launch.clone().and_then(|line| {
             cmux_core::agents::with_launch_env(
                 role.as_ref(),
                 resumes,
@@ -309,6 +306,7 @@ pub fn run() {
                 line,
                 cmux_core::pty::shell::env_for,
             )
+            .ok()
         });
         if relaunched {
             // That harness's agent from the start, as a launch marks one:
@@ -353,23 +351,11 @@ pub fn run() {
             // launch unable to tell the job is gone, back to attaching.
             m.agent_transcript = None;
         }
-        // A lost conversation whose fresh start cannot be given its prompt
-        // here: the pane comes back an idle shell rather than an agy that
-        // knows nothing of its role, and the log says why.
-        let unrestartable = match (&relaunch, gone) {
-            (Some(Err(e)), Some(_)) => {
-                eprintln!("mirador: pane {id} not restarted: {e}");
-                not_restarted.push(id.clone());
-                true
-            }
-            _ => false,
-        };
-        let relaunch = relaunch.and_then(Result::ok);
         let gone_notice = gone.map(|h| cmux_core::pty::shell::say_first(&cmux_core::agents::conversation_gone(h)));
         let restored = cmux_core::agents::restore_pane(
             m.command.as_deref(),
             m.remote_host.is_some(),
-            m.agent_session.as_deref().filter(|_| !settings_gone && !unrestartable),
+            m.agent_session.as_deref().filter(|_| !settings_gone),
             cmux_core::agents::ResumeFlags {
                 model: quoted_model.as_deref(),
                 effort: quoted_effort.as_deref(),
@@ -443,14 +429,6 @@ pub fn run() {
             } else {
                 m.agent_role = None;
             }
-        }
-    }
-    // One not restarted is a shell now, unless its holder kept the agent
-    // running: it would otherwise still be listed as an agent, and stand in
-    // the way of a team resume as one still running.
-    for id in not_restarted {
-        if let Some(m) = meta.get_mut(&id).filter(|_| !held_at_launch.contains(&id)) {
-            m.clear_agent();
         }
     }
     // An agent pane coming back without its process has this long for a

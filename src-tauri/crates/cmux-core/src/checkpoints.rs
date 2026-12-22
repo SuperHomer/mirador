@@ -317,10 +317,6 @@ mod tests {
         assert_eq!(resume_command(&agy, "agy"), Ok("agy --conversation ec33ebf9-0cba".into()));
         assert_eq!(resume_command(&agy, "agy --model 'x'"), Ok("agy --conversation ec33ebf9-0cba --model 'x'".into()));
         assert!(resume_command(&agy, "claude").is_err(), "not the harness it saved");
-        assert_eq!(
-            resume_command(&agy, "MIRA_AGY_PROMPT='/p/scout.md' agy --model 'm'"),
-            Ok("agy --conversation ec33ebf9-0cba --model 'm'".into())
-        );
         assert!(resume_command(&member("x", Harness::Aider, "a1"), "aider").unwrap_err().contains("Aider"));
         assert!(resume_command(&member("x", Harness::Claude, "a b"), "claude").is_err());
     }
