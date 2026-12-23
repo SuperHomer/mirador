@@ -1489,9 +1489,8 @@ pub struct AgentInfo {
     /// from its transcript when it started waiting; absent otherwise.
     #[serde(default)]
     pub asking: Option<Asking>,
-    /// The shells a Claude Code agent left running in the background when
-    /// its turn ended and has not heard the end of; empty unless it is
-    /// idle.
+    /// The shells a Claude Code agent has running in the background and has
+    /// not heard the end of, whether it is working or idle.
     #[serde(default)]
     pub background: Vec<BackgroundTask>,
     /// What its own terminal title says it is on — the session's name or a
