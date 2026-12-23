@@ -2985,7 +2985,37 @@ pub struct FileTreeNode {
     pub dir: bool,
     pub icon: FileIconKind,
     pub status: Option<String>,
+    /// `status` as a person reads it, with what is staged of it: "modified,
+    /// staged and not staged". `None` when clean, and for a directory only
+    /// marked for what is under it.
+    pub status_words: Option<String>,
     pub children: Vec<FileTreeNode>,
+}
+
+/// What a file tree says of its selected row, beside what the row's node
+/// has. Anything absent is not known, or does not apply: a deleted file has
+/// no size, a clean one no lines added.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileTreeInfo {
+    /// Its type in words: "Rust source", "Folder".
+    pub type_name: String,
+    /// In bytes; a file's only, so none for a link.
+    pub size: Option<u64>,
+    /// Seconds since the epoch; a link's own.
+    pub modified: Option<u64>,
+    pub executable: bool,
+    /// What a symbolic link points at, as written in it.
+    pub target: Option<String>,
+    /// Lines its uncommitted diff adds and removes, both or neither: none
+    /// when it has no diff, or one whose lines are not counted.
+    pub additions: Option<u32>,
+    pub deletions: Option<u32>,
+    /// A directory's: the files and folders the tree lists directly in it,
+    /// and what is changed anywhere under it.
+    pub files: Option<usize>,
+    pub folders: Option<usize>,
+    pub changed: Option<usize>,
 }
 
 /// What a row of a file tree is drawn as, told from its name alone.

@@ -277,6 +277,9 @@ export interface FileTreeNode {
   dir: boolean;
   icon: FileIconKind;
   status: string | null;
+  /** `status` with what is staged of it: "modified, not staged". Null
+   *  when clean, and for a directory marked for what is under it. */
+  statusWords: string | null;
   children: FileTreeNode[];
 }
 
@@ -310,6 +313,28 @@ export interface FileTree {
   repo: boolean;
   nodes: FileTreeNode[];
   truncated: boolean;
+}
+
+/** What a file tree says of its selected row, beside its node
+ *  (`cmux_protocol::FileTreeInfo`). Null is not known, or not to be said
+ *  of it. */
+export interface FileTreeInfo {
+  /** Its type in words: "Rust source". */
+  typeName: string;
+  /** In bytes. */
+  size: number | null;
+  /** Seconds since the epoch. */
+  modified: number | null;
+  executable: boolean;
+  /** What a symbolic link points at. */
+  target: string | null;
+  /** Lines its uncommitted diff adds and removes, both or neither. */
+  additions: number | null;
+  deletions: number | null;
+  /** A directory's: what is directly in it, and changed anywhere under it. */
+  files: number | null;
+  folders: number | null;
+  changed: number | null;
 }
 
 export interface MarkdownPaneInfo {
@@ -1134,6 +1159,10 @@ export const openFileTree = (paneId: string | null, tab: boolean, dir: string | 
 /** The pane's tree, listed in Rust from the root it was opened on. */
 export const loadFileTree = (paneId: string) =>
   invoke<FileTree>("load_file_tree", { paneId });
+/** What there is to say of a row of the tree, by its path relative to the
+ *  pane's root. Runs git. */
+export const fileTreeInfo = (paneId: string, path: string) =>
+  invoke<FileTreeInfo>("file_tree_info", { paneId, path });
 /** Opens a row of the tree, by its path relative to the pane's root, in
  *  the person's editor (`externalEditor`). */
 export const openTreeFileInEditor = (paneId: string, path: string) =>

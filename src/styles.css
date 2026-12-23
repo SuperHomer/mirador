@@ -2888,6 +2888,69 @@ button.inbox-update:hover {
   margin-left: 0;
 }
 
+/* The selected row's info, under the rows. Of one height whatever it says,
+   so the rows do not move as the selection does; less in a short pane. */
+.file-info {
+  flex: 0 0 auto;
+  max-height: 45%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--surface);
+  background: var(--bg-alt);
+  font-size: 11.5px;
+}
+
+.file-info-toggle {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  padding: 4px 6px;
+  cursor: pointer;
+}
+
+.file-info-toggle:hover {
+  color: var(--text);
+}
+
+.file-info-facts {
+  flex: 0 1 92px;
+  min-height: 0;
+  overflow: hidden auto;
+  padding: 0 8px 6px 20px;
+  display: flex;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  gap: 3px 12px;
+  color: var(--subtext);
+}
+
+.file-info-facts > * {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The name, the path and an error have a line each; the rest share. */
+.file-info-facts > .whole {
+  flex: 0 0 100%;
+}
+
+.file-info-name {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.file-info-none {
+  color: var(--muted);
+}
+
 /* The file's path, after the diff's label, when it shows one file. */
 .diff-path {
   color: var(--subtext);
@@ -7887,6 +7950,7 @@ button.tb-line-row:active,
 button.editor-item:active,
 button.usage-row-line:active,
 button.diff-tree-file:active,
+button.file-info-toggle:active,
 button.diff-tree-dir:active,
 button.agent-menu-item:active,
 button.tb-description-toggle:active,

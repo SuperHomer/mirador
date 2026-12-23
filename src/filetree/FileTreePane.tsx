@@ -14,6 +14,7 @@ import { paneIds, useWorkspaceStore } from "../state/workspaceStore";
 import { getTerminal, lastFocusedTerminal } from "../terminal/registry";
 import { diffTheme } from "../diff/DiffPane";
 import { FileIcon } from "./FileIcon";
+import { FileInfo, readInfoOpen, rememberInfoOpen, renderedInfo } from "./FileInfo";
 
 interface Props {
   paneId: string;
@@ -43,13 +44,14 @@ const STATUS_GLYPH: Record<string, string> = {
  * which has no terminal to read. Null when `paneId` is no file tree pane.
  * Read from the page, so it says what was drawn — the rows unfolded, each
  * name and its status letter — not what Rust listed. A line for each row,
- * the selected one marked `> `; the row's diff button is left out.
+ * the selected one marked `> `; the row's diff button is left out. Then,
+ * after a blank line, the info panel's, when it is open.
  */
 export function renderedFileTree(paneId: string): string | null {
   const body = document.querySelector<HTMLElement>(`[data-file-tree-pane="${CSS.escape(paneId)}"]`);
   if (!body) return null;
   const text = (el: Element, part: string) => el.querySelector(part)?.textContent ?? "";
-  return [...body.querySelectorAll('[role="treeitem"], .diff-empty, .diff-note')]
+  const rows = [...body.querySelectorAll('[role="treeitem"], .diff-empty, .diff-note')]
     .map((el) => {
       if (el.role !== "treeitem") return el.textContent;
       const mark = el.ariaSelected === "true" ? "> " : "  ";
@@ -58,6 +60,8 @@ export function renderedFileTree(paneId: string): string | null {
       return `${mark}${indent}${caret} ${text(el, ".diff-tree-name")} ${text(el, ".diff-status")}`.trimEnd();
     })
     .join("\n");
+  const info = renderedInfo(body.parentElement);
+  return info ? `${rows}\n\n${info}` : rows;
 }
 
 const allDirs = (nodes: FileTreeNode[], into: Set<string> = new Set()) => {
@@ -116,6 +120,7 @@ export function FileTreePane({ paneId, root, focused, visible, walled = false }:
   const [loading, setLoading] = useState(true);
   const [open, setOpen] = useState<Set<string>>(new Set());
   const [selected, setSelected] = useState<string | null>(null);
+  const [infoOpen, setInfoOpen] = useState(readInfoOpen);
   const paneRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   /** Whether the tree has the keyboard. Kept, not read when needed: a
@@ -197,9 +202,10 @@ export function FileTreePane({ paneId, root, focused, visible, walled = false }:
     if (holdsFocus.current) (selectedRow() ?? bodyRef.current)?.focus({ preventScroll: true });
   }, [selected, rows]);
 
+  // Opening the info panel too, which takes room from the rows.
   useLayoutEffect(() => {
     selectedRow()?.scrollIntoView({ block: "nearest" });
-  }, [selected]);
+  }, [selected, infoOpen]);
 
   const toggle = useCallback((path: string) => {
     setOpen((prev) => {
@@ -228,6 +234,11 @@ export function FileTreePane({ paneId, root, focused, visible, walled = false }:
       void openTreeFileDiff(paneId, path).catch((e) => reportFailure("Open diff", e)),
     [paneId],
   );
+
+  const toggleInfo = () => {
+    rememberInfoOpen(!infoOpen);
+    setInfoOpen(!infoOpen);
+  };
 
   /** What a key does to the tree; false when it is not the tree's. */
   const press = (e: React.KeyboardEvent): boolean => {
@@ -406,6 +417,16 @@ export function FileTreePane({ paneId, root, focused, visible, walled = false }:
           </>
         )}
       </div>
+      {rows.length > 0 && (
+        <FileInfo
+          paneId={paneId}
+          tree={tree}
+          node={rows.find((r) => r.node.path === selected)?.node ?? null}
+          visible={visible}
+          open={infoOpen}
+          onToggle={toggleInfo}
+        />
+      )}
     </div>
   );
 }
@@ -419,7 +440,7 @@ function Marker({ node }: { node: FileTreeNode }) {
   // it does not read as the directory itself being edited.
   const glyph = node.dir && node.status === "modified" ? "•" : (STATUS_GLYPH[node.status] ?? "M");
   return (
-    <span className={`diff-status s-${node.status}`} title={node.status}>
+    <span className={`diff-status s-${node.status}`} title={node.statusWords ?? node.status}>
       {glyph}
     </span>
   );

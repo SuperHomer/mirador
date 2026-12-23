@@ -56,6 +56,7 @@ permissions = [
   "allow-open-markdown",
   "allow-open-file-tree",
   "allow-load-file-tree",
+  "allow-file-tree-info",
   "allow-open-tree-file-in-editor",
   "allow-open-tree-file-diff",
   "allow-read-markdown",

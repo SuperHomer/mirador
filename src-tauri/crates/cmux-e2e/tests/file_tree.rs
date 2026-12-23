@@ -23,7 +23,8 @@ fn tree_panes(sb: &Sandbox) -> Vec<(String, String)> {
 
 /// `mira tree <repo> --tab` opens a pane listing what git sees, each file
 /// with its status and the ignored one left out, the first row selected
-/// and a directory's own files not listed while it is folded; asked again, by the same
+/// with its info under the rows, and a directory's own files not listed
+/// while it is folded; asked again, by the same
 /// directory or by one inside the repository, it shows that pane again.
 /// A directory that is not there is refused by the CLI.
 #[test]
@@ -58,11 +59,11 @@ fn mira_tree_lists_a_repository_once_with_its_status() {
     assert_eq!(code, 0, "{err}");
     let pane = out.trim().to_string();
     assert_eq!(tree_panes(&sb), [(pane.clone(), repo.clone())]);
-    let screen = sb.wait_for_screen(&pane, "the tree's rows", LONG, |s| s.contains("new.txt"));
+    let screen = sb.wait_for_screen(&pane, "the tree's rows", LONG, |s| s.contains("1 file"));
     // Directories first, then files; a status letter after its file.
     assert_eq!(
         screen.lines().collect::<Vec<_>>(),
-        ["> ▸ sub", "    .gitignore", "    clean.txt", "    edited.txt M", "    new.txt U"]
+        ["> ▸ sub", "    .gitignore", "    clean.txt", "    edited.txt M", "    new.txt U", "", "sub", "Folder", "1 file"]
     );
 
     let (code, out, err) = sb.mira(Some(&first), &["tree", &repo, "--tab"]);
