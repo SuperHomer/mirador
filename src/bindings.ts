@@ -275,9 +275,33 @@ export interface FileTreeNode {
   name: string;
   path: string;
   dir: boolean;
+  icon: FileIconKind;
   status: string | null;
   children: FileTreeNode[];
 }
+
+/** What a row of a file tree is drawn as (`cmux_protocol::FileIconKind`). */
+export type FileIconKind =
+  | "folder"
+  | "rust"
+  | "javascript"
+  | "python"
+  | "c"
+  | "code"
+  | "shell"
+  | "web"
+  | "markdown"
+  | "data"
+  | "image"
+  | "lock"
+  | "config"
+  | "archive"
+  | "binary"
+  | "docker"
+  | "make"
+  | "package"
+  | "text"
+  | "file";
 
 /** Built in Rust (cmux-core/src/file_tree.rs): directories first, then
  *  files, each alphabetical; cut at 5000 entries, `truncated` then. */
@@ -889,6 +913,9 @@ export interface ResolvedConfig {
   /** Whether the sidebar shows this computer's GPUs: mirador.json's
    *  `sidebarGpu`, else true. */
   sidebarGpu: boolean;
+  /** Whether a file tree's rows have icons: mirador.json's
+   *  `fileTreeIcons`, else true. */
+  fileTreeIcons: boolean;
   /** The width of Focus's rail in pixels, or null for the default, about
    *  a third of the wall. */
   focusRailWidth: number | null;

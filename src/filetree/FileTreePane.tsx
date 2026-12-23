@@ -11,6 +11,7 @@ import {
 import { useConfigStore } from "../state/configStore";
 import { reportFailure } from "../state/uiStore";
 import { diffTheme } from "../diff/DiffPane";
+import { FileIcon } from "./FileIcon";
 
 interface Props {
   paneId: string;
@@ -234,6 +235,7 @@ function Row({
         }}
       >
         <span className="diff-caret" />
+        <FileIcon kind={node.icon} />
         <span className="diff-tree-name">{node.name}</span>
         {node.status && (
           <button
@@ -257,6 +259,7 @@ function Row({
     <>
       <button className="diff-tree-dir" style={indent} title={node.path} onClick={() => onToggle(node.path)}>
         <span className="diff-caret">{expanded ? "▾" : "▸"}</span>
+        <FileIcon kind={node.icon} open={expanded} />
         <span className="diff-tree-name">{node.name}</span>
         <Marker node={node} />
       </button>

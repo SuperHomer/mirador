@@ -2634,6 +2634,9 @@ pub struct ResolvedConfig {
     /// Whether the sidebar shows this computer's GPUs: mirador.json's
     /// `sidebarGpu`, else true.
     pub sidebar_gpu: bool,
+    /// Whether a file tree's rows have icons: mirador.json's
+    /// `fileTreeIcons`, else true.
+    pub file_tree_icons: bool,
     /// The width of Focus's rail in pixels, or `None` for the layout's
     /// default, about a third of the wall.
     pub focus_rail_width: Option<u32>,
@@ -2980,8 +2983,43 @@ pub struct FileTreeNode {
     pub name: String,
     pub path: String,
     pub dir: bool,
+    pub icon: FileIconKind,
     pub status: Option<String>,
     pub children: Vec<FileTreeNode>,
+}
+
+/// What a row of a file tree is drawn as, told from its name alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FileIconKind {
+    /// Open or closed is the page's to know.
+    Folder,
+    Rust,
+    /// TypeScript too.
+    JavaScript,
+    Python,
+    /// C++ and Objective-C too.
+    C,
+    /// Source in any other language.
+    Code,
+    Shell,
+    /// HTML and stylesheets.
+    Web,
+    Markdown,
+    /// JSON, YAML, TOML and the like.
+    Data,
+    Image,
+    Lock,
+    Config,
+    Archive,
+    Binary,
+    Docker,
+    Make,
+    /// What declares a package and its dependencies: Cargo.toml.
+    Package,
+    Text,
+    /// Anything else.
+    File,
 }
 
 /// One inline run inside a release note's text. Carries text, never markup:

@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
-use cmux_protocol::{FileTree, FileTreeNode};
+use cmux_protocol::{FileIconKind, FileTree, FileTreeNode};
 
 /// Files and directories together. A repository past it is one whose tree
 /// nobody browses whole; a plain directory past it is likely `~`, whose
@@ -119,6 +119,88 @@ pub fn relative_to(root: &Path, path: &str) -> Result<String, String> {
     let rel = under.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
     check_relative(&rel)?;
     Ok(rel)
+}
+
+/// Each kind of file with the whole names that make one, then the
+/// extensions, all in lower case.
+const FILE_ICONS: &[(FileIconKind, &[&str], &[&str])] = {
+    use FileIconKind::*;
+    &[
+        (Lock, &["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "go.sum"], &["lock", "lockb"]),
+        (
+            Package,
+            &[
+                "package.json", "cargo.toml", "pyproject.toml", "requirements.txt", "pipfile", "go.mod", "gemfile",
+                "composer.json", "pom.xml", "build.gradle", "build.gradle.kts", "package.swift",
+            ],
+            &["gemspec", "csproj"],
+        ),
+        (
+            Docker,
+            &[
+                "dockerfile", "containerfile", ".dockerignore", "docker-compose.yml", "docker-compose.yaml",
+                "compose.yml", "compose.yaml",
+            ],
+            &["dockerfile"],
+        ),
+        (Make, &["makefile", "gnumakefile", "justfile", "rakefile", "cmakelists.txt"], &["mk", "cmake"]),
+        (Config, &["tsconfig.json"], &["ini", "cfg", "conf", "config", "properties", "env", "plist"]),
+        (Text, &["license", "licence", "copying", "readme", "authors", "notice", "changelog"], &["txt", "log", "rst", "adoc", "tex", "pdf"]),
+        (Rust, &[], &["rs"]),
+        (JavaScript, &[], &["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx"]),
+        (Python, &[], &["py", "pyi", "pyw", "ipynb"]),
+        (C, &[], &["c", "h", "cc", "cpp", "cxx", "hh", "hpp", "hxx", "m", "mm"]),
+        (
+            Code,
+            &[],
+            &[
+                "go", "java", "kt", "kts", "scala", "groovy", "gradle", "clj", "cs", "fs", "vb", "rb", "php", "swift",
+                "dart", "lua", "pl", "r", "jl", "zig", "nim", "hs", "ml", "ex", "exs", "erl", "elm", "sol", "asm", "s",
+                "sql", "graphql", "proto", "tf", "nix", "vim", "el", "patch", "diff",
+            ],
+        ),
+        (Shell, &[], &["sh", "bash", "zsh", "fish", "ps1", "psm1", "bat", "cmd"]),
+        (Web, &[], &["html", "htm", "css", "scss", "sass", "less", "vue", "svelte", "astro"]),
+        (Markdown, &[], &["md", "mdx", "markdown"]),
+        (Data, &[], &["json", "jsonc", "json5", "jsonl", "yaml", "yml", "toml", "xml", "csv", "tsv"]),
+        (Image, &[], &["png", "jpg", "jpeg", "gif", "webp", "avif", "heic", "bmp", "tif", "tiff", "ico", "icns", "svg"]),
+        (Archive, &[], &["zip", "tar", "gz", "tgz", "bz2", "xz", "zst", "7z", "rar", "jar", "dmg", "deb", "rpm"]),
+        (
+            Binary,
+            &[],
+            &[
+                "exe", "dll", "so", "dylib", "a", "o", "lib", "bin", "wasm", "class", "pyc", "db", "sqlite", "ttf",
+                "otf", "woff", "woff2", "mp3", "wav", "mp4", "mov", "webm",
+            ],
+        ),
+    ]
+};
+
+/// What the entry `name` is drawn as. A whole name wins over an extension,
+/// so that Cargo.toml is a package; a dotfile is configuration whatever it
+/// ends in (`.prettierrc.json`); and a name with an extension nobody knows
+/// is taken without it, for `Dockerfile.dev`.
+fn icon(name: &str, dir: bool) -> FileIconKind {
+    if dir {
+        return FileIconKind::Folder;
+    }
+    let name = name.to_lowercase();
+    let named = |name: &str| FILE_ICONS.iter().find(|(_, names, _)| names.contains(&name)).map(|(kind, ..)| *kind);
+    if let Some(kind) = named(&name) {
+        return kind;
+    }
+    if name.starts_with('.') {
+        return FileIconKind::Config;
+    }
+    let Some((stem, extension)) = name.rsplit_once('.') else {
+        return FileIconKind::File;
+    };
+    FILE_ICONS
+        .iter()
+        .find(|(_, _, extensions)| extensions.contains(&extension))
+        .map(|(kind, ..)| *kind)
+        .or_else(|| named(stem))
+        .unwrap_or(FileIconKind::File)
 }
 
 fn git_z(root: &Path, args: &[&str]) -> Result<String, String> {
@@ -271,6 +353,7 @@ impl Dir {
                 let changed = children.iter().any(|c| c.status.is_some());
                 FileTreeNode {
                     path: path(&name),
+                    icon: icon(&name, true),
                     name,
                     dir: true,
                     status: own.or_else(|| changed.then(|| "modified".to_string())),
@@ -281,7 +364,14 @@ impl Dir {
         let mut files: Vec<FileTreeNode> = self
             .files
             .into_iter()
-            .map(|(name, status)| FileTreeNode { path: path(&name), name, dir: false, status, children: Vec::new() })
+            .map(|(name, status)| FileTreeNode {
+                path: path(&name),
+                icon: icon(&name, false),
+                name,
+                dir: false,
+                status,
+                children: Vec::new(),
+            })
             .collect();
         let by_name = |a: &FileTreeNode, b: &FileTreeNode| {
             (a.name.to_lowercase(), &a.name).cmp(&(b.name.to_lowercase(), &b.name))
@@ -387,6 +477,11 @@ mod tests {
         assert_eq!(status("new file é.txt"), Some("untracked"));
         assert_eq!(status("fresh/inside.txt"), Some("untracked"));
         assert_eq!(status("staged.txt"), Some("added"));
+        let icon = |p: &str| find(&tree.nodes, p).unwrap().icon;
+        assert_eq!(icon("src"), FileIconKind::Folder);
+        assert_eq!(icon("src/ok.rs"), FileIconKind::Rust);
+        assert_eq!(icon("docs/a.md"), FileIconKind::Markdown);
+        assert_eq!(icon(".gitignore"), FileIconKind::Config);
         // A change deep down marks every directory above it, and only those.
         assert_eq!(status("src/deep/lib.rs"), Some("modified"));
         assert_eq!(status("src/deep"), Some("modified"));
@@ -397,6 +492,56 @@ mod tests {
         let nested = find(&tree.nodes, "nested").unwrap();
         assert!(nested.dir && nested.children.is_empty());
         assert_eq!(nested.status.as_deref(), Some("untracked"));
+    }
+
+    #[test]
+    fn a_name_tells_the_icon() {
+        use FileIconKind::*;
+        for (name, kind) in [
+            ("main.rs", Rust),
+            ("MAIN.RS", Rust),
+            ("app.d.ts", JavaScript),
+            ("setup.py", Python),
+            ("pty.hpp", C),
+            ("server.go", Code),
+            ("install.sh", Shell),
+            ("index.html", Web),
+            ("README.md", Markdown),
+            ("Photo.JPG", Image),
+            ("backup.tar.gz", Archive),
+            ("app.exe", Binary),
+            ("notes.txt", Text),
+            // The whole name before the extension.
+            ("settings.toml", Data),
+            ("Cargo.toml", Package),
+            ("Cargo.lock", Lock),
+            ("data.json", Data),
+            ("package.json", Package),
+            ("package-lock.json", Lock),
+            ("pnpm-lock.yaml", Lock),
+            ("compose.yaml", Docker),
+            ("CMakeLists.txt", Make),
+            // A dotfile, whatever it ends in, unless named.
+            (".gitignore", Config),
+            (".env.local", Config),
+            (".prettierrc.json", Config),
+            (".dockerignore", Docker),
+            // Without its extension only when that says nothing.
+            ("Dockerfile", Docker),
+            ("Dockerfile.dev", Docker),
+            ("dockerfile.rs", Rust),
+            ("Makefile", Make),
+            ("LICENSE", Text),
+            ("mystery", File),
+            ("rs", File),
+            ("odd.", File),
+            ("what.ever", File),
+        ] {
+            assert_eq!(icon(name, false), kind, "{name}");
+        }
+        for name in ["src", "foo.rs", ".git", "Dockerfile"] {
+            assert_eq!(icon(name, true), Folder, "{name}/");
+        }
     }
 
     #[test]

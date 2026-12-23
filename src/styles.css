@@ -2816,6 +2816,12 @@ button.inbox-update:hover {
   font-size: 12px;
 }
 
+.file-icon {
+  flex-shrink: 0;
+  width: 13px;
+  height: 13px;
+}
+
 /* The marker sits at the row's end, where the diff tree puts its counts. */
 .file-tree-body .diff-status {
   margin-left: auto;

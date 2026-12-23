@@ -151,6 +151,7 @@ pub fn settings() -> Vec<Setting> {
             "What a click on a Markdown file a terminal prints does: reveal shows it in Finder or Explorer, view opens it in a Markdown pane."),
         setting("markdownOpensIn", "Panes", choice(&["tab", "split"]), "split",
             "Where a Markdown file clicked in a terminal opens, when markdownClick is view."),
+        setting("fileTreeIcons", "Panes", Bool, "true", "Show an icon for its type on each row of a file tree."),
         setting("externalEditor", "Panes", Text, crate::external_editor::DEFAULT,
             "The editor a pane's Open in Editor opens its directory in: a command on your PATH, with arguments if it needs them (subl -n). The directory goes last."),
         setting("keybindings", "Advanced", ReadOnly, "the built-in bindings",

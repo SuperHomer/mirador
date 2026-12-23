@@ -107,6 +107,9 @@ pub struct Config {
     /// Whether the sidebar shows this computer's GPUs, under the accounts
     /// in its Usage section. Unset → shown. Hidden, they are not read.
     pub sidebar_gpu: Option<bool>,
+    /// Whether each row of a file tree pane has an icon for its type.
+    /// Unset → shown.
+    pub file_tree_icons: Option<bool>,
     /// The width of Focus's rail, the column beside the agent shown large,
     /// in pixels: [`FOCUS_RAIL_WIDTH`], as `sidebar_width`. Unset → about
     /// a third of the wall, which a fixed width cannot say.
@@ -700,6 +703,7 @@ pub fn resolve(cfg: &Config) -> ResolvedConfig {
             .sidebar_width
             .map_or(SIDEBAR_WIDTH_DEFAULT, |w| w.clamp(*SIDEBAR_WIDTH.start(), *SIDEBAR_WIDTH.end())),
         sidebar_gpu: cfg.sidebar_gpu.unwrap_or(true),
+        file_tree_icons: cfg.file_tree_icons.unwrap_or(true),
         focus_rail_width: cfg
             .focus_rail_width
             .map(|w| w.clamp(*FOCUS_RAIL_WIDTH.start(), *FOCUS_RAIL_WIDTH.end())),
@@ -1255,6 +1259,14 @@ mod tests {
         assert!(gpu("{}"));
         assert!(!gpu(r#"{ "sidebarGpu": false }"#));
         assert!(gpu(r#"{ "sidebarGpu": true }"#));
+    }
+
+    #[test]
+    fn a_file_tree_has_icons_unless_set_to_false() {
+        let icons = |json: &str| resolve(&serde_json::from_str(json).unwrap()).file_tree_icons;
+        assert!(icons("{}"));
+        assert!(!icons(r#"{ "fileTreeIcons": false }"#));
+        assert!(icons(r#"{ "fileTreeIcons": true }"#));
     }
 
     #[test]
