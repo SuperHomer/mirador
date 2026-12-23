@@ -10,7 +10,7 @@ import {
   sendFiles,
   setMenuActions,
 } from "./bindings";
-import { useWorkspaceStore } from "./state/workspaceStore";
+import { paneIds, useWorkspaceStore } from "./state/workspaceStore";
 import { useConfigStore } from "./state/configStore";
 import { useBoardStore } from "./state/boardStore";
 import { useNotificationStore } from "./state/notificationStore";
@@ -26,7 +26,6 @@ import { ActivityPanel } from "./agents/ActivityPanel";
 import { NotificationPanel } from "./notifications/NotificationPanel";
 import {
   NotificationDto,
-  Node,
   listNotifications,
   setBrowserVisible,
 } from "./bindings";
@@ -40,11 +39,6 @@ import { FindBar } from "./terminal/FindBar";
 import { renderedMarkdown } from "./markdown/MarkdownPane";
 import { renderedFileTree } from "./filetree/FileTreePane";
 import { invoke } from "@tauri-apps/api/core";
-
-function collectPaneIds(node: Node): string[] {
-  if (node.type === "leaf") return [node.paneId];
-  return node.children.flatMap(collectPaneIds);
-}
 
 const resolveScreenRead = (
   requestId: number,
@@ -80,7 +74,7 @@ export default function App() {
         ? wallBrowsers
         : activeTab.zoomedPane
           ? [activeTab.zoomedPane]
-          : collectPaneIds(activeTab.root)
+          : paneIds(activeTab.root)
       : [];
     const overlaysOpen = paletteOpen || notificationsOpen || newMenuOpen || held;
     for (const b of snapshot.browserPanes) {

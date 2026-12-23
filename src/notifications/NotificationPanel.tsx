@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
   AgentInfo,
-  Node,
   NotificationDto,
   TabSnapshot,
   TaskHistoryEntry,
@@ -15,7 +14,7 @@ import {
 } from "../bindings";
 import { useNotificationStore } from "../state/notificationStore";
 import { useUiStore } from "../state/uiStore";
-import { useWorkspaceStore } from "../state/workspaceStore";
+import { paneIds, useWorkspaceStore } from "../state/workspaceStore";
 import { StatusMark } from "../agents/StatusMark";
 import { AskingLine } from "../agents/AskingLine";
 import { elapsed, useNow } from "../agents/time";
@@ -26,11 +25,6 @@ import { COLUMN_NAME, age, took, useLogRead } from "../agents/TaskBoard";
 const MAX_UPDATES = 50;
 
 const NO_HISTORY: TaskHistoryEntry[] = [];
-
-function paneIds(node: Node): string[] {
-  if (node.type === "leaf") return [node.paneId];
-  return node.children.flatMap(paneIds);
-}
 
 /** One row of UPDATES: a notification, a turn ended or a card moved. */
 interface Update {

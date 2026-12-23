@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { WorkspaceSnapshot, TabSnapshot } from "../bindings";
+import { Node, WorkspaceSnapshot, TabSnapshot } from "../bindings";
 
 interface WorkspaceStore {
   snapshot: WorkspaceSnapshot | null;
@@ -23,6 +23,11 @@ export function activeTab(
 ): TabSnapshot | null {
   if (!snapshot) return null;
   return snapshot.tabs.find((t) => t.id === snapshot.activeTab) ?? null;
+}
+
+/** The panes of a tab's `root`, in the order they are laid out. */
+export function paneIds(node: Node): string[] {
+  return node.type === "leaf" ? [node.paneId] : node.children.flatMap(paneIds);
 }
 
 function currentTab(snapshot: WorkspaceSnapshot): string | null {

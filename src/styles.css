@@ -2811,9 +2811,32 @@ button.inbox-update:hover {
   flex-direction: column;
 }
 
+.file-tree-body:focus {
+  outline: none;
+}
+
+.file-tree-rows {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+}
+
 .file-tree-body .diff-tree-dir,
 .file-tree-body .diff-tree-file {
   font-size: 12px;
+}
+
+.file-tree-body .selected,
+.file-tree-body .selected:hover {
+  background: var(--surface);
+  color: var(--text);
+}
+
+/* The row the keys act on, only while they come here. Inset: the row and
+   the body around it clip what is drawn outside. */
+.file-tree-body [role="treeitem"]:focus {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
 }
 
 .file-icon {

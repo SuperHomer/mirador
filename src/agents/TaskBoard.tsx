@@ -5,7 +5,6 @@ import {
   AgentInfo,
   AgentTrail,
   HARNESS_LABEL,
-  Node,
   TaskCard,
   TaskColumn,
   TaskHistoryEntry,
@@ -24,7 +23,7 @@ import {
   taskHistory,
   taskSend,
 } from "../bindings";
-import { useWorkspaceStore } from "../state/workspaceStore";
+import { paneIds, useWorkspaceStore } from "../state/workspaceStore";
 import { percent, useAgentActivity } from "./ActivityPanel";
 import { AskingLine } from "./AskingLine";
 import { showOnWall } from "./showOnWall";
@@ -67,10 +66,6 @@ const MARKS: Record<TrailAction["status"], string> = {
 export const NO_CARDS: TaskCard[] = [];
 const NO_AGENTS: AgentInfo[] = [];
 const NO_HISTORY: TaskHistoryEntry[] = [];
-
-function paneIds(node: Node): string[] {
-  return node.type === "leaf" ? [node.paneId] : node.children.flatMap(paneIds);
-}
 
 /** "42s", "3m", "1h", "2d" — how long ago. */
 export function age(ms: number, now: number): string {
