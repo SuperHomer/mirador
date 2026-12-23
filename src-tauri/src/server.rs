@@ -729,7 +729,7 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
         }
         Request::SaveList => Ok(json!({ "saves": crate::checkpoints::list() })),
         Request::TeamClear { pane_id, force } => {
-            Ok(json!({ "members": crate::teams::team_clear(app, pane_id.as_deref(), force)? }))
+            Ok(json!({ "members": crate::teams::team_clear(app.clone(), app.state(), pane_id, force)? }))
         }
         Request::AgentBoard { pane_id } => {
             crate::commands::set_wall_view(app.clone(), app.state(), pane_id, WallView::Tasks)?;

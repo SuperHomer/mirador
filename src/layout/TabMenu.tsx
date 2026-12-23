@@ -12,6 +12,7 @@ import {
 import { acceleratorsByAction, formatAccel } from "../keymap/accelerator";
 import { useConfigStore } from "../state/configStore";
 import { reportFailure, useUiStore } from "../state/uiStore";
+import { clearTeam, resumeTeam } from "../agents/teamRestart";
 import { useWorkspaceStore } from "../state/workspaceStore";
 import { ContextMenu, MenuEntry, SEPARATOR } from "./ContextMenu";
 
@@ -50,6 +51,20 @@ export function TabMenu({
     onClose();
     void setTabColor(tab.id, color).catch((e) => reportFailure("Tab color", e));
   };
+
+  const team: MenuEntry[] = [
+    SEPARATOR,
+    {
+      label: "Restart Team, Keep Conversations",
+      hint: key("restart_team_resume"),
+      run: () => resumeTeam(tab.focusedPane),
+    },
+    {
+      label: "Restart Team, Start Fresh",
+      hint: key("restart_team_fresh"),
+      run: () => clearTeam(tab.focusedPane),
+    },
+  ];
 
   const items: MenuEntry[] = [
     {
@@ -101,6 +116,7 @@ export function TabMenu({
       hint: key("layout_even"),
       run: tried("Even sizes", () => equalizePanes(tab.id)),
     },
+    ...(tab.team ? team : []),
     SEPARATOR,
     { label: "Copy Tab ID", run: () => void navigator.clipboard.writeText(tab.id) },
     SEPARATOR,

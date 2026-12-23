@@ -479,7 +479,8 @@ enum TeamAction {
     /// closed — the ones named, or all of them. A member's shell must be
     /// idle: a command is typed into it. With --resume, the running ones
     /// too, each back in its conversation: how a team picks up an updated
-    /// Claude Code, or an edited role.
+    /// Claude Code. An edited role's model and limits apply at once; its
+    /// prompt, for Claude Code and Codex, once the conversation is compacted.
     Restart {
         members: Vec<String>,
         /// End the running members and start each again in its pane, on

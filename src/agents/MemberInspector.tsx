@@ -153,7 +153,7 @@ export function MemberInspector(props: Props) {
       setStatus(`Team ${team} is not running`);
       return;
     }
-    setConfirm({ runs, keep: runs.flatMap((r) => r.running) });
+    setConfirm({ runs, alone: [] });
   };
 
   const setMember = (patch: Partial<TeamFields["members"][number]>) =>

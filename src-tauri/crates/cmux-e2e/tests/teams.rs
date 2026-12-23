@@ -1013,10 +1013,23 @@ fn a_held_team_restarts_in_its_conversations() {
         sb.call(Request::AgentSend { now: false, title: None, to: pane.clone(), message: "hello".into(), pane_id: None, force: false, card: None });
         sb.wait_for("its turn to end", LONG, || sb.events("turn-done", pane).into_iter().next());
     }
+    // Asked from a pane of the tab that is no member's, in a directory that
+    // sees none of the team's roles, as the app asks from whichever pane is
+    // focused: the members still start as themselves, where they were.
+    let aside = sb.call(Request::SplitPane { pane_id: Some(planner.clone()), dir: cmux_protocol::SplitDir::Row, command: None })["paneId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    sb.wait_for("the shell aside", LONG, || sb.screen(&aside));
+    sb.type_into(&aside, "cd /\r");
+    let tab = sb.teams()[0]["tabId"].clone();
+    sb.wait_for("the shell aside to be elsewhere", LONG, || {
+        sb.snapshot()["tabs"].as_array()?.iter().any(|t| t["id"] == tab && t["cwd"] == "/").then_some(())
+    });
     // `type_into` is the person typing: they are done.
     let of = sb.wait_for("both resumed", LONG, || {
         let asked = std::time::Instant::now();
-        let (code, out, err) = sb.mira(Some(&planner), &["--json", "team", "restart", "--resume"]);
+        let (code, out, err) = sb.mira(Some(&aside), &["--json", "team", "restart", "--resume"]);
         assert_eq!(code, 0, "team restart --resume: {err}");
         assert!(asked.elapsed() < Duration::from_secs(8), "each end is noticed, not waited out: {:?}", asked.elapsed());
         let of = outcomes(&out);
@@ -1030,6 +1043,8 @@ fn a_held_team_restarts_in_its_conversations() {
             assert!(!alive(&old["pid"]), "{old}");
         }
     }
+    let first_cwd = sb.events("start", &planner)[0]["cwd"].clone();
+    assert!(sb.events("start", &planner).iter().all(|s| s["cwd"] == first_cwd), "where it was");
     let last = sb.events("start", &reviewer).pop().unwrap();
     assert_eq!(last["claudeConfigDir"], account.to_string_lossy().as_ref(), "{last}");
     for name in ["planner", "reviewer"] {

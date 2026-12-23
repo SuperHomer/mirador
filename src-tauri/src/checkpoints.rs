@@ -165,8 +165,11 @@ pub(crate) struct Again {
     pub resumed: bool,
 }
 
-/// Works out how `seat`'s running agent starts again, on the prompt and
-/// limits its role has now, before anything of it is ended. Refused, as
+/// Works out how `seat`'s running agent starts again, on the model, limits
+/// and prompt its role has now, before anything of it is ended. Claude
+/// Code and Codex keep the prompt a conversation started with until it is
+/// compacted, and only then take the one passed here
+/// (`cmux_core::checkpoints`). Refused, as
 /// `team restart` reports it and why, when its conversation cannot be
 /// read — it would be lost — or its role cannot be started.
 ///

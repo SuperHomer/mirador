@@ -636,6 +636,7 @@ pub fn run() {
             teams::team_cost,
             teams::team_add,
             teams::team_restart,
+            teams::team_clear,
             tasks::task_cards,
             tasks::task_history,
             tasks::task_add,

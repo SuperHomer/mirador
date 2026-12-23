@@ -27,6 +27,20 @@ pub(crate) fn cwd_of(state: &AppState, pane_id: Option<&str>) -> Option<String> 
         .or_else(cmux_core::config::default_cwd)
 }
 
+/// The directory `run`'s members are started again in, and whose roles
+/// they take: `pane_id`'s when a member's, else the lead's or another
+/// member's. Any other pane of the tab says nothing of the team's: a diff
+/// may be of another checkout, a shell may have moved on.
+fn restart_cwd(state: &AppState, run: &TeamRun, pane_id: Option<&str>) -> Option<String> {
+    let mut seats: Vec<&TeamSeat> = run.members.iter().collect();
+    seats.sort_by_key(|s| (Some(s.pane.as_str()) != pane_id, !s.lead));
+    let of_member = {
+        let meta = state.meta.lock().unwrap();
+        seats.iter().find_map(|s| meta.get(&s.pane)?.cwd.clone())
+    };
+    of_member.or_else(|| cwd_of(state, pane_id))
+}
+
 /// How `mira` is called in a member's prompt: by its absolute path, since
 /// the agent's shell may not have it on its PATH.
 pub(crate) fn mira_for_prompt() -> String {
@@ -436,7 +450,8 @@ pub struct Restarted {
     /// "running", "busy", or one of `resume_running`'s. Cleared: see
     /// `team_clear`.
     pub outcome: String,
-    /// Why a running member was not cleared or resumed, in words.
+    /// Why it was not done, in words: for every member it was not, but one
+    /// left "running" because nothing asked to resume it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
 }
@@ -476,7 +491,7 @@ pub fn team_restart(
         .iter()
         .filter(|s| members.is_empty() || members.contains(&s.name))
         .collect();
-    let cwd = cwd_of(&state, pane_id.as_deref());
+    let cwd = restart_cwd(&state, &run, pane_id.as_deref());
     let catalog = cmux_core::roles::catalog(cwd.as_deref().map(std::path::Path::new));
     if let Some(remote) = &run.remote {
         if resume {
@@ -526,7 +541,8 @@ pub fn team_restart(
         if seat_state == SeatState::Exited {
             if let Some(&pid) = shell_pids.get(&seat.pane) {
                 if cmux_core::agents::shell_busy(&procs, pid) {
-                    out.push(report(&seat.pane, "busy"));
+                    let why = "its shell is running something: a command typed there would go to that".to_string();
+                    out.push(Restarted { why: Some(why), ..report(&seat.pane, "busy") });
                     continue;
                 }
             }
@@ -855,10 +871,14 @@ fn restart_on_remote(
 /// lead that runs this clears itself only once the others are done.
 /// `outcome` is "cleared", or why not: "not running", "needs you" (asking
 /// a person, or showing a menu), "no harness" — with `why` in words.
-pub fn team_clear(app: &tauri::AppHandle, pane_id: Option<&str>, force: bool) -> Result<Vec<Restarted>, String> {
-    use tauri::Manager;
-    let state = &*app.state::<AppState>();
-    let (tab, run) = team_here(state, pane_id)?;
+#[tauri::command(async)]
+pub fn team_clear(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    pane_id: Option<String>,
+    force: bool,
+) -> Result<Vec<Restarted>, String> {
+    let (tab, run) = team_here(&state, pane_id.as_deref())?;
     let mut seats: Vec<&TeamSeat> = run.members.iter().collect();
     seats.sort_by_key(|s| s.lead);
     Ok(seats
@@ -871,7 +891,7 @@ pub fn team_clear(app: &tauri::AppHandle, pane_id: Option<&str>, force: bool) ->
             let cleared = if !in_tab {
                 Err(("not running", "its pane is not in the team's tab".to_string()))
             } else {
-                crate::handoff::clear_pane(app, &seat.pane, Some(seat.pane.as_str()) == pane_id, force)
+                crate::handoff::clear_pane(&app, &seat.pane, Some(seat.pane.as_str()) == pane_id.as_deref(), force)
             };
             let (outcome, why) = match cleared {
                 Ok(()) => ("cleared", None),
