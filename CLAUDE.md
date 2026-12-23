@@ -187,7 +187,8 @@ its session through the real `mira claude-hook`, and echoes input. As
 message — a bracketed paste is one — into a turn with `prompt-submit` and
 `stop` hooks (`E2E_TURN_MS`), raises a permission prompt on `!ask`,
 leaves a shell in the background on `!bg <description>`, ended by
-`!bgdone`, and sends the after-compacting `session-start` on `!compact`.
+`!bgdone` or, as the person stops one, with no hook, `!bgstop`, and sends
+the after-compacting `session-start` on `!compact`.
 As either, it draws an input box when ready for a message (`❯ `, `› `),
 which a send waits for; `!menu` draws a numbered menu no hook reports;
 `!deaf` ignores Enter from then on, leaving what is typed in its box;

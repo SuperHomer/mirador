@@ -184,3 +184,39 @@ fn an_agent_says_which_background_shells_it_waits_on() {
     let agent = sb.wait_for("no shell left", LONG, || me().filter(|a| a["background"].as_array().is_some_and(Vec::is_empty)));
     assert_eq!(agent["status"], "idle", "{agent}");
 }
+
+/// The person stops an idle agent's shells: Claude Code writes it to the
+/// transcript, with no turn and no hook, and it stops waiting on them.
+#[test]
+fn a_shell_the_person_stops_is_no_longer_waited_on() {
+    e2e!();
+    let mut sb = Sandbox::new("bgstop");
+    sb.set_env("E2E_TURN_MS", "200");
+    sb.launch();
+    let shell = sb.first_pane();
+    let (code, out, err) = sb.mira(Some(&shell), &["agent", "new"]);
+    assert_eq!(code, 0, "{err}");
+    let pane = out.trim().to_string();
+    sb.wait_for("the agent's session", LONG, || sb.events("hooked", &pane).into_iter().next());
+    // Its status and the shells it waits on.
+    let waits_on = |status: &str, shells: &[&str]| {
+        let agents = sb.call(Request::AgentList)["agents"].as_array().cloned().unwrap_or_default();
+        let me = agents.into_iter().find(|a| a["paneId"] == pane.as_str())?;
+        let listed: Vec<&str> = me["background"].as_array()?.iter().filter_map(|b| b["summary"].as_str()).collect();
+        (me["status"] == status && listed == shells).then_some(())
+    };
+
+    for message in ["!bg Serve the app", "!bg Run the tests"] {
+        let (code, _, err) = sb.mira(Some(&shell), &["agent", "send", &pane, "--wait", "--timeout", "40", message]);
+        assert_eq!(code, 4, "{err}");
+    }
+    sb.wait_for("both shells", LONG, || waits_on("background", &["Serve the app", "Run the tests"]));
+
+    let (code, _, err) = sb.mira(Some(&shell), &["agent", "send", &pane, "!bgstop"]);
+    assert_eq!(code, 0, "{err}");
+    sb.wait_for("only the first shell", LONG, || waits_on("background", &["Serve the app"]));
+
+    let (code, _, err) = sb.mira(Some(&shell), &["agent", "send", &pane, "!bgstop"]);
+    assert_eq!(code, 0, "{err}");
+    sb.wait_for("no shell left", LONG, || waits_on("idle", &[]));
+}

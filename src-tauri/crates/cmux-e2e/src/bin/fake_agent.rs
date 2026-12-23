@@ -27,7 +27,9 @@
 //!   Each is logged as a `bash` event. `!bg <description>` writes its
 //!   turn as a Bash call run in the background, the shell left running
 //!   when the turn ends; `!bgdone` writes the `<task-notification>` that
-//!   shell's end wakes Claude Code with, as the next turn's prompt. A
+//!   shell's end wakes Claude Code with, as the next turn's prompt;
+//!   `!bgstop` stops the latest one as the person does with `x` in
+//!   `/tasks`: a line in the transcript, with no turn and no hook. A
 //!   message containing `!compact` first sends the `session-start` hook
 //!   Claude Code sends after compacting (`source: compact`).
 //!   `/exit` exits. A control key it does not edit with is logged as a
@@ -312,6 +314,18 @@ fn notified_turn(path: &std::path::Path, n: u32, task: &str) {
             "stop_reason": "end_turn",
         } }),
     ]);
+}
+
+/// Appends what the person stopping a background shell writes while the
+/// agent is idle: its notification, queued, and nothing after it.
+fn stopped_shell(path: &std::path::Path, session: &str, task: &str) {
+    let notification = format!(
+        "<task-notification>\n<task-id>{task}</task-id>\n<status>killed</status>\n<summary>Task was stopped by the user</summary>\n</task-notification>"
+    );
+    append(path, &[serde_json::json!({
+        "type": "queue-operation", "operation": "enqueue", "timestamp": cmux_e2e::timestamp(),
+        "sessionId": session, "content": notification, "stoppedTaskId": task,
+    })]);
 }
 
 /// Appends `lines` in one write, each a line.
@@ -841,6 +855,13 @@ fn main() {
             let ended = words.next().unwrap_or(&session);
             let ok = hook("session-end", serde_json::json!({ "session_id": ended, "reason": reason }));
             log(serde_json::json!({ "event": "session-end", "pid": pid, "pane": pane, "session": ended, "reason": reason, "ok": ok }));
+            input_box();
+            continue;
+        }
+        if message.trim() == "!bgstop" {
+            if let (Some(path), Some(task)) = (&transcript, shells.pop()) {
+                stopped_shell(path, &session, &task);
+            }
             input_box();
             continue;
         }

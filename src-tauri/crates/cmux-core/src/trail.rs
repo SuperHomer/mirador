@@ -522,6 +522,17 @@ mod tests {
     }
 
     #[test]
+    fn a_shell_ends_when_the_person_stops_it() {
+        let start = call("b1", "Bash", r#"{"command":"sleep 600","description":"Long wait","run_in_background":true}"#, "01");
+        let started = backgrounded("b1", "bbie324m7", "02");
+        // What `x` in `/tasks` writes while the agent is idle (2.1.357):
+        // this line alone, with no turn after it.
+        let stopped = r#"{"type":"queue-operation","operation":"enqueue","timestamp":"2026-10-25T09:00:30.000Z","sessionId":"s","content":"<task-notification>\n<task-id>bbie324m7</task-id>\n<tool-use-id>toolu_x</tool-use-id>\n<output-file>/tmp/tasks/bbie324m7.output</output-file>\n<status>killed</status>\n<summary>Task \"Long wait\" was stopped by the user</summary>\n<note>n</note>\n</task-notification>","stoppedTaskId":"bbie324m7"}"#;
+        assert_eq!(background(&[&prompt("Go", "00"), &start, &started]).len(), 1);
+        assert_eq!(background(&[&prompt("Go", "00"), &start, &started, stopped]), vec![]);
+    }
+
+    #[test]
     fn a_notification_for_another_task_changes_nothing() {
         let start = call("b1", "Bash", r#"{"command":"sleep 60","run_in_background":true}"#, "01");
         let started = backgrounded("b1", "bzi7p9e6c", "02");
