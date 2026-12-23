@@ -713,8 +713,8 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
             let pane = crate::teams::team_add_from(app.clone(), app.state(), role, name, task, pane_id, title, from)?;
             Ok(json!({ "paneId": pane }))
         }
-        Request::TeamRestart { members, pane_id } => {
-            let done = crate::teams::team_restart(app.clone(), app.state(), members, pane_id)?;
+        Request::TeamRestart { members, pane_id, resume, force } => {
+            let done = crate::teams::team_restart(app.clone(), app.state(), members, pane_id, resume, force)?;
             Ok(json!({ "members": done }))
         }
         Request::TeamSave { name, pane_id } => {

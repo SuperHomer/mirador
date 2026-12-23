@@ -864,7 +864,11 @@ fn a_team_runs_on_the_remote() {
         let m = done["members"].as_array()?.iter().find(|m| m["name"] == name)?;
         Some((m["outcome"].as_str()?.to_string(), m["pane"].as_str()?.to_string()))
     };
-    let done = sb.call(Request::TeamRestart { members: vec!["reviewer".into()], pane_id: Some(planner.clone()) });
+    // Resuming there is not done yet: refused whole, nothing started.
+    let all = Request::TeamRestart { members: vec![], pane_id: Some(planner.clone()), resume: true, force: true };
+    let refused = sb.request(all).unwrap_err();
+    assert!(refused.contains("cannot resume a member yet"), "{refused}");
+    let done = sb.call(Request::TeamRestart { members: vec!["reviewer".into()], pane_id: Some(planner.clone()), resume: false, force: false });
     let (what, reopened) = outcome(&done, "reviewer").unwrap_or_else(|| sb.fail(&format!("no reviewer: {done}")));
     assert_eq!(what, "reopened", "{done}");
     assert_ne!(reopened, reviewer, "a fresh pane");
@@ -883,7 +887,7 @@ fn a_team_runs_on_the_remote() {
     sb.wait_for("the message to the restarted reviewer", LONG, || {
         sb.events("message", &reopened).into_iter().find(|m| m["text"].as_str().is_some_and(|t| t.contains("welcome back")))
     });
-    let done = sb.call(Request::TeamRestart { members: vec![], pane_id: Some(planner.clone()) });
+    let done = sb.call(Request::TeamRestart { members: vec![], pane_id: Some(planner.clone()), resume: false, force: false });
     assert_eq!(outcome(&done, "planner"), Some(("running".into(), planner.clone())), "{done}");
     assert_eq!(outcome(&done, "reviewer"), Some(("running".into(), reopened.clone())), "{done}");
     let reviewer = reopened;

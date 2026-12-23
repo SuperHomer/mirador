@@ -1425,18 +1425,25 @@ export const agentFileSaveFields = (
   create: boolean,
 ) =>
   invoke<EditorCatalog>("agent_file_save_fields", { paneId, source, name, from, fields, create });
-/** What `team restart` did for a member: "restarted", "reopened", or why
- *  not ("running", "busy"). */
+/** What `team restart` did for a member: "restarted", "reopened",
+ *  "resumed", or why not ("running", "busy", "working", …), in words in
+ *  `why` when it was to be resumed. */
 export interface Restarted {
   name: string;
   pane: string;
   outcome: string;
+  why?: string;
 }
 /** Starts again the members of `paneId`'s team (`members` by name, all
  *  when empty) whose agent exited or whose pane was closed; a running
- *  member is left alone. */
-export const teamRestart = (members: string[], paneId: string | null) =>
-  invoke<Restarted[]>("team_restart", { members, paneId });
+ *  member is left alone — unless `resume`, which ends it and starts it
+ *  again in its pane, on its conversation, when it is idle or `force`. */
+export const teamRestart = (
+  members: string[],
+  paneId: string | null,
+  resume: boolean,
+  force: boolean,
+) => invoke<Restarted[]>("team_restart", { members, paneId, resume, force });
 export const agentFileDelete = (paneId: string, path: string) =>
   invoke<EditorCatalog>("agent_file_delete", { paneId, path });
 

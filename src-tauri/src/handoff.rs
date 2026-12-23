@@ -6,6 +6,24 @@ use cmux_core::handoff::{Candidate, Readiness};
 
 use crate::AppState;
 
+/// Where `pane`'s agent is (`cmux_core::handoff::readiness`). One being
+/// ended to be started again is starting.
+fn readiness(state: &AppState, pane: &str) -> Readiness {
+    let meta = state.meta.lock().unwrap();
+    let m = meta.get(pane);
+    if m.is_some_and(|m| m.is_ending()) {
+        return Readiness::Starting;
+    }
+    cmux_core::handoff::readiness(
+        m.is_some_and(|m| m.is_agent()),
+        m.is_some_and(|m| m.agent_live),
+        m.and_then(|m| m.agent_started_at).map(|t| t.elapsed()),
+        // No process on a remote is ever seen from here, as none is
+        // on Windows.
+        cmux_core::agents::AUTO_RESUME && !m.is_some_and(|m| m.remote_host.is_some()),
+    )
+}
+
 /// Waits, once the checks that refuse at once have passed, for the agent
 /// in `pane` while it is starting — launched, resumed or restored, its
 /// terminal running but its command not yet run, so that what is typed
@@ -14,19 +32,7 @@ use crate::AppState;
 /// agent forgotten meanwhile is one the app gave up on.
 fn wait_started(state: &AppState, pane: &str) -> Result<(), String> {
     loop {
-        let readiness = {
-            let meta = state.meta.lock().unwrap();
-            let m = meta.get(pane);
-            cmux_core::handoff::readiness(
-                m.is_some_and(|m| m.is_agent()),
-                m.is_some_and(|m| m.agent_live),
-                m.and_then(|m| m.agent_started_at).map(|t| t.elapsed()),
-                // No process on a remote is ever seen from here, as none is
-                // on Windows.
-                cmux_core::agents::AUTO_RESUME && !m.is_some_and(|m| m.remote_host.is_some()),
-            )
-        };
-        match readiness {
+        match readiness(state, pane) {
             Readiness::Ready => return Ok(()),
             Readiness::Starting => std::thread::sleep(std::time::Duration::from_millis(250)),
             Readiness::NeverStarted | Readiness::NotAgent => {
@@ -769,6 +775,11 @@ fn deliver(app: tauri::AppHandle, pane: String) {
         if status == Some(AgentStatus::NeedsYou) || (working && !pushed) || !state.pty.is_running(&pane) {
             continue;
         }
+        // Started again in place, its shell would take the message: the
+        // screen may still show the input box of the one before.
+        if readiness(state, &pane) == Readiness::Starting {
+            continue;
+        }
         let Ok(read) = crate::server::read_screen_at(&app, &pane, None, std::time::Duration::from_secs(2)) else {
             continue;
         };
@@ -1088,18 +1099,29 @@ fn wait_pasted(app: &tauri::AppHandle, pane: &str, before: String, chars: usize)
     }
 }
 
-/// Starts the agent in `pane` on a new conversation, by typing its
-/// harness's command for that. Refused, with what `team clear` reports
-/// and why, for a pane running no agent, one whose terminal has not
-/// started, one waiting on a person, showing a menu or no input box unless
-/// `force` (`screen_refusal`), and a harness with no such command. A working agent is not refused: the
-/// line waits for its turn to end, which is how a lead clears itself last.
-///
-/// `own` says the pane is the caller's: there, keys typed lately are the
-/// person typing this very command (`! mira team clear` in the lead's
-/// pane), not someone about to send a message, so they do not refuse it.
-/// A draft still does: the line would be merged into it.
-pub fn clear_pane(app: &tauri::AppHandle, pane: &str, own: bool, force: bool) -> Result<(), (&'static str, String)> {
+/// An agent [`undisturbed`] let through.
+pub struct Undisturbed {
+    pub status: Option<cmux_protocol::AgentStatus>,
+    pub harness: Option<cmux_protocol::Harness>,
+    /// Its screen shows it at work, which for Codex may be all that says
+    /// so. Not read when forced.
+    pub at_work: bool,
+}
+
+/// Whether `pane`'s agent runs, and nobody would be cut short by a command
+/// to it: what `team clear` and `team restart --resume` both ask first.
+/// Refused, as they report it and why, for a pane running no agent, one
+/// whose terminal has not started, and unless `force` one waiting on a
+/// person, showing a menu or no input box (`screen_refusal`), or with the
+/// person's draft or recent typing. `own` is [`clear_pane`]'s; `verb` is
+/// the command, for its words.
+pub fn undisturbed(
+    app: &tauri::AppHandle,
+    pane: &str,
+    own: bool,
+    force: bool,
+    verb: &str,
+) -> Result<Undisturbed, (&'static str, String)> {
     use tauri::Manager;
     let state = &*app.state::<AppState>();
     let agent = |state: &AppState| {
@@ -1115,8 +1137,8 @@ pub fn clear_pane(app: &tauri::AppHandle, pane: &str, own: bool, force: bool) ->
         return Err((
             "not running",
             match remote {
-                Some(host) => format!("it is not attached on {host} right now: clear again once its pane is back"),
-                None => "its terminal has not started yet: show its tab once, then clear again".into(),
+                Some(host) => format!("it is not attached on {host} right now: {verb} again once its pane is back"),
+                None => format!("its terminal has not started yet: show its tab once, then {verb} again"),
             },
         ));
     }
@@ -1124,15 +1146,35 @@ pub fn clear_pane(app: &tauri::AppHandle, pane: &str, own: bool, force: bool) ->
     // As it is once up, not as it was before the wait.
     let (status, harness) = agent(state)?;
     cmux_core::handoff::can_receive(status, force).map_err(|e| ("needs you", e))?;
+    let mut at_work = false;
     if !force {
         if let Some(why) = screen_refusal(app, pane, harness) {
-            return Err(("needs you", format!("it {why}, or clear with --force")));
+            return Err(("needs you", format!("it {why}, or {verb} with --force")));
         }
-        let (draft, typed, _) = person_in(app, state, pane, harness);
+        let (draft, typed, working) = person_in(app, state, pane, harness);
         if let Some(why) = cmux_core::handoff::person_busy(draft, typed && !own) {
-            return Err(("needs you", format!("{why}, or clear with --force")));
+            return Err(("needs you", format!("{why}, or {verb} with --force")));
         }
+        at_work = working;
     }
+    Ok(Undisturbed { status, harness, at_work })
+}
+
+/// Starts the agent in `pane` on a new conversation, by typing its
+/// harness's command for that. Refused, with what `team clear` reports
+/// and why, for a pane running no agent, one whose terminal has not
+/// started, one waiting on a person, showing a menu or no input box unless
+/// `force` (`screen_refusal`), and a harness with no such command. A working agent is not refused: the
+/// line waits for its turn to end, which is how a lead clears itself last.
+///
+/// `own` says the pane is the caller's: there, keys typed lately are the
+/// person typing this very command (`! mira team clear` in the lead's
+/// pane), not someone about to send a message, so they do not refuse it.
+/// A draft still does: the line would be merged into it.
+pub fn clear_pane(app: &tauri::AppHandle, pane: &str, own: bool, force: bool) -> Result<(), (&'static str, String)> {
+    use tauri::Manager;
+    let state = &*app.state::<AppState>();
+    let harness = undisturbed(app, pane, own, force, "clear")?.harness;
     let line = cmux_core::handoff::clear_line(harness).map_err(|e| ("no harness", e))?;
     let typing = Typing::start(state, pane);
     state.pty.write(pane, line.as_bytes()).map_err(|e| ("not running", e))?;

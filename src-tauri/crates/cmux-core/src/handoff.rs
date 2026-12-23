@@ -128,6 +128,21 @@ pub fn can_receive(status: Option<AgentStatus>, force: bool) -> Result<(), Strin
     Ok(())
 }
 
+/// Whether an agent with `status` may be ended to be started again: one at
+/// work would have its turn cut, one waiting on shells in the background
+/// would lose them.
+pub fn can_end(status: Option<AgentStatus>, force: bool) -> Result<(), String> {
+    match status {
+        Some(AgentStatus::Working) if !force => {
+            Err("it is at work: ending it would cut its turn. Try again once it is idle, or --force".into())
+        }
+        Some(AgentStatus::Background) if !force => {
+            Err("shells it started run in the background, and would end with it. Try again once they are done, or --force".into())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Whether a Codex here reads what is typed into it as keys, one per
 /// character: on Windows, whose console input has no bracketed paste
 /// (ConPTY drops its markers). A parameter where it is used, so both
@@ -1326,6 +1341,16 @@ mod tests {
             session: session.map(String::from),
             role: role.map(String::from),
         }
+    }
+
+    #[test]
+    fn only_an_agent_with_nothing_running_is_ended_unless_forced() {
+        for status in [AgentStatus::Working, AgentStatus::Background] {
+            assert!(can_end(Some(status), false).unwrap_err().contains("--force"), "{status:?}");
+            assert_eq!(can_end(Some(status), true), Ok(()), "{status:?}");
+        }
+        assert_eq!(can_end(Some(AgentStatus::Idle), false), Ok(()));
+        assert_eq!(can_end(None, false), Ok(()), "no hook said anything of it");
     }
 
     #[test]

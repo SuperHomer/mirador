@@ -78,7 +78,7 @@ fn a_team_starts_is_tracked_and_comes_back() {
             .find(|m| m["name"] == name)
             .and_then(|m| m["outcome"].as_str().map(String::from))
     };
-    let done = sb.call(Request::TeamRestart { members: vec![], pane_id: Some(pane_of(&sb, "planner")) });
+    let done = sb.call(Request::TeamRestart { members: vec![], pane_id: Some(pane_of(&sb, "planner")), resume: false, force: false });
     assert_eq!(outcome(&done, "planner").as_deref(), Some("running"));
     assert_eq!(outcome(&done, "reviewer-1").as_deref(), Some("busy"));
     assert_eq!(outcome(&done, "reviewer-2").as_deref(), Some("reopened"));
@@ -88,7 +88,7 @@ fn a_team_starts_is_tracked_and_comes_back() {
     // Idle again, it is restarted in its own pane.
     sb.type_into(&r1, "\x03");
     sb.wait_for("the sleep to end", LONG, || (!cmux_e2e::process_running("^sleep 307$")).then_some(()));
-    let done = sb.call(Request::TeamRestart { members: vec!["reviewer-1".into()], pane_id: Some(r1.clone()) });
+    let done = sb.call(Request::TeamRestart { members: vec!["reviewer-1".into()], pane_id: Some(r1.clone()), resume: false, force: false });
     assert_eq!(outcome(&done, "reviewer-1").as_deref(), Some("restarted"));
     let again = sb.nth_start(&r1, 2);
     assert_eq!(cmux_e2e::flag(&again, "--name").as_deref(), Some("reviewer-1"));
@@ -368,7 +368,7 @@ fn a_codex_member_gets_its_whole_long_prompt() {
     sb.wait_for("the coder running", LONG, || state(&sb, "coder").filter(|s| s == "running"));
     sb.type_into(&pane, "/exit\r");
     sb.wait_for("the coder exited", LONG, || state(&sb, "coder").filter(|s| s == "exited"));
-    sb.call(Request::TeamRestart { members: vec!["coder".into()], pane_id: Some(pane.clone()) });
+    sb.call(Request::TeamRestart { members: vec!["coder".into()], pane_id: Some(pane.clone()), resume: false, force: false });
     assert_eq!(instructions(&sb.nth_start(&pane, 2)), started);
 }
 
@@ -788,4 +788,251 @@ fn a_member_runs_mira_unasked_unless_its_role_says_not_to() {
     assert_eq!(verdicts, ["ask"]);
     assert!(sb.events("bash-ran", &quiet).is_empty(), "it ran without asking");
     assert!(!heard(&sb, "hello-from-quiet"), "the listener heard what was never allowed");
+}
+
+fn alive(pid: &serde_json::Value) -> bool {
+    std::process::Command::new("kill").args(["-0", &pid.to_string()]).output().is_ok_and(|o| o.status.success())
+}
+
+/// What `team restart` said of each member: its outcome and why.
+fn outcomes(out: &str) -> std::collections::HashMap<String, (String, String)> {
+    let done: serde_json::Value = serde_json::from_str(out).unwrap_or_else(|e| panic!("{e}: {out}"));
+    let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_string();
+    done["members"].as_array().unwrap().iter().map(|m| (text(&m["name"]), (text(&m["outcome"]), text(&m["why"])))).collect()
+}
+
+/// `team restart --resume` (#416): running members end and start again in
+/// their own panes, each on its conversation, with its role as it is now.
+/// One at work is left alone unless forced; one never spoken to has no
+/// conversation, and starts fresh; a stopped one comes back as it always
+/// did.
+#[test]
+fn a_running_team_restarts_in_its_conversations() {
+    e2e!();
+    let mut sb = Sandbox::new("resume");
+    // Long enough for a member to be found at work.
+    sb.set_env("E2E_TURN_MS", "6000");
+    sb.write(".mirador/roles/planner.md", "---\nmodel: opus\n---\nYou plan.\n");
+    sb.write(".mirador/roles/reviewer.md", "---\nmodel: haiku\n---\nYou review.\n");
+    sb.write(".mirador/roles/coder.md", "---\nharness: codex\n---\nYou code.\n");
+    sb.write(
+        ".mirador/teams/squad.md",
+        "---\nmembers:\n  - role: planner\n    lead: true\n  - role: reviewer\n    count: 4\n  - role: coder\n---\nShip small.\n",
+    );
+    sb.launch();
+    let first = sb.first_pane();
+    sb.call(Request::TeamStart { title: None, team: "squad".into(), task: None, pane_id: Some(first), host: None, dir: None, on: None, cwd: None });
+    sb.wait_for("the team", LONG, || sb.member("coder"));
+    let names = ["planner", "reviewer-1", "reviewer-2", "reviewer-3", "reviewer-4", "coder"];
+    let [planner, spoken, busy, unspoken, stopped, coder] = names.map(|n| pane_of(&sb, n));
+    for name in names {
+        sb.wait_for(&format!("{name} running"), LONG, || state(&sb, name).filter(|s| s == "running"));
+    }
+    let session = |pane: &str| {
+        let hooked = sb.wait_for("its session", LONG, || sb.events("hooked", pane).into_iter().next());
+        hooked["session"].as_str().unwrap().to_string()
+    };
+    let sessions = [&planner, &spoken, &busy, &unspoken].map(|p| session(p));
+    let send = |to: &str, message: &str| {
+        sb.call(Request::AgentSend {
+            now: false,
+            title: None,
+            to: to.into(),
+            message: message.into(),
+            pane_id: Some(stopped.clone()),
+            force: false,
+            card: None,
+        })
+    };
+    let status = |name: &str| sb.member(name).and_then(|m| m["status"].as_str().map(String::from));
+
+    // Four have had a turn; one of them is on its second; one has exited.
+    for name in ["planner", "reviewer-1", "reviewer-2", "coder"] {
+        send(name, "hello there");
+    }
+    for pane in [&planner, &spoken, &busy] {
+        sb.wait_for("the first turn to end", LONG, || sb.events("turn-done", pane).into_iter().next());
+    }
+    sb.wait_for_screen(&coder, "the coder's turn to end", LONG, |s| s.contains("got: "));
+    sb.wait_for("the coder idle", LONG, || status("coder").filter(|s| s == "idle"));
+    sb.type_into(&stopped, "/exit\r");
+    sb.wait_for("reviewer-4 exited", LONG, || state(&sb, "reviewer-4").filter(|s| s == "exited"));
+    let team = sb.teams()[0].clone();
+    let started = |pane: &str, n: usize| sb.events("start", pane).get(n - 1).cloned();
+    let old = [&planner, &spoken, &unspoken, &coder].map(|p| started(p, 1).unwrap()["pid"].clone());
+
+    // Its role edited since: a restart picks that up.
+    sb.write(".mirador/roles/reviewer.md", "---\nmodel: haiku\n---\nYou review twice.\n");
+    sb.call(Request::AgentSend {
+        now: false, title: None, to: "reviewer-1".into(), message: "!ask".into(), pane_id: None, force: false, card: None,
+    });
+    sb.wait_for("reviewer-1 to need you", LONG, || status("reviewer-1").filter(|s| s == "needsYou"));
+    let (code, out, err) = sb.mira(Some(&planner), &["--json", "team", "restart", "--resume", "reviewer-1"]);
+    assert_eq!(code, 0, "{err}");
+    let of = outcomes(&out);
+    assert_eq!(of["reviewer-1"].0, "needs you", "{of:?}");
+    assert!(of["reviewer-1"].1.contains("waiting on a person"), "{of:?}");
+    assert!(alive(&old[1]), "one waiting on a person is left running");
+    // Answered: any turn moves it on.
+    sb.call(Request::AgentSend {
+        now: false, title: None, to: "reviewer-1".into(), message: "yes".into(), pane_id: None, force: true, card: None,
+    });
+    sb.wait_for("reviewer-1's second turn to end", LONG, || (sb.events("turn-done", &spoken).len() == 2).then_some(()));
+
+    send("reviewer-2", "more work");
+    sb.wait_for("reviewer-2 at work", LONG, || status("reviewer-2").filter(|s| s == "working"));
+    let (code, out, err) = sb.mira(Some(&planner), &["--json", "team", "restart", "--resume"]);
+    assert_eq!(code, 0, "team restart --resume: {err}");
+    // The end of an old process, reported only now: the pane's session is
+    // the same one, and must not be forgotten for it.
+    sb.call(Request::AgentSession {
+        pane_id: Some(spoken.clone()),
+        tty: None,
+        agent: "claude".into(),
+        session_id: Some(sessions[1].clone()),
+        job: None,
+        event: Some("session-end".into()),
+        source: None,
+        notification_type: None,
+        message: None,
+        transcript_path: None,
+        model: None,
+        context_tokens: None,
+        context_window: None,
+        config_dir: None,
+        reason: Some("prompt_input_exit".into()),
+        input_messages: vec![],
+        turn_id: None,
+        cwd: None,
+    });
+
+    let of = outcomes(&out);
+    for (name, outcome) in [
+        ("planner", "resumed"),
+        ("reviewer-1", "resumed"),
+        ("reviewer-2", "working"),
+        ("reviewer-3", "restarted"),
+        ("reviewer-4", "restarted"),
+        ("coder", "resumed"),
+    ] {
+        assert_eq!(of[name].0, outcome, "{name}: {of:?}");
+    }
+    assert!(of["reviewer-2"].1.contains("at work"), "{of:?}");
+    for pid in &old {
+        assert!(!alive(pid), "the old process {pid} is gone before its member starts again");
+    }
+    let busy_pid = started(&busy, 1).unwrap()["pid"].clone();
+    assert!(alive(&busy_pid) && sb.events("start", &busy).len() == 1, "a member at work is untouched");
+
+    // The same tab, seats and panes.
+    let places = |team: &serde_json::Value| -> Vec<(String, String)> {
+        let text = |v: &serde_json::Value| v.as_str().unwrap().to_string();
+        team["members"].as_array().unwrap().iter().map(|m| (text(&m["name"]), text(&m["pane"]))).collect()
+    };
+    let now = sb.teams()[0].clone();
+    assert_eq!((&now["tabId"], places(&now)), (&team["tabId"], places(&team)));
+
+    // Each on its own conversation, as itself.
+    for (name, pane, session) in [("planner", &planner, Some(&sessions[0])), ("reviewer-1", &spoken, Some(&sessions[1])), ("reviewer-3", &unspoken, None), ("reviewer-4", &stopped, None)] {
+        let args = sb.nth_start(pane, 2);
+        assert_eq!(cmux_e2e::flag(&args, "--resume").as_ref(), session, "{name}: {args:?}");
+        assert_eq!(cmux_e2e::flag(&args, "--name").as_deref(), Some(name), "{args:?}");
+        let prompt = std::fs::read_to_string(cmux_e2e::flag(&args, "--append-system-prompt-file").unwrap()).unwrap();
+        let role = if name == "planner" { "You plan.\n\n# Your team: squad" } else { "You review twice.\n\n# Your team: squad" };
+        assert!(prompt.starts_with(role), "{name}: {prompt}");
+    }
+    let resumed = sb.wait_for("the coder's second start", LONG, || started(&coder, 2));
+    let thread = format!("{:08x}-0000-4000-8000-000000000001", old[3].as_u64().unwrap());
+    assert_eq!((&resumed["args"][0], &resumed["args"][1]), (&"resume".into(), &thread.into()), "{resumed}");
+
+    // Still members a few of the poller's ticks later (every 2 s), and
+    // their terminals take what is typed.
+    std::thread::sleep(Duration::from_secs(7));
+    for name in names {
+        assert_eq!(state(&sb, name).as_deref(), Some("running"), "{name} a few seconds on");
+    }
+    let agents = sb.call(Request::AgentList)["agents"].clone();
+    let role = agents.as_array().unwrap().iter().find(|a| a["paneId"] == spoken.as_str()).map(|a| a["role"].clone());
+    assert_eq!(role, Some("reviewer".into()), "{agents}");
+    send("reviewer-1", "are you back");
+    let pid = started(&spoken, 2).unwrap()["pid"].clone();
+    sb.wait_for("the resumed reviewer-1 to answer", LONG, || sb.events("turn-done", &spoken).into_iter().find(|e| e["pid"] == pid));
+
+    // At work, and forced: its turn is cut, and its card ends with it.
+    sb.wait_for("reviewer-2 idle", LONG, || status("reviewer-2").filter(|s| s == "idle"));
+    send("reviewer-2", "one more thing");
+    sb.wait_for("reviewer-2 at work again", LONG, || status("reviewer-2").filter(|s| s == "working"));
+    let (code, out, err) = sb.mira(Some(&planner), &["--json", "team", "restart", "--resume", "--force", "reviewer-2"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(outcomes(&out)["reviewer-2"].0, "resumed", "{out}");
+    assert!(!alive(&busy_pid));
+    assert_eq!(cmux_e2e::flag(&sb.nth_start(&busy, 2), "--resume").as_ref(), Some(&sessions[2]));
+    let cards = sb.call(Request::TaskList { all: false, pane_id: Some(planner.clone()) });
+    let card = cards["cards"].as_array().unwrap().iter().find(|c| c["title"] == "one more thing").cloned();
+    assert_eq!(card.map(|c| c["column"].clone()), Some("done".into()), "{cards}");
+}
+
+/// The same with `persistSessions` on: the old session holder is gone
+/// before the new one takes its place, and the pane is held again, not run
+/// by the app for want of one. The reviewer was started again by hand on
+/// another account (`CLAUDE_CONFIG_DIR`): it resumes on that one.
+#[test]
+fn a_held_team_restarts_in_its_conversations() {
+    e2e!();
+    let mut sb = Sandbox::new("resume-held");
+    std::fs::write(
+        sb.config.join("mirador/mirador.json"),
+        serde_json::json!({ "persistSessions": true, "defaultCwd": sb.project }).to_string(),
+    )
+    .unwrap();
+    let account = sb.home.join(".claude-work");
+    std::fs::create_dir_all(&account).unwrap();
+    sb.write(".mirador/roles/planner.md", "---\nmodel: opus\n---\nYou plan.\n");
+    sb.write(".mirador/roles/reviewer.md", "---\nmodel: haiku\n---\nYou review.\n");
+    sb.write(".mirador/teams/pair.md", "---\nmembers:\n  - role: planner\n    lead: true\n  - role: reviewer\n---\nShip small.\n");
+    sb.launch();
+    let first = sb.first_pane();
+    sb.call(Request::TeamStart { title: None, team: "pair".into(), task: None, pane_id: Some(first), host: None, dir: None, on: None, cwd: None });
+    sb.wait_for("the team", LONG, || sb.member("reviewer"));
+    let [planner, reviewer] = ["planner", "reviewer"].map(|n| pane_of(&sb, n));
+    for name in ["planner", "reviewer"] {
+        sb.wait_for(&format!("{name} running"), LONG, || state(&sb, name).filter(|s| s == "running"));
+    }
+    // Its process runs before it reads its terminal.
+    sb.wait_for_screen(&reviewer, "its input box", LONG, |s| s.contains("❯ "));
+    sb.type_into(&reviewer, "/exit\r");
+    sb.wait_for("the reviewer exited", LONG, || state(&sb, "reviewer").filter(|s| s == "exited"));
+    sb.type_into(&reviewer, &format!("CLAUDE_CONFIG_DIR='{}' claude\r", account.display()));
+    sb.wait_for("the reviewer running again", LONG, || state(&sb, "reviewer").filter(|s| s == "running"));
+
+    let mut sessions = Vec::new();
+    for (pane, n) in [(&planner, 1), (&reviewer, 2)] {
+        let hooked = sb.wait_for("each member's session", LONG, || sb.events("hooked", pane).get(n - 1).cloned());
+        sessions.push(hooked["session"].as_str().unwrap().to_string());
+        sb.wait_for_screen(pane, "its input box", LONG, |s| s.contains("fake claude ready"));
+        sb.call(Request::AgentSend { now: false, title: None, to: pane.clone(), message: "hello".into(), pane_id: None, force: false, card: None });
+        sb.wait_for("its turn to end", LONG, || sb.events("turn-done", pane).into_iter().next());
+    }
+    // `type_into` is the person typing: they are done.
+    let of = sb.wait_for("both resumed", LONG, || {
+        let asked = std::time::Instant::now();
+        let (code, out, err) = sb.mira(Some(&planner), &["--json", "team", "restart", "--resume"]);
+        assert_eq!(code, 0, "team restart --resume: {err}");
+        assert!(asked.elapsed() < Duration::from_secs(8), "each end is noticed, not waited out: {:?}", asked.elapsed());
+        let of = outcomes(&out);
+        (of["reviewer"].0 != "needs you").then_some(of)
+    });
+    assert_eq!(of["reviewer"].0, "resumed", "{of:?}");
+    for (pane, n, session) in [(&planner, 2, &sessions[0]), (&reviewer, 3, &sessions[1])] {
+        assert_eq!(cmux_e2e::flag(&sb.nth_start(pane, n), "--resume").as_ref(), Some(session));
+        assert!(cmux_e2e::process_running(&format!("__hold --pane {pane}")), "held again");
+        for old in &sb.events("start", pane)[..n - 1] {
+            assert!(!alive(&old["pid"]), "{old}");
+        }
+    }
+    let last = sb.events("start", &reviewer).pop().unwrap();
+    assert_eq!(last["claudeConfigDir"], account.to_string_lossy().as_ref(), "{last}");
+    for name in ["planner", "reviewer"] {
+        sb.wait_for(&format!("{name} running"), LONG, || state(&sb, name).filter(|s| s == "running"));
+    }
 }

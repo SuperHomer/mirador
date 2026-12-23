@@ -39,7 +39,7 @@ export function restart(confirm: Confirm): Promise<string> {
   return Promise.all(
     // Those members by name, in their tab: any of its panes names the
     // team, and its focused one is still there.
-    runs.map((r) => teamRestart(r.stopped, r.tab.focusedPane)),
+    runs.map((r) => teamRestart(r.stopped, r.tab.focusedPane, false, false)),
   ).then((done) => {
     const outcomes = done.flat().map((d) => `${d.name} ${d.outcome}`);
     return outcomes.length ? outcomes.join(", ") : "Nothing restarted";

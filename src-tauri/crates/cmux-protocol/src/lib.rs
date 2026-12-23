@@ -940,12 +940,19 @@ pub enum Request {
         title: Option<String>,
     },
     /// Starts again the members of `pane_id`'s team whose agent has exited
-    /// or whose pane was closed — `members` by name, or all of them.
+    /// or whose pane was closed — `members` by name, or all of them. With
+    /// `resume`, the running ones too: each is ended and started again in
+    /// its pane, on its conversation. Not one at work or waiting on a
+    /// person, unless `force`.
     TeamRestart {
         #[serde(default)]
         members: Vec<String>,
         #[serde(default)]
         pane_id: Option<String>,
+        #[serde(default)]
+        resume: bool,
+        #[serde(default)]
+        force: bool,
     },
     /// `AgentClear` for every running member of `pane_id`'s team, the lead
     /// last.

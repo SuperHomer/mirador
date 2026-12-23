@@ -157,6 +157,85 @@ fn resume_launch(
     Ok(launch)
 }
 
+/// How a running member starts again in its pane: on its conversation, or
+/// fresh when there was none to resume.
+pub(crate) struct Again {
+    launch: crate::commands::Launch,
+    cwd: Option<String>,
+    pub resumed: bool,
+}
+
+/// Works out how `seat`'s running agent starts again, on the prompt and
+/// limits its role has now, before anything of it is ended. Refused, as
+/// `team restart` reports it and why, when its conversation cannot be
+/// read — it would be lost — or its role cannot be started.
+///
+/// One never spoken to has no conversation yet, only an id its harness
+/// saved nothing under, and a resume of that fails: it starts fresh.
+/// Claude Code writes its transcript with the first message, and Codex may
+/// hold no rollout before its own, when nothing has recorded a thread.
+pub(crate) fn start_again(
+    state: &AppState,
+    seat: &TeamSeat,
+    catalog: &cmux_protocol::RoleCatalog,
+    roster: &[cmux_protocol::PromptLayer],
+) -> Result<Again, (&'static str, String)> {
+    let mut m = state.meta.lock().unwrap().get(&seat.pane).cloned().ok_or(("not running", "its pane was closed".to_string()))?;
+    m.fill_config_dir_from_transcript(cmux_core::claude_integration::claude_dir().as_deref());
+    let codex = m.harness() == Some(Harness::Codex);
+    let unspoken = if codex {
+        cfg!(unix)
+            && m.agent_session.is_none()
+            && m.agent_pid.is_some_and(|pid| cmux_core::codex_trail::open_rollout(pid) == Err(0))
+    } else {
+        cmux_core::agents::lost_conversation(m.agent_session.as_deref(), m.agent_transcript.as_deref()).is_some()
+    };
+    // A lost one is read all the same: a `claude --bg`'s is refused.
+    let member = if codex && unspoken {
+        None
+    } else {
+        let member = member_of(state, &seat.pane, &seat.name, Some(seat.role.clone()), seat.lead).map_err(|e| ("no conversation", e))?;
+        (!unspoken).then_some(member)
+    };
+    let cwd = m.cwd.clone();
+    let launch = match &member {
+        Some(member) => resume_launch(member, catalog, cwd.as_deref(), roster),
+        None => prepare_launch(Some(&seat.role), Harness::Claude, Some(catalog), cwd.as_deref(), roster, Some(&seat.name), None, None),
+    };
+    let mut launch = launch.map_err(|e| ("cannot start", e))?;
+    if let Some(member) = &member {
+        launch.session = cmux_core::agents::hook_record(member.harness, &member.session, None);
+    }
+    // In the config directory its session is kept in, as a restored pane's
+    // resume is (`lib.rs`), its hooks there repaired before it reads them.
+    if let Some(dir) = m.local_config_dir().filter(|_| launch.harness == Harness::Claude) {
+        launch.input = cmux_core::pty::shell::with_env("CLAUDE_CONFIG_DIR", dir, &launch.input);
+        if state.repaired_claude_dirs.lock().unwrap().insert(dir.to_string()) {
+            crate::commands::repair_claude_hooks_in(dir);
+        }
+    }
+    Ok(Again { launch, cwd, resumed: member.is_some() })
+}
+
+/// Marks `m`, whose agent has ended, as the pane `again` starts in. What
+/// says where its conversation is stays: only the new agent's first hook
+/// reports it again, and the app may quit before.
+pub(crate) fn mark_again(m: &mut cmux_core::state::PaneMeta, again: Again) {
+    let (config_dir, transcript, ends_reported) = (m.agent_config_dir.take(), m.agent_transcript.take(), m.agent_ends_reported);
+    m.clear_agent();
+    m.command = None;
+    let claude = again.launch.harness == Harness::Claude;
+    mark_launched(m, again.launch, again.cwd);
+    m.agent_restart = Some(cmux_core::state::AgentRestart::Starting);
+    if claude {
+        m.agent_config_dir = config_dir;
+        if again.resumed {
+            m.agent_transcript = transcript;
+            m.agent_ends_reported = ends_reported;
+        }
+    }
+}
+
 /// Opens the team save `name` in a tab of its own, as `team start` lays a
 /// team out, each member resuming its conversation where it was saved.
 /// Returns the tab's id.

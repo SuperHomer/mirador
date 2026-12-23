@@ -152,6 +152,15 @@ pub fn is_alive(pane_id: &str) -> bool {
     conn::is_alive(&socket_path(pane_id))
 }
 
+/// Whether nothing is left of this pane's holder, so a new one can take its
+/// place. On unix its socket file must be gone too: a holder stops
+/// answering a moment before it removes that file, and would take a new
+/// holder's away.
+pub fn is_gone(pane_id: &str) -> bool {
+    let socket = socket_path(pane_id);
+    !conn::is_alive(&socket) && (cfg!(windows) || !socket.exists())
+}
+
 /// Pane ids with a live holder at this user's location.
 pub fn live_panes() -> Vec<String> {
     conn::live_panes(&location())
