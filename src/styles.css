@@ -1721,6 +1721,13 @@ body,
   pointer-events: none;
 }
 
+/* The terminal a file tree's rows would be dropped on, in the page's own
+   coordinates, over whatever it is drawn in. */
+.pane-drop.file-drop {
+  position: fixed;
+  z-index: 30;
+}
+
 .divider.row {
   cursor: col-resize;
 }

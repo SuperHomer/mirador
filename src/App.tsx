@@ -7,7 +7,6 @@ import {
   getConfig,
   WorkspaceSnapshot,
   ResolvedConfig,
-  sendFiles,
   setMenuActions,
 } from "./bindings";
 import { paneIds, useWorkspaceStore } from "./state/workspaceStore";
@@ -35,6 +34,7 @@ import {
   readScreenText,
   saveAllScrollbacks,
 } from "./terminal/registry";
+import { dropFiles, paneAt } from "./terminal/dropFiles";
 import { FindBar } from "./terminal/FindBar";
 import { renderedMarkdown } from "./markdown/MarkdownPane";
 import { renderedFileTree } from "./filetree/FileTreePane";
@@ -133,15 +133,8 @@ export default function App() {
       // zoom on macOS.
       const scale = (await getCurrentWindow().scaleFactor()) * (useConfigStore.getState().config?.uiScale ?? 1);
       const { x, y } = e.payload.position.toLogical(scale);
-      const pane = document
-        .elementFromPoint(x, y)
-        ?.closest<HTMLElement>("[data-pane]")?.dataset.pane;
-      if (!pane) return;
-      // Rust answers what to type: the paths themselves in a local pane,
-      // the copies it sent there in an SSH pane, quoted for its shell.
-      void sendFiles(pane, e.payload.paths)
-        .then((text) => getTerminal(pane)?.paste(text))
-        .catch((err) => reportFailure("Drop files", err));
+      const pane = paneAt(x, y)?.dataset.pane;
+      if (pane) dropFiles(pane, e.payload.paths);
     });
     // `mira send-file`: typed by the terminal, as a drop is, so xterm
     // brackets it only for a program that asked for bracketed paste.

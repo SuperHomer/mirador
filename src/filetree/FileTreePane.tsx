@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   FileTree,
   FileTreeNode,
@@ -12,7 +13,9 @@ import { useConfigStore } from "../state/configStore";
 import { isMac } from "../keymap/accelerator";
 import { reportFailure } from "../state/uiStore";
 import { paneIds, useWorkspaceStore } from "../state/workspaceStore";
+import { dropFiles, paneAt } from "../terminal/dropFiles";
 import { getTerminal, lastFocusedTerminal } from "../terminal/registry";
+import { pressDrag } from "../layout/pressDrag";
 import { diffTheme } from "../diff/DiffPane";
 import { FileIcon } from "./FileIcon";
 import { FileInfo, readInfoOpen, rememberInfoOpen, renderedInfo } from "./FileInfo";
@@ -165,6 +168,12 @@ const adds = (e: React.MouseEvent) => (isMac ? e.metaKey : e.ctrlKey);
 /** A click that selects, or asks for a menu, and does nothing else. */
 const modified = (e: React.MouseEvent) => e.shiftKey || e.metaKey || e.ctrlKey;
 
+/** Cmd held on macOS, Ctrl elsewhere, and not the other. */
+const withMod = (e: React.KeyboardEvent) => (isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey);
+
+/** Cmd+Enter on macOS, Ctrl+Enter elsewhere. */
+const isSend = (e: React.KeyboardEvent) => withMod(e) && !e.shiftKey && !e.altKey && e.key === "Enter";
+
 /**
  * Cmd+C on macOS, Ctrl+C elsewhere, with Alt or without. By the letter, for
  * a layout that has C on another key; with Alt by the key as well, since
@@ -172,7 +181,7 @@ const modified = (e: React.MouseEvent) => e.shiftKey || e.metaKey || e.ctrlKey;
  * a letter: "ć" on that key, on a Polish layout.
  */
 const isCopy = (e: React.KeyboardEvent) =>
-  (isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey) &&
+  withMod(e) &&
   !e.shiftKey &&
   !e.getModifierState("AltGraph") &&
   (e.key.toLowerCase() === "c" || (e.altKey && e.code === "KeyC"));
@@ -186,6 +195,16 @@ const absolutePath = (root: string, path: string) => {
 
 /** How long after a letter the next one still adds to it, in ms. */
 const TYPE_AHEAD_MS = 500;
+
+/** The terminal pane at a point, which a drag of rows can be dropped on:
+ *  its id, and where to draw that it would. Null over anything else. */
+const dropTargetAt = ({ clientX, clientY }: PointerEvent) => {
+  const el = paneAt(clientX, clientY);
+  const pane = el?.dataset.pane;
+  if (!el || !pane || !getTerminal(pane)) return null;
+  const { left, top, width, height } = el.getBoundingClientRect();
+  return { pane, left, top, width, height };
+};
 
 /**
  * The files of a pane's repository, or of its directory outside one, each
@@ -204,6 +223,8 @@ export function FileTreePane({ paneId, root, focused, visible, walled = false }:
   const [open, setOpen] = useState<Set<string>>(new Set());
   const [selection, setSelection] = useState(NONE);
   const { cursor } = selection;
+  /** Where the rows being dragged would land, over a terminal. */
+  const [dropTarget, setDropTarget] = useState<ReturnType<typeof dropTargetAt>>(null);
   const [infoOpen, setInfoOpen] = useState(readInfoOpen);
   const paneRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -265,6 +286,9 @@ export function FileTreePane({ paneId, root, focused, visible, walled = false }:
     [rows, selection.paths],
   );
 
+  const selectedRef = useRef(selectedPaths);
+  selectedRef.current = selectedPaths;
+
   const cursorRow = () =>
     cursor === null ? null : bodyRef.current?.querySelector<HTMLElement>('[role="treeitem"][tabindex="0"]');
 
@@ -317,6 +341,35 @@ export function FileTreePane({ paneId, root, focused, visible, walled = false }:
     });
   }, []);
 
+  /** A press on a row, which may become a drag onto a terminal: of every
+   *  selected row, or of this one alone when it is not selected. */
+  const grab = useCallback(
+    (path: string, down: React.PointerEvent<HTMLElement>) => {
+      // macOS's press for the context menu.
+      if (isMac && down.ctrlKey) return;
+      let dragged: string[] | null = null;
+      pressDrag(down, {
+        move: (e) => {
+          if (!dragged) {
+            dragged = selectedRef.current.includes(path) ? selectedRef.current : [path];
+            // The press put the keyboard on this row: the cursor goes too.
+            setSelection((sel) => (sel.paths.has(path) ? { ...sel, cursor: path } : only(path)));
+          }
+          setDropTarget(dropTargetAt(e));
+        },
+        drop: (e) => {
+          setDropTarget(null);
+          const target = dropTargetAt(e);
+          // Not from a tree closed since.
+          if (!dragged || !target || !paneRef.current) return;
+          dropFiles(target.pane, dragged.map((p) => absolutePath(root, p)));
+        },
+        cancel: () => setDropTarget(null),
+      });
+    },
+    [root],
+  );
+
   const toggle = useCallback((path: string) => {
     setOpen((prev) => {
       const next = new Set(prev);
@@ -347,6 +400,13 @@ export function FileTreePane({ paneId, root, focused, visible, walled = false }:
   const toggleInfo = () => {
     rememberInfoOpen(!infoOpen);
     setInfoOpen(!infoOpen);
+  };
+
+  /** The terminal of this tab that had the keyboard last. */
+  const lastTerminal = () => {
+    const tabs = useWorkspaceStore.getState().snapshot?.tabs ?? [];
+    const panes = tabs.map((t) => paneIds(t.root)).find((ids) => ids.includes(paneId));
+    return panes && lastFocusedTerminal(panes);
   };
 
   /** What a key does to the tree; false when it is not the tree's. */
@@ -417,10 +477,7 @@ export function FileTreePane({ paneId, root, focused, visible, walled = false }:
             setSelection(NONE);
             return true;
           }
-          const tab = useWorkspaceStore
-            .getState()
-            .snapshot?.tabs.find((t) => paneIds(t.root).includes(paneId));
-          const terminal = tab && lastFocusedTerminal(paneIds(tab.root));
+          const terminal = lastTerminal();
           if (!terminal) return false;
           void focusPane(terminal);
           // Itself too: the pane may be the focused one already, and then
@@ -463,6 +520,12 @@ export function FileTreePane({ paneId, root, focused, visible, walled = false }:
       const paths = e.altKey ? selectedPaths.map((path) => absolutePath(root, path)) : selectedPaths;
       if (paths.length > 0) {
         navigator.clipboard.writeText(paths.join("\n")).catch((err) => reportFailure("Copy paths", err));
+      }
+    } else if (isSend(e)) {
+      if (!e.repeat && selectedPaths.length > 0) {
+        const terminal = lastTerminal();
+        if (terminal) dropFiles(terminal, selectedPaths.map((path) => absolutePath(root, path)));
+        else reportFailure("Drop files", "this tab has no terminal");
       }
     } else if (e.metaKey || e.ctrlKey || e.altKey || e.nativeEvent.isComposing || !press(e)) return;
     e.preventDefault();
@@ -541,6 +604,7 @@ export function FileTreePane({ paneId, root, focused, visible, walled = false }:
                   selected={selection.paths.has(node.path)}
                   tabStop={node.path === (cursor ?? first)}
                   onPick={pick}
+                  onGrab={grab}
                   onToggle={toggle}
                   onOpenFile={openFile}
                   onOpenDiff={openDiff}
@@ -566,6 +630,16 @@ export function FileTreePane({ paneId, root, focused, visible, walled = false }:
           onToggle={toggleInfo}
         />
       )}
+      {dropTarget &&
+        // Over the page: the target may be in another tab's frame, on a
+        // board drawn at another scale.
+        createPortal(
+          <div
+            className="pane-drop file-drop"
+            style={{ left: dropTarget.left, top: dropTarget.top, width: dropTarget.width, height: dropTarget.height }}
+          />,
+          document.body,
+        )}
     </div>
   );
 }
@@ -596,6 +670,7 @@ const Row = memo(function Row({
   selected,
   tabStop,
   onPick,
+  onGrab,
   onToggle,
   onOpenFile,
   onOpenDiff,
@@ -609,6 +684,7 @@ const Row = memo(function Row({
   /** The one row Tab stops at: the cursor's, else the first. */
   tabStop: boolean;
   onPick: (path: string, e?: React.MouseEvent) => void;
+  onGrab: (path: string, down: React.PointerEvent<HTMLElement>) => void;
   onToggle: (path: string) => void;
   onOpenFile: (path: string) => void;
   onOpenDiff: (path: string) => void;
@@ -630,6 +706,7 @@ const Row = memo(function Row({
       aria-selected={selected}
       aria-expanded={node.dir ? expanded : undefined}
       tabIndex={tabStop ? 0 : -1}
+      onPointerDown={(e) => onGrab(node.path, e)}
       onMouseDown={(e) => {
         if (!e.shiftKey) return;
         // Or it would select the page's text up to here. The press then
