@@ -107,10 +107,13 @@ downloads, the feature tour and the keybinding reference.
   files, `.gitignore`d ones left out
 - **File tree panes** (`mira tree [dir]`, *Pane: Open File Tree*): the
   files of a pane's repository from its root — or of its directory outside
-  one — each marked with git's status, a dot on a folder with a change
-  inside, `.gitignore`d ones left out. Click a file to open it in your
+  one — each with an icon for its type and git's status, a dot on a folder
+  with a change inside, `.gitignore`d ones left out. A click selects a
+  row, and *Info* under the rows says what it is: type, size, last change,
+  lines added and removed. A double-click opens a file in your
   `externalEditor`; a changed file's *diff* button opens the diff of that
-  file alone
+  file alone. Drag the selected rows onto a terminal to type their paths
+  there, or do it all [from the keyboard](#in-a-file-tree)
 - **Account usage**, always in the sidebar: a row per Claude Code or
   Codex account you use, and Antigravity's weekly quota, its most used limit filling up; open one for its
   plan, reset times and tokens over 5 hours and 7 days, with a cost for
@@ -438,6 +441,41 @@ In a pane running Claude Code, Shift+Enter starts a new line, as it does
 in Claude Code elsewhere, instead of sending the message: Mirador sends it
 as Alt/Option+Enter, which Claude Code reads as a new line. In a shell or
 another agent, Shift+Enter is Enter, as before.
+
+### In a file tree
+
+While a file tree has the keyboard, these are its own, and not rebindable:
+
+| macOS | Windows / Linux | Action |
+|---|---|---|
+| ↑ / ↓, Home / End, PgUp / PgDn | the same | move to a row |
+| Shift with any of those, or Shift+click | the same | select every row from where the selection started |
+| ⌘click | Ctrl+click | add a row to the selection, or take it out |
+| → / ← | the same | unfold a folder, then go to its first row / fold it, then go to its parent |
+| Enter, or double-click | the same | open the file in your `externalEditor`; fold or unfold a folder |
+| `d` | the same | diff of a changed file |
+| a letter, or the start of a name | the same | go to the next row that starts with it |
+| Space | the same | select the current row alone |
+| ⌘C | Ctrl+C | copy the selected paths, relative to the tree's root, one per line |
+| ⌘⌥C | Ctrl+Alt+C | the same, as absolute paths |
+| ⌘Enter, or drag onto a terminal | Ctrl+Enter, or drag onto a terminal | type the selected absolute paths into a terminal |
+| Esc | the same | clear the selection; again, back to the terminal |
+
+With several rows selected, Enter and `d` act on the current one alone, the
+last you moved to or clicked. Letters typed within half a second of each
+other make one name, so a `d` in the middle of one is a letter, as is
+Shift+D; so is a `d` on a folder or an unchanged file.
+
+⌘/Ctrl+Enter types into the terminal of the tab that last had the
+keyboard, a drag into the one you drop on, a tile of the wall included.
+Both do what dropping files from Finder or Explorer does, and the keyboard
+stays in the tree. Paths are quoted for the shell. An SSH pane gets a copy
+of each file, sent to its remote, and the copy's path is typed; it refuses
+a folder, and with one selected sends nothing. From Windows, sending to an
+SSH pane is not supported yet.
+
+`"fileTreeIcons": false` in `mirador.json`, also in Settings, takes the
+icons off the rows.
 
 ### The menu bar (macOS)
 

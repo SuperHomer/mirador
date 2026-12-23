@@ -400,15 +400,33 @@ directory with a change under it. Outside a repository it lists the
 directory, hidden entries left out. Without a directory it takes the
 calling pane's; a directory inside a repository shows the whole
 repository, from its root. A relative path is taken from the directory
-`mira` runs in. It lists again whenever the pane regains focus. Clicking
-a file opens it in your editor (`externalEditor`); a changed file's
-*diff* opens the diff of that file alone, as `mira diff --path` does.
+`mira` runs in. It lists again whenever the pane regains focus. A click
+selects a row, and the info panel under the rows says what it is; a
+double-click opens a file in the human's editor (`externalEditor`), and a
+changed file's *diff* opens the diff of that file alone, as `mira diff
+--path` does. The human can also drop the selected rows onto your pane,
+which types their absolute paths into it, as `mira send-file` does.
 With `--tab`, a pane already on that root is focused and its pane id
 printed; without it, a new split always opens. A remote pane's directory
 is not on this computer, so a tree from one needs a directory.
 `mira read-screen --pane <id>` on a file tree pane prints the rows it
-shows — each name, then its status letter — with folded directories'
-files left out, as on screen.
+shows, a line each: `> ` before a selected one, which tells you what the
+human is pointing at, then `▸` or `▾` for a folded or unfolded directory,
+the name, and the status letter. A folded directory's files are left out,
+as on screen. While the info panel is open, a blank line and what it says
+follow, a line for each fact — or `3 selected`, with several rows:
+
+```
+> ▸ sub
+    .gitignore
+    clean.txt
+    edited.txt M
+    new.txt U
+
+sub
+Folder
+1 file
+```
 
 ```bash
 mira settings                  # mirador.json's settings, where editorOpensIn says
