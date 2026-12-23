@@ -850,7 +850,7 @@ each other — and `team resume` refuses an agent's save, `agent resume` a
 team's. `agent save` names a save after what the agent goes by.
 
 Built in: Mirador ships the `omakase` team, its roles `omakase-planner`,
-`omakase-worker` (Claude Code, `claude-opus-5-5`) and `omakase-reviewer`
+`omakase-worker` (Claude Code, `claude-opus-5-6`) and `omakase-reviewer`
 (Codex, `gpt-6-luna`), and the `omakase` way of working
 (`src-tauri/crates/cmux-core/builtin/`). They are listed with source
 `builtin`, below `agentRoles` and every file: a file or entry of the same

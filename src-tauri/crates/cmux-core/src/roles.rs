@@ -530,7 +530,7 @@ pub fn set_way_fields(text: &str, fields: &WayFields) -> Result<String, String> 
 pub fn role_choices() -> Vec<HarnessChoices> {
     let models: fn(Harness) -> &'static [&'static str] = |h| match h {
         // `--model` takes an alias or a full name.
-        Harness::Claude => &["opus", "sonnet", "haiku", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
+        Harness::Claude => &["opus", "sonnet", "haiku", "claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"],
         // What the built-in reviewer and the live tests run.
         Harness::Codex => &["gpt-6-luna"],
         // Pi's and OpenCode's are the providers the person signed in to

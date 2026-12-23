@@ -1,6 +1,6 @@
 ---
 description: Turns a task into small steps, hands them out, decides when it is done
-model: claude-opus-5-5
+model: claude-opus-5-6
 tools:
   deny: ["Edit", "Write", "NotebookEdit"]
 ---

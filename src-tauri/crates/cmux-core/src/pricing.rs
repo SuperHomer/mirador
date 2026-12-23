@@ -8,7 +8,7 @@
 
 /// When the rates below were last checked against Anthropic's model table:
 /// what a cost shown from them is as of.
-pub const PRICES_CHECKED: &str = "2026-12-11";
+pub const PRICES_CHECKED: &str = "2026-12-23";
 
 /// A model's prices, in US dollars per million tokens.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -42,12 +42,14 @@ const TABLE: &[(&str, f64, f64, Option<f64>)] = &[
     ("claude-mythos-5-1", 10.0, 50.0, Some(0.25)),
     ("claude-fable-5", 10.0, 50.0, None),
     ("claude-mythos-5", 10.0, 50.0, None),
+    ("claude-opus-5-6", 4.0, 20.0, Some(0.20)),
     ("claude-opus-5-5", 4.0, 20.0, Some(0.20)),
     ("claude-opus-5", 5.0, 25.0, None),
     ("claude-opus-4-8", 5.0, 25.0, None),
     ("claude-opus-4-7", 5.0, 25.0, None),
     ("claude-opus-4-6", 5.0, 25.0, None),
     ("claude-opus-4-5", 5.0, 25.0, None),
+    ("claude-sonnet-5-6", 2.0, 10.0, Some(0.10)),
     ("claude-sonnet-5-5", 2.0, 10.0, Some(0.10)),
     ("claude-sonnet-5", 2.0, 10.0, None),
     ("claude-sonnet-4-6", 3.0, 15.0, None),
@@ -59,8 +61,8 @@ const TABLE: &[(&str, f64, f64, Option<f64>)] = &[
 
 /// Claude Code's `--model` aliases, as a role's `model:` may say them.
 const ALIASES: &[(&str, &str)] = &[
-    ("opus", "claude-opus-5-5"),
-    ("sonnet", "claude-sonnet-5-5"),
+    ("opus", "claude-opus-5-6"),
+    ("sonnet", "claude-sonnet-5-6"),
     ("haiku", "claude-haiku-5-5"),
     ("fable", "claude-fable-5-2"),
 ];
@@ -112,14 +114,14 @@ mod tests {
 
     #[test]
     fn aliases_dated_ids_and_suffixes_name_the_same_model() {
-        let opus = rates("claude-opus-5-5").unwrap();
+        let opus = rates("claude-opus-5-6").unwrap();
         assert_eq!(rates("opus"), Some(opus));
         assert_eq!(rates(" Opus "), Some(opus));
         assert_eq!(rates("opus[1m]"), Some(opus));
-        assert_eq!(rates("claude-opus-5-5[1m]"), Some(opus));
-        assert_eq!(rates("sonnet[1M]"), rates("claude-sonnet-5-5"));
-        assert_eq!(rates("claude-opus-5-5-20261001"), Some(opus));
-        assert_eq!(rates("sonnet"), rates("claude-sonnet-5-5"));
+        assert_eq!(rates("claude-opus-5-6[1m]"), Some(opus));
+        assert_eq!(rates("sonnet[1M]"), rates("claude-sonnet-5-6"));
+        assert_eq!(rates("claude-opus-5-6-20261001"), Some(opus));
+        assert_eq!(rates("sonnet"), rates("claude-sonnet-5-6"));
         assert_eq!(rates("haiku"), rates("claude-haiku-5-5"));
         assert_eq!(rates("fable"), rates("claude-fable-5-2"));
         assert_eq!(rates("claude-haiku-4-5-20251001"), rates("claude-haiku-4-5"));

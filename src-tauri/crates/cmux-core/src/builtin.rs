@@ -59,8 +59,8 @@ mod tests {
         );
 
         let role = |n: &str| cat.roles.iter().find(|r| r.name == n).unwrap().clone();
-        assert_eq!(role("omakase-planner").model.as_deref(), Some("claude-opus-5-5"));
-        assert_eq!(role("omakase-worker").model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(role("omakase-planner").model.as_deref(), Some("claude-opus-5-6"));
+        assert_eq!(role("omakase-worker").model.as_deref(), Some("claude-opus-5-6"));
         let reviewer = role("omakase-reviewer");
         assert_eq!((reviewer.harness, reviewer.model.as_deref()), (Harness::Codex, Some("gpt-6-luna")));
         // The planner plans: its edits are off.
