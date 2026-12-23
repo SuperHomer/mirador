@@ -12,6 +12,7 @@ import {
   focusPane,
   newTab,
   zoomPane,
+  closePane,
   closeTab,
   setActiveTab,
   moveTab,
@@ -677,6 +678,9 @@ function ToolRow({
           <ToolMark kind={tool.kind} />
         </span>
         <span className="agent-name">{tool.title}</span>
+        <span className="agent-end">
+          <ClosePane paneId={tool.paneId} name={tool.title} />
+        </span>
       </div>
     </div>
   );
@@ -736,11 +740,14 @@ function AgentRow({
           <HarnessMark harness={agent.harness} />
         </span>
         {unread && <span className="tab-badge">•</span>}
-        {status && (
-          <span className={`agent-status ${status}`}>
-            {statusWords(agent, now)}
-          </span>
-        )}
+        <span className="agent-end">
+          {status && (
+            <span className={`agent-status ${status}`}>
+              {statusWords(agent, now)}
+            </span>
+          )}
+          <ClosePane paneId={agent.paneId} name={agentLabel(agent)} />
+        </span>
       </div>
       {status === "needsYou" && <AskingLine agent={agent} className="agent-prompt" />}
     </div>
@@ -920,6 +927,22 @@ function CloseTab({ tabId }: { tabId: string }) {
       onClick={(e) => {
         e.stopPropagation();
         void closeTab(tabId);
+      }}
+    >
+      ×
+    </button>
+  );
+}
+
+function ClosePane({ paneId, name }: { paneId: string; name: string }) {
+  return (
+    <button
+      className="tab-close"
+      title="Close pane"
+      aria-label={`Close ${name}`}
+      onClick={(e) => {
+        e.stopPropagation();
+        void closePane(paneId);
       }}
     >
       ×

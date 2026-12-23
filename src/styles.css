@@ -349,7 +349,12 @@ body,
   justify-content: center;
 }
 
+/* As wide as its text, and what gives way first in a narrow row, down to
+   3em: from there the status words do (.agent-end), and past them the
+   name again, so the row never overflows. */
 .agent-name {
+  flex: 1 1 3em;
+  max-width: max-content;
   font-size: 12px;
   white-space: nowrap;
   overflow: hidden;
@@ -400,12 +405,29 @@ body,
   color: var(--subtext);
 }
 
-.agent-status {
+/* A row's right end: its status words and its ×, one over the other, so
+   the end is as wide as the wider and showing the × moves nothing. */
+.agent-end {
   margin-left: auto;
+  flex-shrink: 999; /* gives way before the name's last 3em */
+  min-width: 18px; /* the × */
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: center;
+  justify-items: end;
+}
+
+.agent-end > * {
+  grid-area: 1 / 1;
+}
+
+.agent-status {
   padding-left: 6px;
-  flex-shrink: 0;
   font-size: 10px;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
   font-variant-numeric: tabular-nums;
 }
 
@@ -553,6 +575,26 @@ body,
 .tab-close:hover {
   background: var(--bg);
   color: var(--text);
+}
+
+/* An agent's or a tool's × is hidden by opacity, which leaves it to the
+   keyboard's focus. Taller than the row's text, it must not grow the row. */
+.agent-end .tab-close {
+  visibility: visible;
+  opacity: 0;
+  margin: -4px 0;
+}
+
+.agent-row:hover .tab-close,
+.agent-end .tab-close:focus-visible {
+  opacity: 1;
+}
+
+/* Faded, the words are drawn over the ×: they must let its press through. */
+.agent-row:hover .agent-status,
+.agent-end:has(:focus-visible) .agent-status {
+  opacity: 0;
+  pointer-events: none;
 }
 
 /* + New tab, between the tab list and Usage: a quiet row in the tab rows'
