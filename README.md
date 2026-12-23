@@ -873,6 +873,7 @@ Mirador keeps track of the team with its tab, across restarts:
 mira team list               # each member: running, exited, or closed
 mira team restart            # start the exited and closed ones again
 mira team restart dev-2      # …or just these
+mira team restart --resume   # restart the running ones too, each in its conversation
 mira team add reviewer "look at the auth change"  # reviewer-2, beside this pane, with its first task
 mira team list --defined     # the teams this directory can start
 mira team cost squad         # what it costs to start, and a turn, before you start it
@@ -965,7 +966,16 @@ to that line.
 `team restart` types a member's command back into its pane when its shell
 is idle — never into a shell running something else, which it reports as
 `busy` — and opens a new pane beside a teammate for one whose pane was
-closed. Run `team add` and `team restart` from a pane of the team's tab.
+closed. With `--resume` it also restarts the running ones, each in its
+pane and back in its conversation: how a team moves to a Claude Code you
+have just updated. One at work, waiting on you or holding your draft is
+left alone and named with why, unless `--force`; one whose conversation
+cannot be read always is. The palette's *Agents: Restart Team, Keep
+Conversations*, also in the right-click menu of the team's tab, does the
+same, never forced; *Restart Team, Start Fresh* beside it is `team clear`:
+new conversations, in the Claude Code already running. `--resume` does
+not work yet for a team on a remote. Run `team add` and `team restart`
+from a pane of the team's tab.
 A role started in a team's tab — from + New, a pane's menu, the palette
 or `mira agent new --role` — is a `team add`: it joins the running team
 for the session, told its teammates, and the team's file is never

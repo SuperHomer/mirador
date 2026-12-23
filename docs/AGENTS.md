@@ -518,8 +518,9 @@ trail`, `agent roles`, `team list`, `team clear`, `task`, `notify`,
 `read-screen` and `list-tabs`, where `<mira>` is `mira`, the app's
 `mira` by its full path, and that path quoted (the team section names it
 quoted; on a remote, the remote's own `mira` too). Nothing that types
-into a pane or starts or ends something is among them, since a
-repository's role gets them as well. `permissions.ask` holds
+into a pane or starts or ends something is among them, `team restart`
+included, since a repository's role gets them as well.
+`permissions.ask` holds
 `Bash(<mira> agent send *--force*)` and `Bash(<mira> team clear
 *--force*)`, which would answer another pane's permission prompt; ask
 beats allow, so they ask even under a role's `Bash(mira *)` — and so does
@@ -654,6 +655,7 @@ mira team start squad --cwd ../api "add OAuth"   # in another folder here, with 
 mira team list                           # running teams: each member's state and pane
 mira team add reviewer [--name gate] [task…]  # another member, beside this pane; the task is its first message
 mira team restart [member…]              # bring back exited or closed members
+mira team restart --resume [--force] [member…]  # and restart running ones, each in its conversation
 mira team clear [--force]                # every running member on a new conversation, the lead last
 mira team save [name]                    # this team's conversations, as name (the team's by default)
 mira team resume <name>                  # a tab of its own, each member back in its conversation
@@ -800,8 +802,38 @@ runs an agent, `exited` when the pane is back to a shell, `closed` when
 the pane is gone. `team restart` types an exited member's command into its
 pane only if the shell is idle (on macOS and Linux it checks the
 terminal's processes; anything else on it is `busy`), and gives a closed
-member a new pane beside a teammate. `team clear` does `agent clear` for
-each member, teammates first and the lead last, and reports each as
+member a new pane beside a teammate.
+
+`team restart --resume` restarts running members too: it ends each one's
+process and starts it again in the same pane, back in its conversation,
+on the Claude Code (or other harness) installed now — how a team moves to
+an update. How each starts again is worked out before any is ended, and
+one that cannot is left running. Each member is reported with an outcome,
+and under one not restarted, why (`why` with `--json`):
+
+- `resumed`: back in its conversation. `restarted`: started fresh, as an
+  exited member is, or a running one never spoken to, which has no
+  conversation yet. `reopened`: a closed member, in its new pane.
+- `needs you`: waiting on a person, a menu or no input box on its screen,
+  or a draft or keys typed lately in its pane (keys in the caller's own
+  do not count). `working`: its turn, or shells it left in the
+  background, would end with it. `--force` restarts both all the same,
+  and what they were doing is lost. An agent that runs this is itself at
+  work, so its own pane is `working`.
+- `no conversation`: its conversation cannot be read, for the reasons
+  `team save` refuses a member (below), and would be lost. `cannot
+  start`: its role is gone or does not start. `not running`: its terminal
+  has not started since Mirador was relaunched; show its tab once.
+  `--force` passes none of these.
+- `did not end`: it had not gone 10 seconds after being told to, so it
+  was not started again beside itself.
+
+A role edited since is taken as it is now: its model and limits at once;
+its prompt, for Claude Code and Codex, once the conversation is compacted.
+A team on a remote is refused with `--resume`, nothing touched.
+
+`team clear` does `agent clear` for each member, teammates first and the
+lead last, and reports each as
 `cleared`, `not running`, `needs you` or `no harness`; `needs you` also
 covers, unless `--force`, a member whose screen shows a numbered menu, or
 no input box after the wait `send` makes. Under a member it did not
@@ -811,6 +843,8 @@ Keys typed lately in the caller's own pane do not stop it being cleared
 in its box still does, as do keys in a teammate's pane.
 `team add`, `team
 restart` and `team clear` act on the team of the calling pane's tab.
+From a pane there that is no member's, `team restart` looks the roles up
+in the team's directory, not that pane's.
 `team add` gives the new member its task as its first message, as `team
 start` gives the lead its, and files the task's card for it. In a team's
 tab, `agent new --role` is `team add`, and so is a role opened from the
