@@ -33,7 +33,8 @@ export function renderedInfo(pane: Element | null): string {
 const SETTLE_MS = 100;
 
 /**
- * What there is to say of the selected row, under the rows. Its name, path
+ * What there is to say of the selected row, under the rows; of several,
+ * how many. Its name, path
  * and status are the row's own and show at once; the rest is read in Rust
  * (`file_tree::info`) once the selection settles, and again with each new
  * `tree`. Closed, or in a pane not shown, it asks nothing.
@@ -41,6 +42,7 @@ const SETTLE_MS = 100;
 export function FileInfo({
   paneId,
   tree,
+  selected,
   node,
   visible,
   open,
@@ -48,7 +50,9 @@ export function FileInfo({
 }: {
   paneId: string;
   tree: FileTree | null;
-  /** The selected row's, or null with none. */
+  /** How many rows are selected. */
+  selected: number;
+  /** The selected row's, or null with none or several. */
   node: FileTreeNode | null;
   visible: boolean;
   open: boolean;
@@ -85,7 +89,7 @@ export function FileInfo({
       {open && (
         <div className="file-info-facts">
           {!node ? (
-            <span className="file-info-none">Nothing selected</span>
+            <span className="file-info-none">{selected > 1 ? `${selected} selected` : "Nothing selected"}</span>
           ) : (
             <>
               <span className="file-info-name whole" title={node.name}>
