@@ -347,10 +347,12 @@ pub struct MessageSpan {
 /// The body is the rows after it whose text starts at the header's text
 /// column, with only whitespace and gutter before it, up to the first row
 /// blank after its gutter (Claude Code's and Codex's blank line,
-/// OpenCode's bare `┃`), or starting left of that column (Pi's `──`
-/// rule), or the screen's end. A message with a blank line of its own is
-/// thus colored only up to it — accepted, for a rule that needs nothing
-/// but the screen.
+/// OpenCode's bare `┃`), starting left of that column (Pi's `──` rule),
+/// starting with Claude Code's `⎿` or `⏺`, or drawn over the
+/// conversation ([`over_conversation`]), or the screen's end. A message
+/// with a blank line of its own, or a row starting with one of those
+/// glyphs, is thus colored only up to it — accepted, for a rule that
+/// needs nothing but the screen.
 ///
 /// The first row may also be a message on its own row: in its
 /// full-screen view Claude Code pins an earlier prompt at the screen's
@@ -368,8 +370,7 @@ pub struct MessageSpan {
 /// included, trailing spaces off. The longest run of rows at the top —
 /// under the pinned row, if any — equal to consecutive rows of one of
 /// them is colored as a body, if the run ends where a body would: at
-/// the screen's end, or above a row that could not go on a body — blank
-/// after its gutter, or with text left of the run's column. A run that
+/// the screen's end, or above a row that could not go on a body. A run that
 /// stops on a row that could go on but differs is a line quoted inside
 /// other text — the person's prompt quoting a body row, scrolled so the
 /// quote is on top, or the agent's own indented output — and is none.
@@ -379,17 +380,22 @@ pub struct MessageSpan {
 /// cannot be told from the screen, and is colored: the person retyping a
 /// body's last rows as the whole of a prompt, scrolled to the top, with
 /// the blank row under it that ends a body too; and, for a body
-/// remembered open (below), any text whose top row equals its last
-/// remembered row and goes on body-shaped, which is colored down to its
-/// blank row and learned. Narrow, and healed once the header shows again.
+/// remembered open (below), any text whose top rows equal its last two or
+/// more and that goes on body-shaped, no deeper than the body, which is
+/// colored and learned.
 ///
-/// A body cut by the screen's end, or by the rule under Claude Code's
-/// conversation, is remembered open, and a message longer than the
-/// screen is learned as it scrolls: a run that reaches an open body's
-/// last remembered row goes on by the body rule, over the rows that
-/// follow, and the body is remembered with them, open again if they
-/// reach the screen's end or such a rule. A closed body's run keeps the
-/// test above. The memory returned is `seen` with this screen's bodies
+/// A body cut off by the end of what shows ([`cut_off`]) is remembered
+/// open, and a message longer than the screen is learned as it scrolls: a
+/// run of two rows or more — one equal row is easily a coincidence — that
+/// reaches an open body's last remembered row goes on by the body rule,
+/// over the rows that follow, and the body is remembered with them, open
+/// again if they are cut off too. It takes no row whose text starts deeper
+/// than all of the body's remembered rows, which is how a diff right under
+/// the message looks, and stops there, still open: the next screen meets
+/// the same row after the same rows, and stops there again. The cost: a
+/// long message whose later part indents deeper than what was seen of it
+/// is white from there until its header shows again. Any other run keeps
+/// the test above. The memory returned is `seen` with this screen's bodies
 /// added (a longer view of one already seen replaces it), the last
 /// [`SEEN_MESSAGES`] kept.
 ///
@@ -436,29 +442,30 @@ pub fn received(rows: &[&str], seen: &[SeenBody]) -> (Vec<MessageSpan>, Vec<Seen
             spans.push(span(row, &rows[row], col));
             row += 1;
         }
-        while let Some(line) = rows.get(row) {
-            if !goes_on_body(line, col) {
-                break;
-            }
-            spans.push(span(row, line, col));
+        while goes_on_body(&rows, row, col) {
+            spans.push(span(row, &rows[row], col));
             row += 1;
         }
-        bodies.push(SeenBody { rows: whole(i + header_rows, row), open: cut_off(rows.get(row)) });
+        bodies.push(SeenBody { rows: whole(i + header_rows, row), open: cut_off(&rows, row) });
         i = row;
     }
     let end = spans.iter().map(|s| s.row).find(|&r| r >= top).unwrap_or(rows.len());
     let col = rows.get(top).and_then(|row| text_column(row)).unwrap_or(0);
-    let ends_a_body = |run: usize| rows.get(top + run).is_none_or(|next| !goes_on_body(next, col));
+    let ends_a_body = |run: usize| !goes_on_body(&rows, top + run, col);
     // Each run as (its rows, with what it learned of an open body).
     let mut best: (usize, Option<SeenBody>) = (0, None);
     for body in seen {
+        let deepest = body.rows.iter().filter_map(|r| text_column(&r.chars().collect::<Vec<_>>())).max();
         for (k, run) in runs(&lines[top..end], &body.rows).enumerate() {
-            let candidate = if body.open && k + run == body.rows.len() {
-                let more = rows[top + run..end].iter().take_while(|line| goes_on_body(line, col)).count();
-                let rows_end = top + run + more;
+            let candidate = if body.open && run >= 2 && k + run == body.rows.len() {
+                let mut rows_end = top + run;
+                while rows_end < end && goes_on_body(&rows, rows_end, col) && text_column(&rows[rows_end]) <= deepest {
+                    rows_end += 1;
+                }
+                let stopped_deeper = rows_end < end && goes_on_body(&rows, rows_end, col);
                 let mut rows_seen = body.rows.clone();
                 rows_seen.extend(whole(top + run, rows_end));
-                (run + more, Some(SeenBody { rows: rows_seen, open: cut_off(rows.get(rows_end)) }))
+                (rows_end - top, Some(SeenBody { rows: rows_seen, open: stopped_deeper || cut_off(&rows, rows_end) }))
             } else if ends_a_body(run) {
                 (run, None)
             } else {
@@ -477,7 +484,7 @@ pub fn received(rows: &[&str], seen: &[SeenBody]) -> (Vec<MessageSpan>, Vec<Seen
 }
 
 /// A message's body as [`received`] saw it under its header: its rows
-/// whole, trailing spaces off, and whether the screen's end cut it.
+/// whole, trailing spaces off, and whether it may go on past them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeenBody {
     pub rows: Vec<String>,
@@ -493,25 +500,51 @@ fn runs<'a>(rows: &'a [&str], body: &'a [String]) -> impl Iterator<Item = usize>
     (0..body.len()).map(|k| rows.iter().zip(&body[k..]).take_while(|(row, b)| row.trim_end() == b.as_str()).count())
 }
 
-/// Whether a body that stopped above `next` may go on past what shows:
-/// at the rows' end, or on a rule (`─`, `━`). Claude Code's full-screen
-/// view draws its input box's rule right under the conversation, so a
-/// body cut by the conversation's viewport stops there, not at the
-/// screen's end. Pi ends each message on a rule too, which is mostly
-/// harmless: an open body is extended only by body rows right after its
-/// last row, and under a Pi message that row is the rule again. But a Pi
-/// body so stays open for good, and the agent's own output repeating its
-/// last row on the top row, then going on body-shaped, is colored on —
-/// until the header shows again.
-fn cut_off(next: Option<&Vec<char>>) -> bool {
-    next.is_none_or(|row| matches!(row.iter().find(|c| !c.is_whitespace()), Some('─' | '━')))
+/// Whether a body that stopped above row `i` may go on past what shows:
+/// at the rows' end, on a rule (`─`, `━`), or on a row drawn over the
+/// conversation ([`over_conversation`]). Claude Code's full-screen view
+/// draws its input box's rule right under the conversation, so a body cut
+/// by the conversation's viewport stops there, not at the screen's end.
+/// Pi ends each message on a rule too, which is mostly harmless: an open
+/// body is extended only by body rows right after its last row, and under
+/// a Pi message that row is the rule again. But a Pi body so stays open
+/// for good, and the agent's own output repeating its last two rows at the
+/// top, then going on body-shaped, is colored on.
+fn cut_off(rows: &[Vec<char>], i: usize) -> bool {
+    rows.get(i).is_none_or(|row| is_rule(row)) || over_conversation(rows, i)
 }
 
-/// Whether `line` can be a row of a body whose text is at `col`: text
-/// there or right of it, with only gutter before it.
-fn goes_on_body(line: &[char], col: usize) -> bool {
-    line.iter().take(col).all(|&c| is_gutter(c)) && !line.iter().skip(col).all(|c| c.is_whitespace())
+fn is_rule(row: &[char]) -> bool {
+    matches!(row.iter().find(|c| !c.is_whitespace()), Some('─' | '━'))
 }
+
+/// Whether row `i` can be a row of a body whose text is at `col`: text
+/// there or right of it, with only gutter before it, that is not Claude
+/// Code's: a tool's output (`⎿`), its reply (`⏺`), or a row drawn over
+/// the conversation.
+fn goes_on_body(rows: &[Vec<char>], i: usize, col: usize) -> bool {
+    let Some(line) = rows.get(i) else { return false };
+    text_column(line).is_some_and(|at| at >= col && !matches!(line[at], '⎿' | '⏺')) && !over_conversation(rows, i)
+}
+
+/// Whether row `i` is one Claude Code draws over the end of the
+/// conversation: its update notice, alone or after a `·`, right above the
+/// input box's rule, or its `1 new message (click) ↓` pill, over the row
+/// above either. Only there, so a message quoting one is not cut.
+fn over_conversation(rows: &[Vec<char>], i: usize) -> bool {
+    let above_rule = |i: usize| rows.get(i + 1).is_some_and(|next| is_rule(next));
+    let notice = |i: usize| {
+        let text = rows.get(i).map(|row| text(row, 0)).unwrap_or_default();
+        above_rule(i) && (text.trim_start().starts_with(UPDATE_NOTICE) || text.contains(&format!("· {UPDATE_NOTICE}")))
+    };
+    let pill = |i: usize| {
+        let text = rows.get(i).map(|row| text(row, 0)).unwrap_or_default();
+        text.split_once(" new message").is_some_and(|(_, rest)| rest.contains("(click) ↓"))
+    };
+    notice(i) || (pill(i) && (above_rule(i) || notice(i + 1)))
+}
+
+const UPDATE_NOTICE: &str = "✔ Update installed";
 
 /// `seen` with `bodies` added: one that a seen body begins replaces it,
 /// open or not as now seen; one that begins a seen body is already there;
@@ -2852,6 +2885,100 @@ ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path (off) · ctrl+r rena
         // its last row, then more of their own text.
         let quoting = format!("  10. check number 10\n  and the rest of it?\n\n⏺ Sure.\n\n{box_}");
         assert_eq!(colored_with(&quoting, &seen), Vec::<String>::new());
+    }
+
+    /// Claude Code's input box under the conversation, from its rule on.
+    const CLAUDE_BOX: &str = "──────────────────────────────────── worker ─\n❯ \n─────────────────────────────────────────────\n";
+
+    /// A diff as Claude Code draws it, wrapped in a narrow pane. Opened on
+    /// its first row, whose indentation a `\` would drop.
+    const CLAUDE_DIFF: &str = "      818 -  do not count). `working`: its turn, or
+          -it. `--force` restarts
+      819 +  do not count). `working`: its turn, or shells it
+          +left in the
+";
+
+    /// Tool output right under a message, no blank row between, is not
+    /// the message's.
+    #[test]
+    fn a_body_ends_at_claude_codes_own_output() {
+        let header = "[message from planner, via mira agent send]";
+        for own in [format!("  ⎿  Added 4 lines\n{CLAUDE_DIFF}"), "  ⏺ Done.\n    More.\n".to_string()] {
+            let screen = format!("❯ {header}\n  Step 2 is approved.\n  Commit it.\n{own}\n{CLAUDE_BOX}");
+            assert_eq!(colored(&screen), [header, "Step 2 is approved.", "Commit it."], "{own}");
+            assert_eq!(remembered(&screen, &[]), [closed(&["  Step 2 is approved.", "  Commit it."])], "{own}");
+            // An open body going on stops there too.
+            let seen = [open(&["  Step 1.", "  Step 2 is approved."])];
+            let scrolled = format!("  Step 1.\n  Step 2 is approved.\n  Commit it.\n{own}\n{CLAUDE_BOX}");
+            assert_eq!(colored_with(&scrolled, &seen), ["Step 1.", "Step 2 is approved.", "Commit it."], "{own}");
+            assert_eq!(remembered(&scrolled, &seen), [closed(&["  Step 1.", "  Step 2 is approved.", "  Commit it."])], "{own}");
+        }
+    }
+
+    /// A diff under the last rows of a message cut at the input box: its
+    /// rows start deeper than any of the message's, and are not learned.
+    #[test]
+    fn an_open_body_takes_no_deeper_row() {
+        let header = "[message from planner, via mira agent send]";
+        let cut = format!("❯ {header}\n  Step 2 is approved.\n  - Commit it.\n    Then stop.\n{CLAUDE_BOX}");
+        let seen = remembered(&cut, &[]);
+        assert_eq!(seen, [open(&["  Step 2 is approved.", "  - Commit it.", "    Then stop."])]);
+        let pinned = format!("{header} Step 1 is…");
+        let scrolled = format!("❯ {pinned}\n  - Commit it.\n    Then stop.\n{CLAUDE_DIFF}  back at the body's column\n{CLAUDE_BOX}");
+        assert_eq!(colored_with(&scrolled, &seen), [&pinned, "- Commit it.", "Then stop."]);
+        // Nothing learned, and so the same again on the next draw.
+        assert_eq!(remembered(&scrolled, &seen), seen);
+        // Rows no deeper before the diff are learned, up to it.
+        let more = scrolled.replace("Then stop.\n", "Then stop.\n  Thanks.\n");
+        let learned = remembered(&more, &seen);
+        assert_eq!(learned, [open(&["  Step 2 is approved.", "  - Commit it.", "    Then stop.", "  Thanks."])]);
+        for seen in [&seen, &learned] {
+            assert_eq!(colored_with(&more, seen), [&pinned, "- Commit it.", "Then stop.", "Thanks."]);
+        }
+        assert_eq!(remembered(&more, &learned), learned);
+    }
+
+    /// Claude Code's update notice and its new-message pill, drawn over the
+    /// end of the conversation, are no rows of the message they cut.
+    #[test]
+    fn what_claude_code_draws_over_a_message_is_not_the_messages() {
+        let header = "[message from planner, via mira agent send]";
+        let notice = "                    ✔ Update installed · /restart to apply\n";
+        let narrow = "  new task? /clea… · ✔ Update installed ·…\n";
+        let pill = "  Three, wh 1 new message (click) ↓ d by the pill.\n";
+        let pills = "  Three, w 12 new messages (click) ↓ d by the pill.\n";
+        let rows = ["  One.", "  Two.", "  Three, which was covered by the pill.", "  Four."];
+        for over in [notice.to_string(), narrow.to_string(), pill.to_string(), pills.to_string(), format!("{pill}{notice}")] {
+            let cut = format!("❯ {header}\n  One.\n  Two.\n{over}{CLAUDE_BOX}");
+            assert_eq!(colored(&cut), [header, "One.", "Two."], "{over}");
+            let seen = remembered(&cut, &[]);
+            assert_eq!(seen, [open(&rows[..2])], "{over}");
+            // On the next scroll the rest is learned, up to the same rows.
+            let scrolled = format!("{}\n{over}{CLAUDE_BOX}", rows.join("\n"));
+            assert_eq!(colored_with(&scrolled, &seen), rows.map(str::trim_start), "{over}");
+            assert_eq!(remembered(&scrolled, &seen), [open(&rows)], "{over}");
+        }
+        // A message that quotes them is not cut.
+        let quoting = [
+            "  ✔ Update installed · /restart to apply",
+            "  the `1 new message (click) ↓` pill",
+            "  and after the update installed, restart",
+        ];
+        let screen = format!("❯ {header}\n{}\n{CLAUDE_BOX}", quoting.join("\n"));
+        assert_eq!(colored(&screen), [&[header][..], &quoting.map(str::trim_start)].concat());
+        assert_eq!(remembered(&screen, &[]), [open(&quoting)]);
+    }
+
+    /// One row equal to an open body's last is easily a coincidence.
+    #[test]
+    fn an_open_body_goes_on_from_two_rows_not_one() {
+        let seen = [open(&["  Run the tests.", "  Then:"])];
+        let other = format!("  Then:\n  something of the agent's\n\n{CLAUDE_BOX}");
+        assert_eq!(colored_with(&other, &seen), Vec::<String>::new());
+        assert_eq!(remembered(&other, &seen), seen);
+        let message = format!("  Run the tests.\n{other}");
+        assert_eq!(colored_with(&message, &seen), ["Run the tests.", "Then:", "something of the agent's"]);
+        assert_eq!(remembered(&message, &seen), [closed(&["  Run the tests.", "  Then:", "  something of the agent's"])]);
     }
 
     #[test]
