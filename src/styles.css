@@ -1728,6 +1728,33 @@ body,
   z-index: 30;
 }
 
+/* While rows of a file tree are dragged: see FileTreePane. */
+html.file-dragging,
+html.file-dragging * {
+  cursor: default !important;
+}
+
+html.file-drag-over,
+html.file-drag-over * {
+  cursor: copy !important;
+}
+
+.file-drag-ghost {
+  position: fixed;
+  z-index: 31;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  white-space: nowrap;
+  opacity: 0.75;
+  pointer-events: none;
+}
+
 .divider.row {
   cursor: col-resize;
 }

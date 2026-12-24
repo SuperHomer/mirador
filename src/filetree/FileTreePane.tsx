@@ -225,6 +225,9 @@ export function FileTreePane({ paneId, root, focused, visible, walled = false }:
   const { cursor } = selection;
   /** Where the rows being dragged would land, over a terminal. */
   const [dropTarget, setDropTarget] = useState<ReturnType<typeof dropTargetAt>>(null);
+  /** What follows the pointer while rows are dragged, as Finder's drag
+   *  image does: the first row's icon, and its name or how many. */
+  const [ghost, setGhost] = useState<{ x: number; y: number; node: FileTreeNode; count: number } | null>(null);
   const [infoOpen, setInfoOpen] = useState(readInfoOpen);
   const paneRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -348,27 +351,47 @@ export function FileTreePane({ paneId, root, focused, visible, walled = false }:
       // macOS's press for the context menu.
       if (isMac && down.ctrlKey) return;
       let dragged: string[] | null = null;
+      let first: FileTreeNode | undefined;
+      const end = () => {
+        setDropTarget(null);
+        setGhost(null);
+      };
       pressDrag(down, {
         move: (e) => {
           if (!dragged) {
             dragged = selectedRef.current.includes(path) ? selectedRef.current : [path];
             // The press put the keyboard on this row: the cursor goes too.
             setSelection((sel) => (sel.paths.has(path) ? { ...sel, cursor: path } : only(path)));
+            const top = dragged[0];
+            first = rowsRef.current.find((r) => r.node.path === top)?.node;
           }
           setDropTarget(dropTargetAt(e));
+          if (first) setGhost({ x: e.clientX, y: e.clientY, node: first, count: dragged.length });
         },
         drop: (e) => {
-          setDropTarget(null);
+          end();
           const target = dropTargetAt(e);
           // Not from a tree closed since.
           if (!dragged || !target || !paneRef.current) return;
           dropFiles(target.pane, dragged.map((p) => absolutePath(root, p)));
         },
-        cancel: () => setDropTarget(null),
+        cancel: end,
       });
     },
     [root],
   );
+
+  // The cursor a drag from Finder shows: the arrow, with a plus over a
+  // terminal that takes the drop. On the whole page, since the row holds
+  // the pointer and its cursor would win over the target's.
+  const dragging = ghost !== null;
+  const over = dropTarget !== null;
+  useEffect(() => {
+    const classes = document.documentElement.classList;
+    classes.toggle("file-dragging", dragging);
+    classes.toggle("file-drag-over", over);
+    return () => classes.remove("file-dragging", "file-drag-over");
+  }, [dragging, over]);
 
   const toggle = useCallback((path: string) => {
     setOpen((prev) => {
@@ -638,6 +661,16 @@ export function FileTreePane({ paneId, root, focused, visible, walled = false }:
             className="pane-drop file-drop"
             style={{ left: dropTarget.left, top: dropTarget.top, width: dropTarget.width, height: dropTarget.height }}
           />,
+          document.body,
+        )}
+      {ghost &&
+        // Below and right of the pointer, not over the point it drops on;
+        // and taking no pointer, so `dropTargetAt` sees what is under it.
+        createPortal(
+          <div className="file-drag-ghost" style={{ left: ghost.x + 12, top: ghost.y + 14 }}>
+            <FileIcon kind={ghost.node.icon} />
+            <span>{ghost.count === 1 ? ghost.node.name : `${ghost.count} items`}</span>
+          </div>,
           document.body,
         )}
     </div>
