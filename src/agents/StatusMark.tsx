@@ -59,7 +59,8 @@ function markLabel(status: AgentStatus | null | undefined, background: Backgroun
 
 type Props = {
   status: AgentStatus | null | undefined;
-  /** An idle agent's background shells, said on hover. */
+  /** The agent's background shells, which a working one can have too: said
+   *  on hover only for one waiting on them. */
   background?: BackgroundTask[];
 };
 

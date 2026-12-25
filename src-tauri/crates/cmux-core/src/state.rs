@@ -135,7 +135,8 @@ pub struct PaneMeta {
     /// transcript when the prompt came; gone once it stops waiting.
     pub agent_asking: Option<cmux_protocol::Asking>,
     /// The shells it left running in the background, read from its
-    /// transcript when its turn ended; gone once it is busy again.
+    /// transcript when its turn ended and again while it works or waits on
+    /// them (`refresh_background`).
     pub agent_background: Vec<cmux_protocol::BackgroundTask>,
     /// Unix millis of the session's latest start (or resume), as its
     /// `session-start` hook said: shells from before it died with the
@@ -634,9 +635,22 @@ impl PaneMeta {
         if status != NeedsYou {
             self.agent_asking = None;
         }
-        if status != cmux_protocol::AgentStatus::Idle {
-            self.agent_background.clear();
+    }
+
+    /// Takes the shells its transcript says are `running` now, read when
+    /// `seen` was its list, and says whether that changed it. A list that
+    /// is no longer `seen` stands: a hook came during the read, with a
+    /// newer one.
+    pub fn refresh_background(
+        &mut self,
+        seen: &[cmux_protocol::BackgroundTask],
+        running: Vec<cmux_protocol::BackgroundTask>,
+    ) -> bool {
+        if self.agent_background != seen || self.agent_background == running {
+            return false;
         }
+        self.agent_background = running;
+        true
     }
 
     /// Applies the poller's read of the pane's directory and its git
@@ -1681,7 +1695,7 @@ mod tests {
         // The last shell ends.
         m.agent_background.clear();
         assert_eq!(m.status(), Some(Idle));
-        // A turn starts with one still listed: working, and the shells go.
+        // A turn starts with one still listed: working, the shell with it.
         m.agent_background = vec![cmux_protocol::BackgroundTask {
             id: "b2".into(),
             summary: "Serve".into(),
@@ -1689,7 +1703,30 @@ mod tests {
         }];
         hook(&mut m, "prompt-submit", None, None, 2_000);
         assert_eq!(m.status(), Some(Working));
+        assert_eq!(m.agent_background.len(), 1);
+        // That turn ends before the shell does: waited on again.
+        hook(&mut m, "stop", None, None, 3_000);
+        assert_eq!(m.status(), Some(Background));
+    }
+
+    #[test]
+    fn a_working_agent_s_shells_are_listed_as_they_start_and_end() {
+        use cmux_protocol::AgentStatus::Working;
+        let shell = |id: &str| cmux_protocol::BackgroundTask { id: id.into(), summary: id.into(), started_ms: Some(900) };
+        let mut m = PaneMeta::default();
+        hook(&mut m, "prompt-submit", None, None, 1_000);
+        assert!(!m.refresh_background(&[], vec![]), "nothing started");
+        // One starts mid-turn: listed, the agent still working.
+        assert!(m.refresh_background(&[], vec![shell("b1")]));
+        assert_eq!(m.agent_background, [shell("b1")]);
+        assert_eq!((m.status(), m.agent_since_ms), (Some(Working), Some(1_000)));
+        // A read begun before that list is late, and changes nothing.
+        assert!(!m.refresh_background(&[], vec![shell("b0")]));
+        assert_eq!(m.agent_background, [shell("b1")]);
+        // It ends mid-turn.
+        assert!(m.refresh_background(&[shell("b1")], vec![]));
         assert!(m.agent_background.is_empty());
+        assert_eq!(m.status(), Some(Working));
     }
 
     /// What `mira claude-hook <event>` does to a pane's status, at `at`.

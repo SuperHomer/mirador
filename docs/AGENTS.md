@@ -639,7 +639,9 @@ subagents together.
 For Claude Code, `agent list` reads what the hooks reported: `working`, `needs-you` (with the
 message, e.g. the tool awaiting permission), `idle`, `background` (its
 turn ended with shells it started in the background still running, named
-after it), or `-` before the first hook. `--json` adds the cwd, branch and when the status last changed,
+after it), or `-` before the first hook. `--json` lists those shells in `background` while the agent
+works as well as once its turn ends, where the table names them only for a `background` agent;
+Monitors are not counted. `--json` also adds the cwd, branch and when the status last changed,
 and for a Claude Code agent here the account it runs on: `account`, its
 usage row's label, and `claudeConfigDir`, null on the default account.
 

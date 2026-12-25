@@ -184,3 +184,47 @@ fn an_agent_says_which_background_shells_it_waits_on() {
     let agent = sb.wait_for("no shell left", LONG, || me().filter(|a| a["background"].as_array().is_some_and(Vec::is_empty)));
     assert_eq!(agent["status"], "idle", "{agent}");
 }
+
+/// An agent's background shells are listed while it works, not only once
+/// its turn ends (#397): one it starts mid-turn, one still running in a
+/// later turn, and no longer one that ends mid-turn.
+#[test]
+fn a_working_agent_says_which_background_shells_it_has() {
+    e2e!();
+    let mut sb = Sandbox::new("bgwork");
+    // Long enough for the poller (2s) to read several times in a turn.
+    sb.set_env("E2E_TURN_MS", "8000");
+    sb.launch();
+    let shell = sb.first_pane();
+    let (code, out, err) = sb.mira(Some(&shell), &["agent", "new"]);
+    assert_eq!(code, 0, "{err}");
+    let pane = out.trim().to_string();
+    sb.wait_for("the agent's session", LONG, || sb.events("hooked", &pane).into_iter().next());
+    // Its status and its shells, from one reply: listed *while* working.
+    let has = |status: &str, shells: &[&str]| {
+        let agents = sb.call(Request::AgentList)["agents"].as_array().cloned().unwrap_or_default();
+        let me = agents.into_iter().find(|a| a["paneId"] == pane.as_str())?;
+        let listed: Vec<&str> = me["background"].as_array()?.iter().filter_map(|b| b["summary"].as_str()).collect();
+        (me["status"] == status && listed == shells).then_some(())
+    };
+    let send = |message: &str| {
+        let (code, _, err) = sb.mira(Some(&shell), &["agent", "send", &pane, message]);
+        assert_eq!(code, 0, "{err}");
+    };
+
+    send("!bg Run the tests");
+    sb.wait_for("the shell, mid-turn", LONG, || has("working", &["Run the tests"]));
+    // The table names shells only for one that waits on them.
+    let listed = sb.mira(Some(&shell), &["agent", "list"]).1;
+    let line = listed.lines().find(|l| l.starts_with(pane.as_str())).unwrap_or_else(|| panic!("{listed}"));
+    assert!(!(line.contains("working") && line.contains("waiting on")), "{line}");
+    sb.wait_for("the turn's end, the shell still running", LONG, || has("background", &["Run the tests"]));
+
+    send("carry on");
+    sb.wait_for("the shell, in the next turn", LONG, || has("working", &["Run the tests"]));
+    sb.wait_for("that turn's end", LONG, || has("background", &["Run the tests"]));
+
+    send("!bgdone");
+    sb.wait_for("the shell's end, mid-turn", LONG, || has("working", &[]));
+    sb.wait_for("the last turn's end", LONG, || has("idle", &[]));
+}

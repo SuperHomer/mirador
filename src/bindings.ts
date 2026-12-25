@@ -395,8 +395,8 @@ export interface AgentInfo {
   message: string | null;
   /** The tool call a Claude Code agent waits on a permission for. */
   asking: Asking | null;
-  /** The shells a Claude Code agent left running in the background and
-   *  has not heard the end of; empty unless it is idle. */
+  /** The shells a Claude Code agent has running in the background and has
+   *  not heard the end of, whether it is working or idle. */
   background: BackgroundTask[];
   /** What its own terminal title says it is on, when that adds to the role. */
   topic: string | null;

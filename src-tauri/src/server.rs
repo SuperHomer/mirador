@@ -460,7 +460,8 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
             // What an idle agent still waits on: the shells it left in the
             // background, read as its turn ends — before the status is
             // applied, and set with it, so that nothing sees it idle
-            // without them (`agent wait` would take it for finished).
+            // without them (`agent wait` would take it for finished). In
+            // between, the poller reads them (`intel`).
             let background = if turn_ended {
                 let path = reported_transcript
                     .clone()

@@ -169,6 +169,10 @@ pub fn spawn(handle: tauri::AppHandle) {
                 }
             }
 
+            if refresh_background_shells(&state) {
+                changed = true;
+            }
+
             // Ports every other tick (~4s).
             if tick.is_multiple_of(2) {
                 let ports = cmux_core::ports::ports_for_panes(&pids);
@@ -292,6 +296,38 @@ fn fetch_pr(repo_root: &str, branch: &str) -> Option<PrStatus> {
         url: json["url"].as_str().unwrap_or("").to_string(),
         checks: checks.to_string(),
     })
+}
+
+/// Reads again which shells the agents at work, or waiting on some, have
+/// running in the background, and says whether any list changed. A turn's
+/// end lists them (`server`), but one that starts or ends mid-turn is said
+/// by no hook the app acts on: only the transcript says it. A plain idle
+/// agent is left out: its turn's end just found none. Not only for agents
+/// the process table shows: Windows lists none.
+fn refresh_background_shells(state: &AppState) -> bool {
+    use cmux_protocol::AgentStatus::{Background, NeedsYou, Working};
+    let agents: Vec<_> = state
+        .meta
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, m)| matches!(m.status(), Some(Working | NeedsYou | Background)))
+        .filter_map(|(pane, m)| {
+            Some((pane.clone(), m.agent_transcript.clone()?, m.agent_session_started_ms, m.agent_background.clone()))
+        })
+        .collect();
+    let mut changed = false;
+    for (pane, transcript, started_ms, seen) in agents {
+        // The meta lock is not held while the file is read. One that
+        // cannot be read says nothing.
+        let read = state.trails.lock().unwrap().read(&transcript).map(|t| t.background().to_vec());
+        let Some(running) = read else { continue };
+        let running = cmux_core::trail::since_start(running, started_ms);
+        if let Some(m) = state.meta.lock().unwrap().get_mut(&pane) {
+            changed |= m.refresh_background(&seen, running);
+        }
+    }
+    changed
 }
 
 /// The turns live Codex agents ended since the last tick. Codex has no
