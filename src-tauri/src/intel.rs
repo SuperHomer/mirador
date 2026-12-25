@@ -307,9 +307,11 @@ fn fetch_pr(repo_root: &str, branch: &str) -> Option<PrStatus> {
 /// Reads again which shells the agents at work, or waiting on some, have
 /// running in the background, and says whether any list changed. A turn's
 /// end lists them (`server`), but one that starts or ends mid-turn is said
-/// by no hook the app acts on: only the transcript says it. A plain idle
-/// agent is left out: its turn's end just found none. Not only for agents
-/// the process table shows: Windows lists none.
+/// by no hook the app acts on, and one the person stops while the agent is
+/// idle (`x` in Claude Code's `/tasks`) starts no turn and fires no hook:
+/// only the transcript says it. A plain idle agent is left out: its turn's
+/// end just found none. Not only for agents the process table shows:
+/// Windows lists none.
 fn refresh_background_shells(state: &AppState) -> bool {
     use cmux_protocol::AgentStatus::{Background, NeedsYou, Working};
     let agents: Vec<_> = state

@@ -1767,6 +1767,37 @@ mod tests {
         assert_eq!(m.status(), Some(Working));
     }
 
+    #[test]
+    fn a_shell_that_ends_while_the_agent_is_idle_leaves_its_list() {
+        use cmux_protocol::AgentStatus::{Background, Idle, Working};
+        let shell = |id: &str| cmux_protocol::BackgroundTask { id: id.into(), summary: id.into(), started_ms: Some(900) };
+        let both = vec![shell("b1"), shell("b2")];
+        let mut m = PaneMeta::default();
+        hook(&mut m, "stop", None, None, 1_000);
+        m.agent_background = both.clone();
+        assert!(!m.refresh_background(&both, both.clone()), "nothing ended");
+        // Of two, the other stays, and is still waited on.
+        assert!(m.refresh_background(&both, vec![shell("b1")]));
+        assert_eq!(m.agent_background, [shell("b1")]);
+        assert_eq!(m.status(), Some(Background));
+        // A read begun before that list is late, and changes nothing.
+        assert!(!m.refresh_background(&both, vec![]));
+        assert_eq!(m.agent_background, [shell("b1")]);
+        // The last one ends: idle, since its turn ended and not since now.
+        assert!(m.refresh_background(&[shell("b1")], vec![]));
+        assert_eq!(m.status(), Some(Idle));
+        assert_eq!(m.agent_since_ms, Some(1_000));
+        // A turn started during the read: the shells outlive it, so the
+        // list still stands and the read is taken.
+        m.agent_background = both.clone();
+        hook(&mut m, "prompt-submit", None, None, 2_000);
+        assert_eq!(m.agent_background, both);
+        assert_eq!(m.status(), Some(Working));
+        assert!(m.refresh_background(&both, vec![shell("b1")]));
+        assert_eq!(m.agent_background, [shell("b1")]);
+        assert_eq!(m.status(), Some(Working));
+    }
+
     /// What `mira claude-hook <event>` does to a pane's status, at `at`.
     fn hook(m: &mut PaneMeta, event: &str, notification_type: Option<&str>, message: Option<&str>, at: u64) {
         let status = crate::agents::hook_status(event, notification_type, message);
