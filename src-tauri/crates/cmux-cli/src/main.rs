@@ -2594,7 +2594,8 @@ fn render_agents(agents: &[serde_json::Value]) {
         if let Some(message) = a["message"].as_str() {
             line.push_str(&format!("  — {message}"));
         }
-        if let Some(waiting) = waiting_on(&a["background"]) {
+        // One at work has shells too, but does not wait on them.
+        if let Some(waiting) = waiting_on(&a["background"]).filter(|_| status == "background") {
             line.push_str(&format!("  — {waiting}"));
         }
         println!("{line}");

@@ -171,7 +171,8 @@ downloads, the feature tour and the keybinding reference.
 - **Updates**: checks on launch and offers an in-app install; payloads are
   signed, so a tampered release cannot install even though the app carries
   no Apple signature. After one lands, a **What's New** pane opens itself
-  once with that release's notes (`App: What's New` in the palette reopens it)
+  once with that release's notes (`App: What's New` in the palette reopens it).
+  The window's title bar shows the version you are running
 
 ## Install (macOS)
 

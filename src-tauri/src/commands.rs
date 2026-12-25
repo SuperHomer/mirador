@@ -257,11 +257,7 @@ pub fn agent_infos(state: &AppState) -> Vec<cmux_protocol::AgentInfo> {
                 status: m.status(),
                 message: m.agent_message.clone(),
                 asking: m.agent_asking.clone().filter(|_| m.status() == Some(cmux_protocol::AgentStatus::NeedsYou)),
-                background: if m.status() == Some(cmux_protocol::AgentStatus::Background) {
-                    m.agent_background.clone()
-                } else {
-                    Vec::new()
-                },
+                background: m.agent_background.clone(),
                 topic: m.title.as_deref().and_then(|t| {
                     cmux_core::agents::title_topic(t, harness, &[m.agent_role.as_deref(), m.agent_name.as_deref()])
                 }),
@@ -809,20 +805,36 @@ pub async fn terminal_path_links(
 }
 
 /// The messages agents sent each other with `mira agent send` that some
-/// rows of a terminal show, for the page to color: what counts as one is
-/// decided in `handoff::received`, where it is tested. Refused past a few
-/// screens of rows.
+/// rows of a terminal show, for the page to color, given the bodies
+/// earlier passes on that terminal saw (`seen`), and those to keep for
+/// its next: what counts as one is decided in `handoff::received`, where
+/// it is tested. Refused past a few screens of rows, or more bodies than
+/// it remembers.
 #[tauri::command]
-pub async fn terminal_message_rows(rows: Vec<String>) -> Result<Vec<cmux_protocol::TerminalMessageSpan>, String> {
+pub async fn terminal_message_rows(
+    rows: Vec<String>,
+    seen: Vec<cmux_protocol::TerminalSeenBody>,
+) -> Result<cmux_protocol::TerminalMessages, String> {
+    use cmux_core::handoff::{SeenBody, SEEN_MESSAGES};
+    use cmux_protocol::{TerminalMessageSpan, TerminalMessages, TerminalSeenBody};
     const MAX_ROWS: usize = 500;
     if rows.len() > MAX_ROWS {
         return Err(format!("{} rows asked, at most {MAX_ROWS}", rows.len()));
     }
+    if seen.len() > SEEN_MESSAGES {
+        return Err(format!("{} bodies given, at most {SEEN_MESSAGES}", seen.len()));
+    }
+    let seen_rows: usize = seen.iter().map(|b| b.rows.len()).sum();
+    if seen_rows > SEEN_MESSAGES * MAX_ROWS {
+        return Err(format!("{seen_rows} rows of bodies given, at most {}", SEEN_MESSAGES * MAX_ROWS));
+    }
     let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
-    Ok(cmux_core::handoff::received(&rows)
-        .into_iter()
-        .map(|s| cmux_protocol::TerminalMessageSpan { row: s.row, start: s.start, end: s.end })
-        .collect())
+    let seen: Vec<SeenBody> = seen.into_iter().map(|b| SeenBody { rows: b.rows, open: b.open }).collect();
+    let (spans, seen) = cmux_core::handoff::received(&rows, &seen);
+    Ok(TerminalMessages {
+        spans: spans.into_iter().map(|s| TerminalMessageSpan { row: s.row, start: s.start, end: s.end }).collect(),
+        seen: seen.into_iter().map(|b| TerminalSeenBody { rows: b.rows, open: b.open }).collect(),
+    })
 }
 
 /// Acts on a path a terminal pane printed, as `term_paths::click_action`

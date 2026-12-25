@@ -298,25 +298,28 @@ fn fetch_pr(repo_root: &str, branch: &str) -> Option<PrStatus> {
     })
 }
 
-/// Reads again which shells the agents that wait on some still have
-/// running, and says whether any list changed. A turn's end lists them
-/// (`server`), but one the person stops while the agent is idle (`x` in
-/// Claude Code's `/tasks`) starts no turn and fires no hook: only the
-/// transcript says it. Not only for agents the process table shows:
+/// Reads again which shells the agents at work, or waiting on some, have
+/// running in the background, and says whether any list changed. A turn's
+/// end lists them (`server`), but one that starts or ends mid-turn is said
+/// by no hook the app acts on, and one the person stops while the agent is
+/// idle (`x` in Claude Code's `/tasks`) starts no turn and fires no hook:
+/// only the transcript says it. A plain idle agent is left out: its turn's
+/// end just found none. Not only for agents the process table shows:
 /// Windows lists none.
 fn refresh_background_shells(state: &AppState) -> bool {
-    let waiting: Vec<_> = state
+    use cmux_protocol::AgentStatus::{Background, NeedsYou, Working};
+    let agents: Vec<_> = state
         .meta
         .lock()
         .unwrap()
         .iter()
-        .filter(|(_, m)| m.status() == Some(cmux_protocol::AgentStatus::Background))
+        .filter(|(_, m)| matches!(m.status(), Some(Working | NeedsYou | Background)))
         .filter_map(|(pane, m)| {
             Some((pane.clone(), m.agent_transcript.clone()?, m.agent_session_started_ms, m.agent_background.clone()))
         })
         .collect();
     let mut changed = false;
-    for (pane, transcript, started_ms, seen) in waiting {
+    for (pane, transcript, started_ms, seen) in agents {
         // The meta lock is not held while the file is read. One that
         // cannot be read says nothing.
         let read = state.trails.lock().unwrap().read(&transcript).map(|t| t.background().to_vec());
