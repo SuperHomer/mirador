@@ -1582,6 +1582,14 @@ fn pane_exit_hook(app: &AppHandle) -> impl FnOnce(&str, Option<i32>) + Send + 's
                 reconnects,
             },
         );
+        // Only now, so that a restart's own event reaches the page after
+        // this one (`teams::end_agents`).
+        use cmux_core::state::AgentRestart::{Ended, Ending};
+        let state = exit_app.state::<AppState>();
+        let mut meta = state.meta.lock().unwrap();
+        if let Some(m) = meta.get_mut(exited_id).filter(|m| m.agent_restart == Some(Ending)) {
+            m.agent_restart = Some(Ended);
+        }
     }
 }
 

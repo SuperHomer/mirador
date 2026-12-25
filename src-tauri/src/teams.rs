@@ -3,7 +3,7 @@
 //! agent exited or whose pane was closed, clearing them. The team's definition and the
 //! rules for it are in `cmux_core::teams`; this is where it meets panes.
 
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 
 use cmux_protocol::{RoleSource, SeatState, SplitDir, TeamInfo, TeamMemberInfo, TeamRemote, TeamRun, TeamSeat};
 
@@ -25,6 +25,20 @@ pub(crate) fn cwd_of(state: &AppState, pane_id: Option<&str>) -> Option<String> 
         .get(&pane)
         .and_then(|m| m.cwd.clone())
         .or_else(cmux_core::config::default_cwd)
+}
+
+/// The directory `run`'s members are started again in, and whose roles
+/// they take: `pane_id`'s when a member's, else the lead's or another
+/// member's. Any other pane of the tab says nothing of the team's: a diff
+/// may be of another checkout, a shell may have moved on.
+fn restart_cwd(state: &AppState, run: &TeamRun, pane_id: Option<&str>) -> Option<String> {
+    let mut seats: Vec<&TeamSeat> = run.members.iter().collect();
+    seats.sort_by_key(|s| (Some(s.pane.as_str()) != pane_id, !s.lead));
+    let of_member = {
+        let meta = state.meta.lock().unwrap();
+        seats.iter().find_map(|s| meta.get(&s.pane)?.cwd.clone())
+    };
+    of_member.or_else(|| cwd_of(state, pane_id))
 }
 
 /// How `mira` is called in a member's prompt: by its absolute path, since
@@ -432,11 +446,12 @@ pub fn team_add_from(
 pub struct Restarted {
     pub name: String,
     pub pane: String,
-    /// Restarted: "restarted", "reopened", or why not: "running", "busy".
-    /// Cleared: see `team_clear`.
+    /// Restarted: "restarted", "reopened", "resumed", or why not:
+    /// "running", "busy", or one of `resume_running`'s. Cleared: see
+    /// `team_clear`.
     pub outcome: String,
-    /// Why a member was not cleared, in words, as `agent clear` says it.
-    /// Only `team clear` sets it.
+    /// Why it was not done, in words: for every member it was not, but one
+    /// left "running" because nothing asked to resume it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
 }
@@ -444,7 +459,9 @@ pub struct Restarted {
 /// Starts again the members of `pane_id`'s team (`members` by name, all
 /// when empty) whose agent exited — typed into its shell, when that shell
 /// is idle — or whose pane was closed — in a new pane beside a teammate.
-/// A running member is left alone.
+/// A running member is left alone — or, with `resume`, ended and started
+/// again in its pane, on its conversation ([`resume_running`]), `force`
+/// even at work or waiting on a person. Not on a remote yet.
 ///
 /// On a team running on a remote, a member runs while its pane's ssh
 /// does: its agent is never seen here. One that exited, or whose pane was
@@ -462,6 +479,8 @@ pub fn team_restart(
     state: State<'_, AppState>,
     members: Vec<String>,
     pane_id: Option<String>,
+    resume: bool,
+    force: bool,
 ) -> Result<Vec<Restarted>, String> {
     let (tab, run) = team_here(&state, pane_id.as_deref())?;
     if let Some(unknown) = members.iter().find(|m| !run.members.iter().any(|s| &&s.name == m)) {
@@ -472,17 +491,27 @@ pub fn team_restart(
         .iter()
         .filter(|s| members.is_empty() || members.contains(&s.name))
         .collect();
-    let cwd = cwd_of(&state, pane_id.as_deref());
+    let cwd = restart_cwd(&state, &run, pane_id.as_deref());
     let catalog = cmux_core::roles::catalog(cwd.as_deref().map(std::path::Path::new));
     if let Some(remote) = &run.remote {
+        if resume {
+            return Err(format!(
+                "team `{}` runs on {}, where Mirador cannot resume a member yet: `team restart` without --resume starts its stopped ones",
+                run.name, remote.host
+            ));
+        }
         return restart_on_remote(&app, &state, &tab, &run, remote, wanted, cwd.as_deref(), &catalog);
     }
+    // One at a time: two would each end what the other just started.
+    static RESUMING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one_at_a_time = resume.then(|| RESUMING.lock().unwrap_or_else(|e| e.into_inner()));
     #[cfg(unix)]
     let procs = cmux_core::agents::process_table();
     let shell_pids: std::collections::HashMap<String, u32> = state.pty.pids().into_iter().collect();
 
     let mut out = Vec::new();
-    for seat in wanted {
+    let mut running = Vec::new();
+    for seat in &wanted {
         let (in_tab, is_agent) = {
             let ws = state.workspace.lock().unwrap();
             let in_tab = ws
@@ -500,7 +529,11 @@ pub fn team_restart(
             why: None,
         };
         if seat_state == SeatState::Running {
-            out.push(report(&seat.pane, "running"));
+            if resume {
+                running.push(*seat);
+            } else {
+                out.push(report(&seat.pane, "running"));
+            }
             continue;
         }
         // Typing into a shell that is running something types into that.
@@ -508,7 +541,8 @@ pub fn team_restart(
         if seat_state == SeatState::Exited {
             if let Some(&pid) = shell_pids.get(&seat.pane) {
                 if cmux_core::agents::shell_busy(&procs, pid) {
-                    out.push(report(&seat.pane, "busy"));
+                    let why = "its shell is running something: a command typed there would go to that".to_string();
+                    out.push(Restarted { why: Some(why), ..report(&seat.pane, "busy") });
                     continue;
                 }
             }
@@ -564,7 +598,174 @@ pub fn team_restart(
         }
     }
     emit_workspace(&app);
+    // Last: the caller's own pane may be among them, and an error above
+    // must reach it.
+    out.extend(resume_running(&app, &state, &run, &running, pane_id.as_deref(), &catalog, force));
+    out.sort_by_key(|r| wanted.iter().position(|s| s.name == r.name));
     Ok(out)
+}
+
+/// How long the members being restarted have to end. A closed terminal is
+/// killed after 1.5 s; an agent may take a few more to save and leave.
+const END_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Ends the `running` members of `run` and starts each again in its pane,
+/// on its conversation: "resumed", or "restarted" when it had none yet.
+/// How each starts again is worked out before any is ended, so one that
+/// cannot is left as it is: "needs you" or "not running" (as `team clear`
+/// says them), "working", "no conversation", "cannot start". One that
+/// would not end is "did not end", and not started: two processes on one
+/// conversation write over each other.
+///
+/// The pane stays, with its seat, its cards, its scrollback and the
+/// messages queued for it; only its process is new. `caller`'s own pane
+/// may be one of them: its `mira` ends with it, and this goes on.
+fn resume_running(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    run: &TeamRun,
+    running: &[&TeamSeat],
+    caller: Option<&str>,
+    catalog: &cmux_protocol::RoleCatalog,
+    force: bool,
+) -> Vec<Restarted> {
+    use cmux_core::state::AgentRestart;
+    use cmux_protocol::AgentStatus;
+    if running.is_empty() {
+        return Vec::new();
+    }
+    let report = |seat: &TeamSeat, outcome: &str, why: Option<String>| Restarted {
+        name: seat.name.clone(),
+        pane: seat.pane.clone(),
+        outcome: outcome.to_string(),
+        why,
+    };
+    let mut out = Vec::new();
+    let mut ready = Vec::new();
+    for &seat in running {
+        let again = crate::handoff::undisturbed(app, &seat.pane, caller == Some(seat.pane.as_str()), force, "restart").and_then(|a| {
+            let status = if a.at_work { Some(AgentStatus::Working) } else { a.status };
+            cmux_core::handoff::can_end(status, force).map_err(|e| ("working", e))?;
+            let me = cmux_core::teams::Seat { name: seat.name.clone(), role: seat.role.clone(), lead: seat.lead };
+            let roster = roster_now(run, catalog, &me, None, &mira_for_prompt());
+            crate::checkpoints::start_again(state, seat, catalog, &roster)
+        });
+        match again {
+            Ok(again) => ready.push((seat, again)),
+            Err((outcome, why)) => out.push(report(seat, outcome, Some(why))),
+        }
+    }
+
+    // A moment has passed since the first was looked at: one that went to
+    // work or asked something meanwhile is left alone after all.
+    let agents = cmux_core::agents::panes_running_agents(&cmux_core::agents::process_table(), &state.pty.pids());
+    let mut ending = Vec::new();
+    for (seat, again) in ready {
+        let mut meta = state.meta.lock().unwrap();
+        let Some(m) = meta.get_mut(&seat.pane) else {
+            out.push(report(seat, "not running", Some("its pane was closed".into())));
+            continue;
+        };
+        let status = m.status();
+        let refused = cmux_core::handoff::can_receive(status, force)
+            .map_err(|e| ("needs you", e))
+            .and_then(|()| cmux_core::handoff::can_end(status, force).map_err(|e| ("working", e)));
+        if let Err((outcome, why)) = refused {
+            out.push(report(seat, outcome, Some(why)));
+            continue;
+        }
+        m.agent_restart = Some(AgentRestart::Ending);
+        let pid = agents.get(&seat.pane).map(|a| a.pid).or(m.agent_pid);
+        let cut = matches!(status, Some(AgentStatus::Working | AgentStatus::NeedsYou));
+        ending.push((seat, again, pid, cut));
+    }
+    for (seat, ..) in &ending {
+        let _ = state.pty.close(&seat.pane);
+    }
+    let left = wait_ended(state, &ending.iter().map(|(seat, _, pid, _)| (seat.pane.as_str(), *pid)).collect::<Vec<_>>());
+
+    let mut started = Vec::new();
+    for (seat, again, pid, cut) in ending {
+        // Its turn went with it, and nothing else says so: its hooks and
+        // the poller are not heard while it is being restarted.
+        if cut && !state.pty.is_running(&seat.pane) {
+            let end = cmux_protocol::TurnEnd::Exited;
+            crate::tasks::record(app, cmux_protocol::TaskEventKind::TurnEnded { pane: seat.pane.clone(), end });
+        }
+        let mut meta = state.meta.lock().unwrap();
+        let Some(m) = meta.get_mut(&seat.pane) else {
+            out.push(report(seat, "not running", Some("its pane was closed meanwhile".into())));
+            continue;
+        };
+        if left.contains(&seat.pane) {
+            let kept = m.agent_session.clone().map(|s| format!("; its conversation is {s}")).unwrap_or_default();
+            let why = if state.pty.is_running(&seat.pane) {
+                m.agent_restart = None;
+                "its terminal would not close".to_string()
+            } else {
+                // Its pane is a dead terminal now, no longer an agent's.
+                m.clear_agent();
+                match pid {
+                    Some(pid) => format!("its terminal closed, but its process ({pid}) had not ended after {} s{kept}", END_LIMIT.as_secs()),
+                    None => format!("its terminal closed, but its session holder had not ended after {} s{kept}", END_LIMIT.as_secs()),
+                }
+            };
+            out.push(report(seat, "did not end", Some(why)));
+            continue;
+        }
+        out.push(report(seat, if again.resumed { "resumed" } else { "restarted" }, None));
+        crate::checkpoints::mark_again(m, again);
+        // A key pressed just now may have started a shell there already,
+        // its first output gone by: the line goes to it, once.
+        let typed = state.pty.is_running(&seat.pane).then(|| m.startup_input.take()).flatten();
+        drop(meta);
+        if let Some(line) = typed {
+            let _ = state.pty.write(&seat.pane, format!("{line}\r").as_bytes());
+        }
+        started.push(&seat.pane);
+    }
+    if !out.is_empty() {
+        state.session_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        emit_workspace(app);
+    }
+    // Its terminal attaches again, which starts its shell.
+    for pane in started {
+        let _ = app.emit("pane-restart", serde_json::json!({ "pane_id": pane }));
+    }
+    out
+}
+
+/// Waits, for [`END_LIMIT`] at most, until each pane told to close has
+/// exited — the page told so, by `pane_exit_hook` — its holder is gone and
+/// so is its agent, `pid`: an interactive shell runs it in a process group
+/// of its own, which can outlive the shell's. The panes of those that are
+/// not.
+fn wait_ended(state: &AppState, panes: &[(&str, Option<u32>)]) -> std::collections::HashSet<String> {
+    use cmux_core::state::AgentRestart;
+    let deadline = std::time::Instant::now() + END_LIMIT;
+    let mut left = panes.to_vec();
+    loop {
+        let late = std::time::Instant::now() >= deadline;
+        left.retain(|(pane, _)| {
+            let ended = state.meta.lock().unwrap().get(*pane).is_none_or(|m| m.agent_restart == Some(AgentRestart::Ended));
+            // Late, a pane that exited by itself just before it was told to
+            // close, which the hook then did not mark, and a socket file a
+            // dead holder left behind, are taken for what they are.
+            let exited = ended || (late && !state.pty.is_running(pane));
+            let no_holder = if late { !cmux_core::hold::is_alive(pane) } else { cmux_core::hold::is_gone(pane) };
+            !(exited && no_holder)
+        });
+        // Asked only once the terminals are closed: it runs `ps`.
+        if left.is_empty() || late {
+            let procs = cmux_core::agents::process_table();
+            let alive = panes.iter().filter(|(_, pid)| pid.is_some_and(|pid| procs.iter().any(|p| p.pid == pid)));
+            let still: std::collections::HashSet<String> = alive.chain(&left).map(|(pane, _)| pane.to_string()).collect();
+            if still.is_empty() || late {
+                return still;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 /// [`team_restart`] for a team running on a remote.
@@ -670,10 +871,14 @@ fn restart_on_remote(
 /// lead that runs this clears itself only once the others are done.
 /// `outcome` is "cleared", or why not: "not running", "needs you" (asking
 /// a person, or showing a menu), "no harness" — with `why` in words.
-pub fn team_clear(app: &tauri::AppHandle, pane_id: Option<&str>, force: bool) -> Result<Vec<Restarted>, String> {
-    use tauri::Manager;
-    let state = &*app.state::<AppState>();
-    let (tab, run) = team_here(state, pane_id)?;
+#[tauri::command(async)]
+pub fn team_clear(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    pane_id: Option<String>,
+    force: bool,
+) -> Result<Vec<Restarted>, String> {
+    let (tab, run) = team_here(&state, pane_id.as_deref())?;
     let mut seats: Vec<&TeamSeat> = run.members.iter().collect();
     seats.sort_by_key(|s| s.lead);
     Ok(seats
@@ -686,7 +891,7 @@ pub fn team_clear(app: &tauri::AppHandle, pane_id: Option<&str>, force: bool) ->
             let cleared = if !in_tab {
                 Err(("not running", "its pane is not in the team's tab".to_string()))
             } else {
-                crate::handoff::clear_pane(app, &seat.pane, Some(seat.pane.as_str()) == pane_id, force)
+                crate::handoff::clear_pane(&app, &seat.pane, Some(seat.pane.as_str()) == pane_id.as_deref(), force)
             };
             let (outcome, why) = match cleared {
                 Ok(()) => ("cleared", None),

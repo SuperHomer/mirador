@@ -95,6 +95,7 @@ permissions = [
   "allow-team-cost",
   "allow-team-add",
   "allow-team-restart",
+  "allow-team-clear",
   "allow-task-cards",
   "allow-task-history",
   "allow-task-add",

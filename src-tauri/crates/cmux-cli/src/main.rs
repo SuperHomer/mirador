@@ -477,8 +477,22 @@ enum TeamAction {
     },
     /// Start again this tab's members whose agent exited or whose pane was
     /// closed — the ones named, or all of them. A member's shell must be
-    /// idle: a command is typed into it.
-    Restart { members: Vec<String> },
+    /// idle: a command is typed into it. With --resume, the running ones
+    /// too, each back in its conversation: how a team picks up an updated
+    /// Claude Code. An edited role's model and limits apply at once; its
+    /// prompt, for Claude Code and Codex, once the conversation is compacted.
+    Restart {
+        members: Vec<String>,
+        /// End the running members and start each again in its pane, on
+        /// its conversation. One at work, or waiting on a person, is left
+        /// alone.
+        #[arg(long)]
+        resume: bool,
+        /// With --resume: those too, cutting a turn short and dropping a
+        /// prompt or a draft.
+        #[arg(long, requires = "resume")]
+        force: bool,
+    },
     /// Start every running member of this tab's team on a new
     /// conversation, as `agent clear` does one — the lead last, so a lead
     /// running this is cleared once its turn ends.
@@ -1413,7 +1427,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 pane_id: own_pane(),
                 title,
             },
-            TeamAction::Restart { members } => Request::TeamRestart { members, pane_id: own_pane() },
+            TeamAction::Restart { members, resume, force } => Request::TeamRestart { members, pane_id: own_pane(), resume, force },
             TeamAction::Clear { force } => Request::TeamClear { pane_id: own_pane(), force },
             TeamAction::Save { name } => Request::TeamSave { name, pane_id: own_pane() },
             TeamAction::Resume { name } => Request::TeamResume { name },
@@ -2013,7 +2027,7 @@ fn render(resp: ResponseEnvelope, raw_json: bool, quiet: bool, empty_note: Optio
                         m["outcome"].as_str().unwrap_or(""),
                         m["pane"].as_str().unwrap_or("")
                     );
-                    // `team clear`: why a member was not cleared.
+                    // `team clear`, `team restart --resume`: why it was not done.
                     if let Some(why) = m["why"].as_str() {
                         println!("  {why}");
                     }
@@ -4230,6 +4244,17 @@ mod tests {
             check_lines(&check),
             ["reached: Linux x86_64", "directory: not found", "agents: cannot run there: the directory is not there"]
         );
+    }
+
+    /// `--force` ends turns, so it means nothing without `--resume`, which
+    /// is what ends a running member at all.
+    #[test]
+    fn team_restart_forces_only_a_resume() {
+        let Command::Team { action: TeamAction::Restart { members, resume, force } } = parse(&["team", "restart", "--resume", "dev", "--force"]) else {
+            panic!()
+        };
+        assert_eq!((members, resume, force), (vec!["dev".to_string()], true, true));
+        assert!(Cli::try_parse_from(["mira", "team", "restart", "--force"]).is_err());
     }
 
     /// `agent new --host` goes with `--dir`: both, or neither.

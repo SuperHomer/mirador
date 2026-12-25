@@ -714,8 +714,8 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
             let pane = crate::teams::team_add_from(app.clone(), app.state(), role, name, task, pane_id, title, from)?;
             Ok(json!({ "paneId": pane }))
         }
-        Request::TeamRestart { members, pane_id } => {
-            let done = crate::teams::team_restart(app.clone(), app.state(), members, pane_id)?;
+        Request::TeamRestart { members, pane_id, resume, force } => {
+            let done = crate::teams::team_restart(app.clone(), app.state(), members, pane_id, resume, force)?;
             Ok(json!({ "members": done }))
         }
         Request::TeamSave { name, pane_id } => {
@@ -730,7 +730,7 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
         }
         Request::SaveList => Ok(json!({ "saves": crate::checkpoints::list() })),
         Request::TeamClear { pane_id, force } => {
-            Ok(json!({ "members": crate::teams::team_clear(app, pane_id.as_deref(), force)? }))
+            Ok(json!({ "members": crate::teams::team_clear(app.clone(), app.state(), pane_id, force)? }))
         }
         Request::AgentBoard { pane_id } => {
             crate::commands::set_wall_view(app.clone(), app.state(), pane_id, WallView::Tasks)?;

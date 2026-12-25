@@ -98,6 +98,7 @@ pub fn spawn(handle: tauri::AppHandle) {
                     .any(|(pane, _)| meta.get(pane).is_some_and(|m| m.is_agent()))
             };
             if has_agents || tick.is_multiple_of(2) {
+                let read_at = std::time::Instant::now();
                 let procs = cmux_core::agents::process_table();
                 let running = cmux_core::agents::panes_running_agents(&procs, &pids);
                 let mut meta = state.meta.lock().unwrap();
@@ -106,6 +107,11 @@ pub fn spawn(handle: tauri::AppHandle) {
                 let mut turns = Vec::new();
                 for (pane, _) in &pids {
                     let Some(entry) = meta.get_mut(pane) else { continue };
+                    // Started since the table was read, it is not in it:
+                    // what is there is the one it replaced.
+                    if entry.agent_started_at.is_some_and(|t| t > read_at) {
+                        continue;
+                    }
                     let was_agent = entry.is_agent();
                     let live = entry.agent_harness.filter(|_| entry.agent_live);
                     if entry.observe_agent(running.get(pane), cmux_core::agents::AUTO_RESUME) {

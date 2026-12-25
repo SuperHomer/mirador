@@ -479,7 +479,7 @@ export const AgentEditor = memo(function AgentEditor({
             .catch(fail),
         );
       } else {
-        setConfirm({ runs, keep: runs.flatMap((r) => r.running) });
+        setConfirm({ runs, alone: [] });
       }
     } else {
       const users = await agentEditorUsedBy(paneId, "way", sel.name).catch(
@@ -498,7 +498,7 @@ export const AgentEditor = memo(function AgentEditor({
       const alone = (snapshot?.agents ?? [])
         .filter((a) => !a.member && a.role && roles.includes(a.role))
         .map((a) => a.name ?? a.role!);
-      setConfirm({ runs, keep: [...runs.flatMap((r) => r.running), ...alone] });
+      setConfirm({ runs, alone });
     }
   };
 

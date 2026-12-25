@@ -317,34 +317,9 @@ pub fn run() {
         // recorded it (an older session file names no directory): here,
         // before a lost session's transcript is dropped below.
         m.fill_config_dir_from_transcript(default_claude_dir.as_deref());
-        // A Codex thread with no rollout left under the Codex home cannot
-        // be resumed: the pane starts a new one, and says so. That home is
-        // the one the app's own environment names (CODEX_HOME, else
-        // ~/.codex), not necessarily the pane shell's — a CODEX_HOME set in
-        // .zshrc never reaches an app opened from the Finder — so
-        // `thread_gone` tells only of a home Codex has written sessions in.
-        // A Claude Code session whose transcript, as its hooks reported it,
-        // is no longer there is lost the same way; with none reported, it
-        // resumes as it always did. A daemon job whose directory is gone
-        // from that config's jobs/ is lost the same way.
-        let record = m.agent_session.as_deref().and_then(|s| s.split_once(':'));
-        let gone = match record {
-            Some(("codex", thread)) => cmux_core::codex_integration::codex_dir()
-                .is_some_and(|home| cmux_core::codex_trail::thread_gone(&home, thread))
-                .then_some(cmux_protocol::Harness::Codex),
-            // agy keeps a conversation as `<id>.db` under ~/.gemini.
-            Some(("antigravity", id)) => cmux_core::config::home_dir()
-                .is_some_and(|home| cmux_core::antigravity_integration::conversation_gone(std::path::Path::new(&home), id))
-                .then_some(cmux_protocol::Harness::Antigravity),
-            Some(("claude-fg", session)) => {
-                cmux_core::agents::claude_session_gone(m.agent_transcript.as_deref(), session).then_some(cmux_protocol::Harness::Claude)
-            }
-            Some(("claude-bg", job)) => {
-                cmux_core::agents::claude_job_gone(m.agent_transcript.as_deref(), job).then_some(cmux_protocol::Harness::Claude)
-            }
-            _ => None,
-        };
-        if gone.is_some() && matches!(record, Some(("claude-fg", _))) {
+        // Lost, it cannot be resumed: the pane starts a new one, and says so.
+        let gone = cmux_core::agents::lost_conversation(m.agent_session.as_deref(), m.agent_transcript.as_deref());
+        if gone.is_some() && m.agent_session.as_deref().is_some_and(|s| s.starts_with("claude-fg:")) {
             // The new session's hook reports its own. A lost daemon job's
             // is kept: its file still exists, the new hook replaces it, and
             // without it a quit before that hook would leave the next
@@ -666,6 +641,7 @@ pub fn run() {
             teams::team_cost,
             teams::team_add,
             teams::team_restart,
+            teams::team_clear,
             tasks::task_cards,
             tasks::task_history,
             tasks::task_add,

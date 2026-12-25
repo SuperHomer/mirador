@@ -1209,6 +1209,39 @@ pub fn claude_job_gone(transcript: Option<&std::path::Path>, job: &str) -> bool 
     jobs.is_dir() && !jobs.join(job).exists()
 }
 
+/// The harness known to have lost the conversation `record` (a pane's
+/// `agent_session`) names, so that resuming it would fail at once; None
+/// while it keeps it, or cannot tell. `transcript` is the one the pane's
+/// hooks reported.
+///
+/// - A Codex thread with no rollout left under the Codex home. That home is
+///   the one the app's own environment names (CODEX_HOME, else ~/.codex),
+///   not necessarily the pane shell's — a CODEX_HOME set in .zshrc never
+///   reaches an app opened from the Finder — so `thread_gone` tells only
+///   of a home Codex has written sessions in.
+/// - A Claude Code session whose transcript, as its hooks reported it, is
+///   not there; with none reported, it cannot tell.
+/// - A daemon job whose directory is gone from that config's jobs/.
+/// - An agy conversation, kept as `<id>.db` under ~/.gemini.
+pub fn lost_conversation(record: Option<&str>, transcript: Option<&std::path::Path>) -> Option<Harness> {
+    let (kind, id) = record?.split_once(':')?;
+    let (harness, gone) = match kind {
+        "codex" => (
+            Harness::Codex,
+            crate::codex_integration::codex_dir().is_some_and(|home| crate::codex_trail::thread_gone(&home, id)),
+        ),
+        "antigravity" => (
+            Harness::Antigravity,
+            crate::config::home_dir()
+                .is_some_and(|home| crate::antigravity_integration::conversation_gone(std::path::Path::new(&home), id)),
+        ),
+        "claude-fg" => (Harness::Claude, claude_session_gone(transcript, id)),
+        "claude-bg" => (Harness::Claude, claude_job_gone(transcript, id)),
+        _ => return None,
+    };
+    gone.then_some(harness)
+}
+
 /// Decides how a saved pane is restored, given its saved `command`, whether
 /// it is remote, its `agent_session`, its role's `flags` (see
 /// [`restore_command`]), what to say first when the harness has lost the

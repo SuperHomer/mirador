@@ -39,6 +39,7 @@ import { useWorkspaceStore, activeTab } from "../state/workspaceStore";
 import { useUpdateStore } from "../state/updateStore";
 import { reportFailure, useUiStore } from "../state/uiStore";
 import { startHere } from "../agents/startHere";
+import { clearTeam, resumeTeam } from "../agents/teamRestart";
 import { useClaudeStore } from "../state/claudeStore";
 import { getTerminal, isLent, paneWithFocus, terminalWithFocus } from "../terminal/registry";
 import { arrangeBoard, fitBoard } from "../state/boardStore";
@@ -469,6 +470,22 @@ export const actions: ActionDef[] = [
         openAgent(null, null, pane, false, null, place),
       );
     },
+  },
+  // The active tab's team, whichever of its panes is focused. In a tab
+  // with none, the error bar says so.
+  {
+    id: "restart_team_resume",
+    title: "Agents: Restart Team, Keep Conversations",
+    group: "agents",
+    hint: "on the updated Claude Code",
+    run: () => resumeTeam(focusedPane() ?? null),
+  },
+  {
+    id: "restart_team_fresh",
+    title: "Agents: Restart Team, Start Fresh",
+    group: "agents",
+    hint: "new conversations",
+    run: () => clearTeam(focusedPane() ?? null),
   },
   {
     id: "setup_claude_integration",

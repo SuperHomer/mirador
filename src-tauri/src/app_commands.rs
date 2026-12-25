@@ -100,6 +100,7 @@ pub const APP_COMMANDS: &[&str] = &[
     "team_cost",
     "team_add",
     "team_restart",
+    "team_clear",
     "task_cards",
     "task_history",
     "task_add",

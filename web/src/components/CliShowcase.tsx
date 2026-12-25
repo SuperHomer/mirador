@@ -8,6 +8,7 @@ const COMMANDS = [
   'mira team save squad',
   'mira team resume squad',
   'mira team clear',
+  'mira team restart --resume',
   'mira team cost squad',
   'mira team export squad',
   'mira team import squad.mirador-team.json',
@@ -78,6 +79,7 @@ export default function CliShowcase() {
           <div><span style={{ color: "var(--muted)" }}>$</span> mira team save <span style={{ color: "var(--mauve)" }}>squad</span><span style={{ color: "var(--muted)" }}>       # before you shut down</span></div>
           <div><span style={{ color: "var(--muted)" }}>$</span> mira team resume <span style={{ color: "var(--mauve)" }}>squad</span><span style={{ color: "var(--muted)" }}>     # each back where it was</span></div>
           <div><span style={{ color: "var(--muted)" }}>$</span> mira team clear<span style={{ color: "var(--muted)" }}>            # a fresh start, lead last</span></div>
+          <div><span style={{ color: "var(--muted)" }}>$</span> mira team restart --resume<span style={{ color: "var(--muted)" }}> # onto an updated Claude Code</span></div>
           <div><span style={{ color: "var(--muted)" }}>$</span> mira team cost <span style={{ color: "var(--mauve)" }}>squad</span><span style={{ color: "var(--muted)" }}>       # what it costs to start, and a turn</span></div>
           <div><span style={{ color: "var(--muted)" }}>$</span> mira team export <span style={{ color: "var(--mauve)" }}>squad</span><span style={{ color: "var(--muted)" }}>     # the team as one file, to share</span></div>
           <div><span style={{ color: "var(--muted)" }}>$</span> mira team import <span style={{ color: "var(--green)" }}>squad.mirador-team.json</span><span style={{ color: "var(--muted)" }}> # what it installs; --yes does</span></div>

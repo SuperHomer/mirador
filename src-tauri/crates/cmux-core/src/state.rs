@@ -11,6 +11,20 @@ use cmux_protocol::{
 
 use crate::{board, layout};
 
+/// Where a pane's agent is while `team restart --resume` ends it and
+/// starts it again in the same pane. What is heard of the one being ended
+/// — its `SessionEnd`, its process gone — must not make the pane forget
+/// its agent: resumed, the new one is on the *same* session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentRestart {
+    /// Its terminal is told to close.
+    Ending,
+    /// Its terminal has exited, and the page was told so.
+    Ended,
+    /// The new one is on its way, not heard from yet.
+    Starting,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct PaneMeta {
     pub cwd: Option<String>,
@@ -90,6 +104,9 @@ pub struct PaneMeta {
     /// When this run started (or resumed) the pane's agent, until its
     /// `claude` is first seen running; see `agents::forget_agent`.
     pub agent_started_at: Option<std::time::Instant>,
+    /// Set while the agent is being restarted in place, until the new one
+    /// is heard from. Not persisted: a restart of the app resumes it.
+    pub agent_restart: Option<AgentRestart>,
     /// The Claude Code session's transcript, as its hooks report it: where
     /// its progress and its subagents are read from. Persisted: a restore
     /// tells by it whether the session is still there to resume.
@@ -348,6 +365,7 @@ impl PaneMeta {
         self.cwd_from_agent = false;
         self.agent_live = false;
         self.agent_started_at = None;
+        self.agent_restart = None;
         self.agent_session = None;
         self.agent_config_dir = None;
         self.agent_ends_reported = false;
@@ -383,6 +401,7 @@ impl PaneMeta {
     pub fn take_claude_session(&mut self, record: String, starts: bool) {
         if starts {
             self.agent_ends_reported = true;
+            self.restart_seen();
         } else if self.agent_session.as_deref() != Some(record.as_str()) {
             self.agent_ends_reported = false;
         }
@@ -396,13 +415,27 @@ impl PaneMeta {
     /// from the session the pane has: on `/clear` or `/resume` it goes on
     /// in another, and with no reason — an older `mira`, which reports
     /// every end — it may have. Another session is newer, its hook first
-    /// to arrive; none leaves nothing to forget.
+    /// to arrive; none leaves nothing to forget. Nor while the agent is
+    /// being restarted: the end is the old process's, however late it comes.
     pub fn end_session(&mut self, record: &str, reason: Option<&str>) -> bool {
-        if !crate::agents::session_end_exits(reason) || self.agent_session.as_deref() != Some(record) {
+        if self.agent_restart.is_some() || !crate::agents::session_end_exits(reason) || self.agent_session.as_deref() != Some(record) {
             return false;
         }
         self.clear_agent();
         true
+    }
+
+    /// The new agent of a restart is here: its exit counts again.
+    fn restart_seen(&mut self) {
+        if self.agent_restart == Some(AgentRestart::Starting) {
+            self.agent_restart = None;
+        }
+    }
+
+    /// Whether the agent is being ended to be started again: its terminal
+    /// is closing, or closed, and nothing is to be typed there.
+    pub fn is_ending(&self) -> bool {
+        matches!(self.agent_restart, Some(AgentRestart::Ending | AgentRestart::Ended))
     }
 
     /// The Claude Code config directory whose hooks this computer may
@@ -457,6 +490,10 @@ impl PaneMeta {
         running: Option<&crate::agents::RunningAgent>,
         auto_resume: bool,
     ) -> bool {
+        // Being ended to be started again: gone is what it should be.
+        if self.is_ending() {
+            return false;
+        }
         let Some(run) = running else {
             if !self.is_agent() {
                 return false;
@@ -496,6 +533,7 @@ impl PaneMeta {
         }
         self.agent_live = true;
         self.agent_started_at = None;
+        self.restart_seen();
         self.agent_pid = Some(run.pid);
         let model = crate::agents::model_flag(&run.args).filter(|_| started);
         if model.is_some() && self.agent_model != model {
@@ -2039,6 +2077,41 @@ mod tests {
         let mut shell = PaneMeta { cwd: Some("/tmp".into()), ..Default::default() };
         assert!(!shell.end_session("claude-fg:s2", Some("prompt_input_exit")));
         assert_eq!(shell.cwd.as_deref(), Some("/tmp"));
+    }
+
+    /// Restarted in place, an agent comes back on the session it had: the
+    /// old process's end, seen or reported late, must not forget it, and
+    /// the new one's must.
+    #[test]
+    fn a_restarted_agent_outlives_the_end_of_its_old_process() {
+        let exit = Some("prompt_input_exit");
+        let run = |pid| crate::agents::RunningAgent { harness: cmux_protocol::Harness::Claude, pid, args: "claude".into() };
+        let mut m = PaneMeta {
+            agent_session: Some("claude-fg:s1".into()),
+            agent_role: Some("reviewer".into()),
+            agent_live: true,
+            agent_pid: Some(1),
+            agent_restart: Some(AgentRestart::Ending),
+            ..Default::default()
+        };
+        assert!(!m.end_session("claude-fg:s1", exit));
+        assert!(!m.observe_agent(None, true));
+        m.agent_restart = Some(AgentRestart::Ended);
+        assert!(!m.observe_agent(None, true));
+        assert_eq!(m.agent_role.as_deref(), Some("reviewer"));
+
+        // The new one is typed in, and the old hook comes only now.
+        m.agent_restart = Some(AgentRestart::Starting);
+        m.agent_live = false;
+        assert!(!m.is_ending());
+        assert!(!m.end_session("claude-fg:s1", exit));
+        // Seen by either its process or its own start, it is an agent like
+        // any other: its exit forgets it.
+        let mut hooked = m.clone();
+        m.observe_agent(Some(&run(2)), true);
+        assert!(m.end_session("claude-fg:s1", exit));
+        hooked.take_claude_session("claude-fg:s1".into(), true);
+        assert!(hooked.end_session("claude-fg:s1", exit));
     }
 
     /// A Claude Code session's exit is known to be reported once its

@@ -180,6 +180,9 @@ export const TerminalPane = memo(function TerminalPane({
     // dropped while it holds — there is nothing to write to.
     let exited = true;
     let attaching = false;
+    // Asked to start the pane's process again while an attach was in
+    // flight: done once that one is over.
+    let restartAsked = false;
     // Attaches started on this mount: a line of Mirador's waiting to be
     // written belongs to the one it was asked under (`say`).
     let attaches = 0;
@@ -468,6 +471,10 @@ export const TerminalPane = memo(function TerminalPane({
         void say(`\x1b[31mfailed to attach shell: ${err}\x1b[0m`);
       } finally {
         attaching = false;
+        if (restartAsked && !disposed) {
+          restartAsked = false;
+          void attach(true);
+        }
       }
     };
 
@@ -597,6 +604,20 @@ export const TerminalPane = memo(function TerminalPane({
       else unlisten = fn;
     });
 
+    // `team restart --resume` ended this pane's process, and its next one
+    // is to start: as if a key were pressed. It comes after that process's
+    // `pane-exit`. Should a key have started a shell in between, this only
+    // reattaches to it.
+    let unlistenRestart: UnlistenFn | undefined;
+    void listen<{ pane_id: string }>("pane-restart", (event) => {
+      if (event.payload.pane_id !== paneId) return;
+      if (attaching) restartAsked = true;
+      else void attach(true);
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlistenRestart = fn;
+    });
+
     void attach();
 
     // Lent, the terminal is sized by whoever borrowed it, or kept as it is
@@ -612,6 +633,7 @@ export const TerminalPane = memo(function TerminalPane({
       clearTimeout(retryTimer);
       observer.disconnect();
       unlisten?.();
+      unlistenRestart?.();
       termRef.current = null;
       webglRef.current = null;
       stopImagePaste();

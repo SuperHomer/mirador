@@ -1425,18 +1425,30 @@ export const agentFileSaveFields = (
   create: boolean,
 ) =>
   invoke<EditorCatalog>("agent_file_save_fields", { paneId, source, name, from, fields, create });
-/** What `team restart` did for a member: "restarted", "reopened", or why
- *  not ("running", "busy"). */
+/** What `team restart` or `team clear` did for a member: "restarted",
+ *  "reopened", "resumed", "cleared" — or not ("busy", "working", …), with
+ *  `why` in words. */
 export interface Restarted {
   name: string;
   pane: string;
   outcome: string;
+  why?: string;
 }
 /** Starts again the members of `paneId`'s team (`members` by name, all
  *  when empty) whose agent exited or whose pane was closed; a running
- *  member is left alone. */
-export const teamRestart = (members: string[], paneId: string | null) =>
-  invoke<Restarted[]>("team_restart", { members, paneId });
+ *  member is left alone — unless `resume`, which ends it and starts it
+ *  again in its pane, on its conversation, when it is idle or `force`. */
+export const teamRestart = (
+  members: string[],
+  paneId: string | null,
+  resume: boolean,
+  force: boolean,
+) => invoke<Restarted[]>("team_restart", { members, paneId, resume, force });
+/** Starts each running member of `paneId`'s team on a new conversation, the
+ *  lead last ("cleared"); one waiting on a person is left alone, with
+ *  `why`, unless `force`. */
+export const teamClear = (paneId: string | null, force: boolean) =>
+  invoke<Restarted[]>("team_clear", { paneId, force });
 export const agentFileDelete = (paneId: string, path: string) =>
   invoke<EditorCatalog>("agent_file_delete", { paneId, path });
 
