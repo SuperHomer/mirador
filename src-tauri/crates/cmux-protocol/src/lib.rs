@@ -2298,6 +2298,48 @@ pub struct RoleGrant {
     pub skills: Option<Vec<String>>,
 }
 
+/// A team shop, as its `shop.json` describes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShopInfo {
+    pub name: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maintainer: Option<String>,
+    /// An SPDX id, covering every team that names none of its own.
+    pub license: String,
+}
+
+/// A team as a shop's `index.json` lists it, for browsing. The fields are
+/// in the index's key order: a generated index is compared byte for byte.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShopTeam {
+    pub name: String,
+    pub description: String,
+    pub version: String,
+    pub license: String,
+    /// Its folder in the shop: `teams/<name>`.
+    pub path: String,
+    pub members: Vec<ShopMember>,
+    pub harnesses: Vec<String>,
+    pub models: Vec<String>,
+}
+
+/// One member of a [`ShopTeam`]. A member on a built-in role has no
+/// harness or model in the index: the reader fills them from its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShopMember {
+    pub name: String,
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub lead: bool,
+}
+
 /// What the editor's team form sets in a team file: `teams::set_team_fields`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
