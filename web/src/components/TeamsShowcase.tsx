@@ -224,7 +224,10 @@ export default function TeamsShowcase() {
           member — and warns when the start is over your limit. One team
           ships with Mirador:{" "}
           <span className="mono" style={{ color: "var(--text)" }}>omakase</span>, a planner,
-          a worker and a reviewer.
+          a worker and a reviewer. More come from shops, git repos anyone can run,
+          starting with the official one, and{" "}
+          <span className="mono" style={{ color: "var(--text)" }}>mira team install</span>{" "}
+          shows the same plan as import before it installs one.
         </p>
         <div
           style={{
