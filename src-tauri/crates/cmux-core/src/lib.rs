@@ -30,6 +30,7 @@ pub mod layout;
 pub mod menu;
 pub mod ports;
 pub mod session;
+pub mod shop;
 pub mod ssh;
 pub mod notes;
 pub mod opencode_integration;
