@@ -10,8 +10,9 @@
 //! A shop's files are read as text from a fetch and turned into types
 //! here, by the format's rules; nothing from them is used unparsed.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use cmux_protocol::{AgentRole, BrowsedShop, CatalogKind, Shop, ShopInfo, ShopMember, ShopTeam, TeamImportPlan};
 use serde::{Deserialize, Serialize};
@@ -246,16 +247,26 @@ pub fn fetched<T>(url: &str, read: impl FnOnce(&Fetched) -> Result<T, String>) -
     fetched_in(url, &cache_dir(), MAX_SHOP_BYTES, read)
 }
 
-/// One fetch or removal at a time: two of one shop would race on
-/// `<key>.tmp` and `<key>`. They are rare, so one at a time is fine.
-static CACHE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// One lock per cache key: two fetches or removals of one shop would race
+/// on `<key>.tmp` and `<key>`, but shops apart never touch each other.
+/// Not one lock for all, since a slow host would then hold up every
+/// shop: git has no connect timeout for https, and curl's default is
+/// about five minutes. The map keeps a lock for each shop fetched since
+/// launch, a few bytes each.
+static LOCKS: Mutex<BTreeMap<String, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
 
-fn held_cache() -> std::sync::MutexGuard<'static, ()> {
-    CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+fn key_lock(key: &str) -> Arc<Mutex<()>> {
+    let mut locks = LOCKS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    locks.entry(key.to_string()).or_default().clone()
+}
+
+fn held(lock: &Mutex<()>) -> MutexGuard<'_, ()> {
+    lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn fetched_in<T>(url: &str, cache: &Path, max_bytes: u64, read: impl FnOnce(&Fetched) -> Result<T, String>) -> Result<T, String> {
-    let _held = held_cache();
+    let lock = key_lock(&cache_key(url));
+    let _held = held(&lock);
     read(&fetch_into(url, cache, max_bytes)?)
 }
 
@@ -477,12 +488,13 @@ pub fn forget(url: &str) -> Result<(), String> {
 }
 
 fn forget_in(url: &str, cache: &Path) -> Result<(), String> {
-    let _held = held_cache();
+    let lock = key_lock(&cache_key(url));
+    let _held = held(&lock);
     remove(&cache.join(cache_key(url)))
 }
 
 /// A fresh shallow clone into `<key>.tmp`, which then replaces `<key>`,
-/// with the cache held by the caller ([`fetched_in`]):
+/// with its key's lock held by the caller ([`fetched_in`]):
 /// nothing of an earlier fetch survives into the next, and a failed one
 /// leaves the earlier in place.
 fn fetch_into(url: &str, cache: &Path, max_bytes: u64) -> Result<Fetched, String> {
@@ -491,7 +503,9 @@ fn fetch_into(url: &str, cache: &Path, max_bytes: u64) -> Result<Fetched, String
     let dir = cache.join(&key);
     let tmp = cache.join(format!("{key}.tmp"));
     remove(&tmp)?;
-    let clone = crate::proc::command("git")
+    let ssh = ssh_command(env_var("GIT_SSH_COMMAND"), config_ssh_command(), env_var("GIT_SSH"));
+    let mut clone = crate::proc::command("git");
+    clone
         // Quiet, so a refusal starts with git's error rather than its
         // "Cloning into <the cache's path>"; errors still reach stderr.
         .args(["clone", "--quiet", "--depth", "1", "--no-tags", "--single-branch"])
@@ -508,14 +522,16 @@ fn fetch_into(url: &str, cache: &Path, max_bytes: u64) -> Result<Fetched, String
         // turned off above, rather than open a dialog. This is read from
         // git's prompt.c, not checked against a host that asks.
         .env("GIT_ASKPASS", "")
-        .env("GIT_SSH_COMMAND", ssh_command(env_ssh_command(), config_ssh_command()))
         // A shop has no use for LFS, and a smudge would download files
         // the size cap never sees.
         .env("GIT_LFS_SKIP_SMUDGE", "1")
         // git's English, which `login_hint` reads.
-        .env("LC_ALL", "C")
-        .output()
-        .map_err(|e| format!("could not run git: {e}"))?;
+        .env("LC_ALL", "C");
+    match ssh {
+        Some(command) => clone.env("GIT_SSH_COMMAND", command),
+        None => clone.env_remove("GIT_SSH_COMMAND"),
+    };
+    let clone = clone.output().map_err(|e| format!("could not run git: {e}"))?;
     if !clone.status.success() {
         remove(&tmp)?;
         let stderr = String::from_utf8_lossy(&clone.stderr);
@@ -543,8 +559,8 @@ fn fetch_into(url: &str, cache: &Path, max_bytes: u64) -> Result<Fetched, String
     Ok(Fetched { dir, commit })
 }
 
-fn env_ssh_command() -> Option<String> {
-    std::env::var("GIT_SSH_COMMAND").ok()
+fn env_var(name: &str) -> Option<String> {
+    std::env::var(name).ok()
 }
 
 fn config_ssh_command() -> Option<String> {
@@ -552,11 +568,46 @@ fn config_ssh_command() -> Option<String> {
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// The person's own ssh, as git would pick it (`GIT_SSH_COMMAND`, then
-/// `core.sshCommand`), made never to prompt.
-fn ssh_command(env: Option<String>, config: Option<String>) -> String {
-    let ssh = [env, config].into_iter().flatten().find(|c| !c.trim().is_empty()).unwrap_or_else(|| "ssh".into());
-    format!("{ssh} -o BatchMode=yes -o ConnectTimeout=15")
+/// The `GIT_SSH_COMMAND` for a fetch: the person's own ssh, as git
+/// would pick it (`GIT_SSH_COMMAND`, then `core.sshCommand`, then the
+/// program `GIT_SSH` names), made never to prompt. PuTTY's plink takes
+/// no `-o` and refuses the line, so a plink is left as the person set
+/// it; `None` leaves `GIT_SSH_COMMAND` unset, for git to run `GIT_SSH`
+/// itself. A plink is known by its file name only: one behind a wrapper
+/// named otherwise (`ssh.variant=plink` set by hand) still gets the `-o`
+/// options and fails with plink's own error. `GIT_SSH` is a path, not a
+/// command, and git hands the line to a shell, so the path goes in
+/// single quotes: `C:\Program Files\…`, a UNC `\\server\share\…` and
+/// a `$` or a backquote all reach git whole.
+fn ssh_command(env: Option<String>, config: Option<String>, git_ssh: Option<String>) -> Option<String> {
+    const NEVER_PROMPT: &str = " -o BatchMode=yes -o ConnectTimeout=15";
+    let set = |value: Option<String>| value.filter(|v| !v.trim().is_empty());
+    if let Some(command) = set(env).or(set(config)) {
+        return Some(match is_plink(first_word(&command)) {
+            true => command,
+            false => command + NEVER_PROMPT,
+        });
+    }
+    match set(git_ssh) {
+        Some(path) if is_plink(&path) => None,
+        Some(path) => Some(format!("'{}'{NEVER_PROMPT}", path.replace('\'', r"'\''"))),
+        None => Some(format!("ssh{NEVER_PROMPT}")),
+    }
+}
+
+/// A command's program: its first word, or its first quoted string.
+fn first_word(command: &str) -> &str {
+    let command = command.trim_start();
+    match command.strip_prefix('"') {
+        Some(rest) => rest.split('"').next().unwrap_or(rest),
+        None => command.split_whitespace().next().unwrap_or(command),
+    }
+}
+
+/// plink, or TortoisePlink, as git itself tells them: by the program's
+/// file name, whatever its case.
+fn is_plink(program: &str) -> bool {
+    program.rsplit(['/', '\\']).next().unwrap_or(program).to_lowercase().contains("plink")
 }
 
 /// git's stderr as shown to the person: no control character but the
@@ -974,6 +1025,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Each shop has its own lock: one held, by a fetch stuck on a slow
+    /// host, does not hold up another shop's fetch.
+    #[test]
+    fn a_held_shop_does_not_hold_up_another() {
+        let root = scratch("locks");
+        let (_, origin) = shop_repo(&root, &[("shop.json", "{}")]);
+        let cache = root.join("cache");
+        let stuck = key_lock(&cache_key("https://slow.example.com/teams"));
+        let _held = held(&stuck);
+        let (done, finished) = std::sync::mpsc::channel();
+        let remote = url(&origin);
+        let fetch_cache = cache.clone();
+        std::thread::spawn(move || done.send(fetched_in(&remote, &fetch_cache, MAX_SHOP_BYTES, |f| Ok(f.commit.clone()))));
+        let commit = finished.recv_timeout(std::time::Duration::from_secs(60)).expect("the fetch waited on another shop's lock");
+        assert_eq!(commit.unwrap(), git(&origin, &["rev-parse", "HEAD"]));
+        forget_in(&url(&origin), &cache).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn a_refused_login_says_how_to_set_one_up() {
         let https = "fatal: could not read Username for 'https://git.example.com': terminal prompts disabled";
@@ -997,10 +1067,41 @@ mod tests {
     fn the_persons_ssh_is_kept_and_made_never_to_prompt() {
         let some = |s: &str| Some(s.to_string());
         let tail = " -o BatchMode=yes -o ConnectTimeout=15";
-        assert_eq!(ssh_command(some("ssh -i ~/.ssh/work"), some("ssh -F cfg")), format!("ssh -i ~/.ssh/work{tail}"));
-        assert_eq!(ssh_command(None, some("ssh -F cfg")), format!("ssh -F cfg{tail}"));
-        assert_eq!(ssh_command(None, None), format!("ssh{tail}"));
-        assert_eq!(ssh_command(some(""), None), format!("ssh{tail}"));
+        let ssh = |env, config, git_ssh| ssh_command(env, config, git_ssh).unwrap();
+        assert_eq!(ssh(some("ssh -i ~/.ssh/work"), some("ssh -F cfg"), some("/opt/ssh")), format!("ssh -i ~/.ssh/work{tail}"));
+        assert_eq!(ssh(None, some("ssh -F cfg"), some("/opt/ssh")), format!("ssh -F cfg{tail}"));
+        assert_eq!(ssh(None, None, None), format!("ssh{tail}"));
+        assert_eq!(ssh(some(""), None, some(" ")), format!("ssh{tail}"));
+    }
+
+    /// `GIT_SSH` comes last, in single quotes since it is a path a shell
+    /// reads: a space, a UNC path's backslashes, a `$`, a backquote and a
+    /// quote of its own all reach git whole.
+    #[test]
+    fn git_ssh_is_kept_when_no_command_is_set() {
+        let some = |s: &str| Some(s.to_string());
+        let tail = " -o BatchMode=yes -o ConnectTimeout=15";
+        let windows = r"C:\Windows\System32\OpenSSH\ssh.exe";
+        assert_eq!(ssh_command(None, None, some(windows)), Some(format!("'{windows}'{tail}")));
+        let spaced = r"C:\Program Files\Git\usr\bin\ssh.exe";
+        assert_eq!(ssh_command(some(" "), None, some(spaced)), Some(format!("'{spaced}'{tail}")));
+        let unc = r"\\server\share\ssh.exe";
+        assert_eq!(ssh_command(None, None, some(unc)), Some(format!("'{unc}'{tail}")));
+        assert_eq!(ssh_command(None, None, some("/opt/$HOME`x`/o'k/ssh")), Some(format!(r"'/opt/$HOME`x`/o'\''k/ssh'{tail}")));
+    }
+
+    /// plink refuses `-o`, so it is left as set: in a command as is, and
+    /// as `GIT_SSH` for git to run itself.
+    #[test]
+    fn plink_is_left_as_the_person_set_it() {
+        let some = |s: &str| Some(s.to_string());
+        let quoted = r#""C:\Program Files\PuTTY\plink.exe" -batch"#;
+        assert_eq!(ssh_command(some(quoted), None, None), some(quoted));
+        assert_eq!(ssh_command(None, some("/usr/bin/plink -batch"), None), some("/usr/bin/plink -batch"));
+        assert_eq!(ssh_command(None, None, some(r"C:\Program Files\TortoiseGit\bin\TortoisePlink.exe")), None);
+        assert_eq!(ssh_command(None, None, some("/usr/local/bin/PLINK")), None);
+        let tail = " -o BatchMode=yes -o ConnectTimeout=15";
+        assert_eq!(ssh_command(some("ssh -o ProxyCommand=plink"), None, None), Some(format!("ssh -o ProxyCommand=plink{tail}")));
     }
 
     /// A link checks out as a file holding its target, never a link out
