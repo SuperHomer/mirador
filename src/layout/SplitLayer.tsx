@@ -374,6 +374,7 @@ export function SplitLayer({
                   paneId={p.paneId}
                   root={fileTree.root}
                   focused={focused && !walled}
+                  visible={shown}
                   walled={walled}
                 />
               ) : news ? (

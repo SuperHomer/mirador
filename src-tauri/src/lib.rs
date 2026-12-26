@@ -602,6 +602,7 @@ pub fn run() {
             commands::open_markdown,
             commands::open_file_tree,
             commands::load_file_tree,
+            commands::file_tree_info,
             commands::open_tree_file_in_editor,
             commands::open_tree_file_diff,
             commands::read_markdown,

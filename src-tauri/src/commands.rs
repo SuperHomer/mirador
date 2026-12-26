@@ -2451,6 +2451,25 @@ pub async fn load_file_tree(
         .map_err(|e| e.to_string())?
 }
 
+/// What a file tree pane says of its row `path`, relative to the root the
+/// pane was opened on, read from its meta; `file_tree::info` refuses one
+/// outside the tree. Async, as `load_file_tree`: it runs git.
+#[tauri::command]
+pub async fn file_tree_info(
+    state: State<'_, AppState>,
+    pane_id: String,
+    path: String,
+) -> Result<cmux_protocol::FileTreeInfo, String> {
+    let root = {
+        let meta = state.meta.lock().unwrap();
+        let m = meta.get(&pane_id).ok_or("that pane is gone")?;
+        m.tree_root.clone().ok_or("not a file tree pane")?
+    };
+    tauri::async_runtime::spawn_blocking(move || cmux_core::file_tree::info(std::path::Path::new(&root), &path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 /// The markdown files a palette can offer from `pane_id` (or the focused
 /// pane): its repository's, or its directory's outside one.
 #[tauri::command]

@@ -35,7 +35,11 @@ interface Entry {
   shown: boolean;
   /** Output arrived since the last save. */
   dirty: boolean;
+  /** When it last took keyboard focus, counted in focuses; 0 for never. */
+  focusedAt: number;
 }
+
+let focuses = 0;
 
 const terminals = new Map<string, Entry>();
 const listeners = new Map<string, Set<() => void>>();
@@ -83,7 +87,11 @@ export function registerTerminal(
     keepsSize: false,
     shown,
     dirty: false,
+    focusedAt: 0,
   };
+  term.textarea?.addEventListener("focus", () => {
+    entry.focusedAt = ++focuses;
+  });
   term.onWriteParsed(() => {
     entry.dirty = true;
   });
@@ -247,6 +255,22 @@ export function paneWithFocus(): string | undefined {
     if (term.element?.contains(active)) return pane;
   }
   return undefined;
+}
+
+/**
+ * The pane among `paneIds` whose terminal had keyboard focus last — the
+ * first with a terminal when none has had it yet, none with no terminal.
+ * From the terminals' own focus, not the snapshot's focused pane, which by
+ * the time a page pane asks is that pane.
+ */
+export function lastFocusedTerminal(paneIds: string[]): string | undefined {
+  let last: string | undefined;
+  let at = -1;
+  for (const pane of paneIds) {
+    const entry = terminals.get(pane);
+    if (entry && entry.focusedAt > at) [last, at] = [pane, entry.focusedAt];
+  }
+  return last;
 }
 
 /** The terminal drawn where `el` is, wherever that is: its pane or a wall tile. */

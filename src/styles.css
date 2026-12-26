@@ -1721,6 +1721,40 @@ body,
   pointer-events: none;
 }
 
+/* The terminal a file tree's rows would be dropped on, in the page's own
+   coordinates, over whatever it is drawn in. */
+.pane-drop.file-drop {
+  position: fixed;
+  z-index: 30;
+}
+
+/* While rows of a file tree are dragged: see FileTreePane. */
+html.file-dragging,
+html.file-dragging * {
+  cursor: default !important;
+}
+
+html.file-drag-over,
+html.file-drag-over * {
+  cursor: copy !important;
+}
+
+.file-drag-ghost {
+  position: fixed;
+  z-index: 31;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  white-space: nowrap;
+  opacity: 0.75;
+  pointer-events: none;
+}
+
 .divider.row {
   cursor: col-resize;
 }
@@ -2811,9 +2845,38 @@ button.inbox-update:hover {
   flex-direction: column;
 }
 
+.file-tree-body:focus {
+  outline: none;
+}
+
+.file-tree-rows {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+}
+
 .file-tree-body .diff-tree-dir,
 .file-tree-body .diff-tree-file {
   font-size: 12px;
+}
+
+.file-tree-body .selected,
+.file-tree-body .selected:hover {
+  background: var(--surface);
+  color: var(--text);
+}
+
+/* The row the keys act on, only while they come here. Inset: the row and
+   the body around it clip what is drawn outside. */
+.file-tree-body [role="treeitem"]:focus {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.file-icon {
+  flex-shrink: 0;
+  width: 13px;
+  height: 13px;
 }
 
 /* The marker sits at the row's end, where the diff tree puts its counts. */
@@ -2857,6 +2920,69 @@ button.inbox-update:hover {
 /* With the diff action there, the marker follows it rather than the end. */
 .file-tree-diff + .diff-status {
   margin-left: 0;
+}
+
+/* The selected row's info, under the rows. Of one height whatever it says,
+   so the rows do not move as the selection does; less in a short pane. */
+.file-info {
+  flex: 0 0 auto;
+  max-height: 45%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--surface);
+  background: var(--bg-alt);
+  font-size: 11.5px;
+}
+
+.file-info-toggle {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  padding: 4px 6px;
+  cursor: pointer;
+}
+
+.file-info-toggle:hover {
+  color: var(--text);
+}
+
+.file-info-facts {
+  flex: 0 1 92px;
+  min-height: 0;
+  overflow: hidden auto;
+  padding: 0 8px 6px 20px;
+  display: flex;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  gap: 3px 12px;
+  color: var(--subtext);
+}
+
+.file-info-facts > * {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The name, the path and an error have a line each; the rest share. */
+.file-info-facts > .whole {
+  flex: 0 0 100%;
+}
+
+.file-info-name {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.file-info-none {
+  color: var(--muted);
 }
 
 /* The file's path, after the diff's label, when it shows one file. */
@@ -7858,6 +7984,7 @@ button.tb-line-row:active,
 button.editor-item:active,
 button.usage-row-line:active,
 button.diff-tree-file:active,
+button.file-info-toggle:active,
 button.diff-tree-dir:active,
 button.agent-menu-item:active,
 button.tb-description-toggle:active,

@@ -2640,6 +2640,9 @@ pub struct ResolvedConfig {
     /// Whether the sidebar shows this computer's GPUs: mirador.json's
     /// `sidebarGpu`, else true.
     pub sidebar_gpu: bool,
+    /// Whether a file tree's rows have icons: mirador.json's
+    /// `fileTreeIcons`, else true.
+    pub file_tree_icons: bool,
     /// The width of Focus's rail in pixels, or `None` for the layout's
     /// default, about a third of the wall.
     pub focus_rail_width: Option<u32>,
@@ -2986,8 +2989,73 @@ pub struct FileTreeNode {
     pub name: String,
     pub path: String,
     pub dir: bool,
+    pub icon: FileIconKind,
     pub status: Option<String>,
+    /// `status` as a person reads it, with what is staged of it: "modified,
+    /// staged and not staged". `None` when clean, and for a directory only
+    /// marked for what is under it.
+    pub status_words: Option<String>,
     pub children: Vec<FileTreeNode>,
+}
+
+/// What a file tree says of its selected row, beside what the row's node
+/// has. Anything absent is not known, or does not apply: a deleted file has
+/// no size, a clean one no lines added.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileTreeInfo {
+    /// Its type in words: "Rust source", "Folder".
+    pub type_name: String,
+    /// In bytes; a file's only, so none for a link.
+    pub size: Option<u64>,
+    /// Seconds since the epoch; a link's own.
+    pub modified: Option<u64>,
+    pub executable: bool,
+    /// What a symbolic link points at, as written in it.
+    pub target: Option<String>,
+    /// Lines its uncommitted diff adds and removes, both or neither: none
+    /// when it has no diff, or one whose lines are not counted.
+    pub additions: Option<u32>,
+    pub deletions: Option<u32>,
+    /// A directory's: the files and folders the tree lists directly in it,
+    /// and what is changed anywhere under it.
+    pub files: Option<usize>,
+    pub folders: Option<usize>,
+    pub changed: Option<usize>,
+}
+
+/// What a row of a file tree is drawn as, told from its name alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FileIconKind {
+    /// Open or closed is the page's to know.
+    Folder,
+    Rust,
+    /// TypeScript too.
+    JavaScript,
+    Python,
+    /// C++ and Objective-C too.
+    C,
+    /// Source in any other language.
+    Code,
+    Shell,
+    /// HTML and stylesheets.
+    Web,
+    Markdown,
+    /// JSON, YAML, TOML and the like.
+    Data,
+    Image,
+    Lock,
+    Config,
+    Archive,
+    Binary,
+    Docker,
+    Make,
+    /// What declares a package and its dependencies: Cargo.toml.
+    Package,
+    Text,
+    /// Anything else.
+    File,
 }
 
 /// One inline run inside a release note's text. Carries text, never markup:

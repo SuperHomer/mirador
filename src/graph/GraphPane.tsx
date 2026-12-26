@@ -7,6 +7,7 @@ import {
   graphShowCommit,
   loadGraph,
 } from "../bindings";
+import { ago } from "../agents/time";
 import { useConfigStore } from "../state/configStore";
 
 type Props = {
@@ -33,25 +34,6 @@ const laneColor = (hues: string[], lane: number) =>
   hues.length ? hues[lane % hues.length] : "var(--accent)";
 
 const laneX = (lane: number) => Math.min(lane, MAX_LANES) * LANE_W + LANE_W / 2;
-
-/** "3 days ago" — a graph is read by recency, not by timestamp. */
-function ago(epochSeconds: number): string {
-  const s = Math.max(0, Date.now() / 1000 - epochSeconds);
-  const units: [number, string][] = [
-    [60, "s"],
-    [3600, "m"],
-    [86400, "h"],
-    [86400 * 30, "d"],
-    [86400 * 365, "mo"],
-  ];
-  if (s < 60) return `${Math.floor(s)}s`;
-  for (let i = 1; i < units.length; i++) {
-    if (s < units[i][0]) {
-      return `${Math.floor(s / units[i - 1][0])}${units[i][1]}`;
-    }
-  }
-  return `${Math.floor(s / (86400 * 365))}y`;
-}
 
 /**
  * The commit graph: one row per commit, with the branch lines drawn as an

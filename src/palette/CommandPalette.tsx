@@ -192,6 +192,8 @@ export function CommandPalette() {
   const [markdown, setMarkdown] = useState<MarkdownFiles>({ root: "", files: [] });
   const [recent, setRecent] = useState<string[]>([]);
   const inputRef = useRef<HTMLInputElement>(null);
+  /** The file tree's row, or its body, that had the keyboard on opening. */
+  const treeFocus = useRef<HTMLElement | null>(null);
 
   // The step open, if any: its entries replace the top level.
   const [stepId, setStepId] = useState<string | null>(null);
@@ -721,6 +723,8 @@ export function CommandPalette() {
 
   useEffect(() => {
     if (open) {
+      const active = document.activeElement as HTMLElement | null;
+      treeFocus.current = active?.closest(".file-tree-body") ? active : null;
       void sshHosts().then(setHosts);
       // A mirador.json that does not parse lists none here; the computers
       // pane says why.
@@ -751,7 +755,16 @@ export function CommandPalette() {
       setChoice(null);
       setListed(new Map());
       setSetting(null);
-      // Hand focus back to the focused terminal.
+      // Hand focus back to the file tree that had it, while its pane is
+      // still the focused one and nothing has taken it since.
+      const tree = treeFocus.current;
+      treeFocus.current = null;
+      if (tree?.isConnected && tree.closest(".pane.focused")) {
+        const now = document.activeElement;
+        if (!now || now === document.body) tree.focus();
+        return;
+      }
+      // Else to the focused terminal.
       const textarea = document.querySelector<HTMLTextAreaElement>(
         ".pane.focused textarea",
       );
