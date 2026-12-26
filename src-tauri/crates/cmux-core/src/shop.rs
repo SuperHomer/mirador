@@ -13,11 +13,12 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use cmux_protocol::{AgentRole, BrowsedShop, Shop, ShopInfo, ShopTeam};
+use cmux_protocol::{AgentRole, BrowsedShop, Shop, ShopInfo, ShopMember, ShopTeam};
 use serde::Deserialize;
 
+use crate::role_files::Kind;
 use crate::roles::is_name;
-use crate::team_bundle::MAX_TEXT;
+use crate::team_bundle::{Bundle, MAX_TEXT};
 
 /// The official shop, always listed first.
 pub const OFFICIAL_NAME: &str = "mirador-teams";
@@ -290,6 +291,130 @@ fn with_builtin_roles(teams: &mut [ShopTeam], builtins: &[AgentRole]) {
             member.model = role.model.clone();
         }
     }
+}
+
+/// One team of a fetched shop, read from its own folder and checked
+/// against the index: what an install shows and writes.
+#[derive(Debug, Clone)]
+pub struct ShopTeamFiles {
+    pub bundle: Bundle,
+    pub meta: TeamMeta,
+    /// The index's entry, which the folder was found to agree with.
+    pub entry: ShopTeam,
+}
+
+/// The team `team` of the shop fetched into `dir`: listed in its index,
+/// with a folder holding every mandatory file, a bundle of that team, and
+/// an index entry that says exactly what the folder does. The folder's
+/// files are what is installed, never the index's description of them.
+pub fn team_in(dir: &Path, team: &str) -> Result<ShopTeamFiles, String> {
+    let shop = parse_shop(&read_capped(dir, "shop.json")?)?;
+    let teams = parse_index(&read_capped(dir, "index.json")?)?;
+    let Some(entry) = teams.iter().find(|t| t.name == team).cloned() else {
+        let names: Vec<&str> = teams.iter().map(|t| t.name.as_str()).collect();
+        return Err(format!("the shop has no team `{team}`: its index lists {}", names.join(", ")));
+    };
+    let folder = &entry.path;
+    if !std::fs::symlink_metadata(dir.join(folder)).is_ok_and(|m| m.is_dir()) {
+        return Err(format!("{folder}: the index lists team `{team}`, but the shop has no such folder"));
+    }
+    let bundle_file = format!("{folder}/{team}.mirador-team.json");
+    // README.md and flow.json are only read here: flow.json's parsing
+    // comes later.
+    for file in ["README.md", "flow.json"] {
+        read_capped(dir, &format!("{folder}/{file}"))?;
+    }
+    let bundle_text = read_capped(dir, &bundle_file)?;
+    let meta_text = read_capped(dir, &format!("{folder}/team.json"))?;
+    // Slice D: until skills install with their team, a team that needs
+    // any is refused rather than installed without them.
+    if dir.join(folder).join("skills").exists() {
+        return Err(format!("{folder}/skills: this Mirador does not install a team's skills yet"));
+    }
+    let bundle = crate::team_bundle::parse(&bundle_text).map_err(|e| format!("{bundle_file}: {e}"))?;
+    if bundle.team != entry.name {
+        return Err(format!("{bundle_file}: the bundle is team `{}`, not `{}`", bundle.team, entry.name));
+    }
+    let meta = parse_team_meta(&meta_text).map_err(|e| format!("{folder}/{e}"))?;
+    if !meta.required_skills.is_empty() {
+        return Err(format!("{folder}/team.json: it requires skills, and this Mirador does not install a team's skills yet"));
+    }
+    let derived = index_entry(&bundle, &meta, &shop.license)?;
+    let as_json = |t: &ShopTeam| serde_json::to_value(t).map_err(|e| e.to_string());
+    if let Some(field) = first_difference(&as_json(&derived)?, &as_json(&entry)?, String::new()) {
+        return Err(format!("index.json: team `{team}`'s `{field}` is not what its folder says: the index is out of date"));
+    }
+    Ok(ShopTeamFiles { bundle, meta, entry })
+}
+
+/// A team's entry in the index, as the format derives it from its
+/// folder: members from the team file, in its order and named as Mirador
+/// names them; a member on a role the bundle carries with that role's
+/// harness and model, one on a built-in with neither.
+pub fn index_entry(bundle: &Bundle, meta: &TeamMeta, shop_license: &str) -> Result<ShopTeam, String> {
+    let Some(team_file) = bundle.files.iter().find(|f| f.kind == Kind::Team && f.name == bundle.team) else {
+        return Err(format!("the bundle has no team file for `{}`", bundle.team));
+    };
+    let (team, _) = crate::teams::parse_team(&team_file.name, Path::new(""), team_file.from, &team_file.text)?;
+    let roles: Vec<AgentRole> = bundle
+        .files
+        .iter()
+        .filter(|f| f.kind == Kind::Role)
+        .map(|f| crate::roles::parse_role(&f.name, &f.text).map(|(r, _)| r).map_err(|e| format!("role `{}`: {e}", f.name)))
+        .collect::<Result<_, _>>()?;
+    let mut members = Vec::new();
+    for seat in crate::teams::seats(&team) {
+        let (harness, model) = match roles.iter().find(|r| r.name == seat.role) {
+            Some(role) => (Some(crate::agents::program_of(role.harness).to_string()), role.model.clone()),
+            None if bundle.builtins.iter().any(|b| b.kind == Kind::Role && b.name == seat.role) => (None, None),
+            None => return Err(format!("the team's member role `{}` is not in the bundle", seat.role)),
+        };
+        members.push(ShopMember { name: seat.name, role: seat.role, harness, model, lead: seat.lead });
+    }
+    let distinct = |of: fn(&ShopMember) -> Option<&String>| {
+        members.iter().filter_map(of).cloned().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>()
+    };
+    Ok(ShopTeam {
+        name: bundle.team.clone(),
+        description: meta.description.clone(),
+        version: meta.version.clone(),
+        license: meta.license.clone().unwrap_or_else(|| shop_license.to_string()),
+        path: format!("teams/{}", bundle.team),
+        harnesses: distinct(|m| m.harness.as_ref()),
+        models: distinct(|m| m.model.as_ref()),
+        members,
+    })
+}
+
+/// The first place, as `members[2].harness`, where `a` and `b` differ:
+/// fields in the order they are written, so the first one the index has.
+fn first_difference(a: &serde_json::Value, b: &serde_json::Value, at: String) -> Option<String> {
+    use serde_json::Value;
+    let field = |k: &str| if at.is_empty() { k.to_string() } else { format!("{at}.{k}") };
+    match (a, b) {
+        (Value::Object(x), Value::Object(y)) => x
+            .iter()
+            .find_map(|(k, v)| first_difference(v, y.get(k).unwrap_or(&Value::Null), field(k)))
+            .or_else(|| y.keys().find(|k| !x.contains_key(*k)).map(|k| field(k))),
+        (Value::Array(x), Value::Array(y)) => (0..x.len().max(y.len())).find_map(|i| match (x.get(i), y.get(i)) {
+            (Some(v), Some(w)) => first_difference(v, w, format!("{at}[{i}]")),
+            _ => Some(format!("{at}[{i}]")),
+        }),
+        _ => (a != b).then_some(at),
+    }
+}
+
+/// A file of the fetched shop at `dir`, refused unread when over the cap.
+fn read_capped(dir: &Path, file: &str) -> Result<String, String> {
+    let path = dir.join(file);
+    let meta = std::fs::symlink_metadata(&path).map_err(|_| format!("{file}: missing from the shop"))?;
+    if !meta.is_file() {
+        return Err(format!("{file}: not a file"));
+    }
+    if meta.len() > MAX_TEXT as u64 {
+        return Err(format!("{file}: larger than {} KB", MAX_TEXT / 1024));
+    }
+    std::fs::read_to_string(&path).map_err(|e| format!("{file}: {e}"))
 }
 
 /// Removes what fetching `url` left in the app's cache.
@@ -984,5 +1109,98 @@ Then give the planner the task.
         with_builtin_roles(&mut teams, &[builtin]);
         let got: Vec<_> = teams[0].members.iter().map(|m| (m.harness.as_deref(), m.model.as_deref())).collect();
         assert_eq!(got, [(Some("codex"), Some("gpt-6")), (Some("codex"), None), (None, None), (Some("claude"), Some("haiku"))]);
+    }
+
+    /// The official shop's files as published, in a directory as a fetch
+    /// leaves them, with `change` applied to `(path, text)` first.
+    fn official_dir(name: &str, change: impl Fn(&str, &str) -> Option<String>) -> PathBuf {
+        let dir = scratch(name);
+        for (file, text) in [
+            ("shop.json", SHOP),
+            ("index.json", INDEX),
+            ("teams/omakase-claude/README.md", TEAM_README),
+            ("teams/omakase-claude/flow.json", TEAM_FLOW),
+            ("teams/omakase-claude/team.json", TEAM_META),
+            ("teams/omakase-claude/omakase-claude.mirador-team.json", TEAM_BUNDLE),
+        ] {
+            if let Some(text) = change(file, text) {
+                std::fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
+                std::fs::write(dir.join(file), text).unwrap();
+            }
+        }
+        dir
+    }
+
+    fn as_published(_: &str, text: &str) -> Option<String> {
+        Some(text.into())
+    }
+
+    /// The official team passes, and the entry derived from its folder is
+    /// the published index's, to the byte.
+    #[test]
+    fn the_official_team_agrees_with_its_index() {
+        let dir = official_dir("team-in", as_published);
+        let files = team_in(&dir, "omakase-claude").unwrap();
+        assert_eq!(files.bundle.team, "omakase-claude");
+        assert_eq!(files.meta.version, "1.0.0");
+        let derived = index_entry(&files.bundle, &files.meta, "MIT").unwrap();
+        assert_eq!(derived, parse_index(INDEX).unwrap()[0]);
+        #[derive(serde::Serialize)]
+        struct Index<'a> {
+            #[serde(rename = "miradorShopIndex")]
+            version: u64,
+            teams: &'a [ShopTeam],
+        }
+        let written = serde_json::to_string_pretty(&Index { version: 1, teams: &[derived] }).unwrap() + "\n";
+        assert_eq!(written, INDEX);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An index that calls the reviewer a built-in, with no harness or
+    /// model, while the bundle ships its role file.
+    #[test]
+    fn an_index_that_lies_about_a_member_is_refused() {
+        let lie = "\"role\": \"omakase-claude-reviewer\",\n          \"harness\": \"claude\",\n          \"model\": \"claude-fable-5-2\",";
+        let dir = official_dir("team-lies", |file, text| {
+            Some(if file == "index.json" { text.replace(lie, "\"role\": \"omakase-claude-reviewer\",") } else { text.into() })
+        });
+        assert_eq!(
+            team_in(&dir, "omakase-claude").unwrap_err(),
+            "index.json: team `omakase-claude`'s `members[2].harness` is not what its folder says: the index is out of date"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Each way a team's folder can fail its index or the format.
+    #[test]
+    fn a_team_folder_short_of_the_format_is_refused() {
+        let check = |name: &str, change: &dyn Fn(&str, &str) -> Option<String>, extra: &dyn Fn(&Path), team: &str, says: &str| {
+            let dir = official_dir(name, change);
+            extra(&dir);
+            let err = team_in(&dir, team).unwrap_err();
+            assert!(err.contains(says), "{name}: {err}");
+            let _ = std::fs::remove_dir_all(&dir);
+        };
+        let none = |_: &Path| {};
+        let only_index = |file: &str, text: &str| (file == "shop.json" || file == "index.json").then(|| text.to_string());
+        check("unlisted", &as_published, &none, "squad", "the shop has no team `squad`: its index lists omakase-claude");
+        check("no-folder", &only_index, &none, "omakase-claude", "teams/omakase-claude: the index lists team `omakase-claude`, but the shop has no such folder");
+        let without = |gone: &'static str| move |file: &str, text: &str| (!file.ends_with(&format!("/{gone}"))).then(|| text.to_string());
+        for gone in ["README.md", "flow.json", "team.json", "omakase-claude.mirador-team.json"] {
+            check(gone, &without(gone), &none, "omakase-claude", &format!("teams/omakase-claude/{gone}: missing from the shop"));
+        }
+        let other_team = |file: &str, text: &str| {
+            Some(if file.ends_with(".mirador-team.json") { text.replacen("\"team\": \"omakase-claude\"", "\"team\": \"other\"", 1) } else { text.into() })
+        };
+        check("other-team", &other_team, &none, "omakase-claude", "the bundle is team `other`, not `omakase-claude`");
+        let skills = |dir: &Path| {
+            std::fs::create_dir_all(dir.join("teams/omakase-claude/skills/pdf")).unwrap();
+            std::fs::write(dir.join("teams/omakase-claude/skills/pdf/SKILL.md"), "# pdf").unwrap();
+        };
+        check("skills", &as_published, &skills, "omakase-claude", "does not install a team's skills yet");
+        let required = |file: &str, text: &str| {
+            Some(if file.ends_with("/team.json") { text.replacen('{', "{ \"requiredSkills\": [\"pdf\"],", 1) } else { text.into() })
+        };
+        check("required", &required, &none, "omakase-claude", "it requires skills");
     }
 }
