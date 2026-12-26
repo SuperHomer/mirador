@@ -13,7 +13,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use cmux_protocol::{ShopInfo, ShopTeam};
+use cmux_protocol::{AgentRole, BrowsedShop, Shop, ShopInfo, ShopTeam};
 use serde::Deserialize;
 
 use crate::roles::is_name;
@@ -252,6 +252,44 @@ fn cache_dir() -> PathBuf {
 fn cache_key(url: &str) -> String {
     let hash = url.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
     format!("{hash:016x}")
+}
+
+/// The teams of `shop`, a listed one, fetched now: its `shop.json` and
+/// `index.json` read, nothing else of it, and each member on a built-in
+/// role given this Mirador's harness and model for it.
+pub fn browse(shop: &Shop) -> Result<BrowsedShop, String> {
+    check_url(&shop.url)?;
+    browse_in(shop, &cache_dir())
+}
+
+fn browse_in(shop: &Shop, cache: &Path) -> Result<BrowsedShop, String> {
+    let fetched = fetch_into(&shop.url, cache, MAX_SHOP_BYTES)?;
+    let read = |file: &str| {
+        std::fs::read_to_string(fetched.dir.join(file)).map_err(|e| format!("{file}: {e}: not a team shop"))
+    };
+    parse_shop(&read("shop.json")?)?;
+    let mut teams = parse_index(&read("index.json")?)?;
+    let builtins: Vec<AgentRole> = crate::builtin::of("roles")
+        .filter_map(|(_, name, text)| crate::roles::parse_role(&name, text).ok().map(|(role, _)| role))
+        .collect();
+    with_builtin_roles(&mut teams, &builtins);
+    Ok(BrowsedShop { name: shop.name.clone(), url: shop.url.clone(), commit: Some(fetched.commit), teams, error: None })
+}
+
+/// An index has no harness or model for a member on a built-in role, so
+/// that it depends on the shop alone: the reader fills them from its own
+/// `builtins`. A member with a harness, or on a role that is not one of
+/// them, is left as the index has it.
+fn with_builtin_roles(teams: &mut [ShopTeam], builtins: &[AgentRole]) {
+    for member in teams.iter_mut().flat_map(|t| t.members.iter_mut()) {
+        if member.harness.is_some() {
+            continue;
+        }
+        if let Some(role) = builtins.iter().find(|r| r.name == member.role) {
+            member.harness = Some(crate::agents::program_of(role.harness).into());
+            member.model = role.model.clone();
+        }
+    }
 }
 
 /// Removes what fetching `url` left in the app's cache.
@@ -656,7 +694,9 @@ mod tests {
 
     fn commit(work: &Path, files: &[(&str, &str)]) {
         for (name, text) in files {
-            std::fs::write(work.join(name), text).unwrap();
+            let path = work.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
         }
         git(work, &["add", "-A"]);
         git(work, &["commit", "-q", "-m", "files"]);
@@ -779,5 +819,170 @@ mod tests {
         let words = git_words(&long);
         assert_eq!(words.lines().count(), 10);
         assert!(words.starts_with("line 21\n") && words.ends_with("line 30"), "{words}");
+    }
+
+    const TEAM_README: &str = r#"# omakase-claude
+
+A planner, a worker and a Claude Code reviewer, working the omakase way.
+
+## What it is for
+
+The planner owns the task. It splits it into small steps and hands them to
+the worker one at a time. After each step, the reviewer reads the diff and
+answers the planner with APPROVE or CHANGES. When every step is approved,
+the planner tells you what changed. Nobody pushes or merges: you do.
+
+```
+you      ──task──────────────▶ planner
+planner  ──step──────────────▶ worker     ┐
+worker   ──done──────────────▶ planner    │ until every step
+planner  ──review────────────▶ reviewer   │ is approved
+reviewer ──APPROVE / CHANGES─▶ planner    ┘
+planner  ──what changed──────▶ you
+```
+
+## How to use it
+
+```bash
+mira team import omakase-claude.mirador-team.json        # read the plan
+mira team import omakase-claude.mirador-team.json --yes  # install it
+mira team start omakase-claude                           # or from the palette
+```
+
+Then give the planner the task.
+
+## What it needs
+
+- Claude Code.
+- The planner and the worker are Mirador's built-in omakase roles, so they
+  run on the harness and model your Mirador ships for them.
+- The reviewer runs `claude-fable-5-2`. It is denied file edits, `git push`
+  and `gh pr merge`.
+"#;
+    const TEAM_FLOW: &str = r#"{
+  "miradorFlow": 1,
+  "actors": [{ "id": "person", "label": "The person" }],
+  "edges": [
+    { "id": "task", "from": "person", "to": "planner", "label": "task" },
+    { "id": "step", "from": "planner", "to": "worker", "label": "step" },
+    { "id": "done", "from": "worker", "to": "planner", "label": "done" },
+    { "id": "review", "from": "planner", "to": "reviewer", "label": "review" },
+    { "id": "verdict", "from": "reviewer", "to": "planner", "label": "APPROVE / CHANGES" },
+    { "id": "report", "from": "planner", "to": "person", "label": "what changed" }
+  ],
+  "phases": [
+    { "name": "plan", "edges": ["task"] },
+    { "name": "build", "edges": ["step", "done", "review", "verdict"], "loop": "until every step is approved" },
+    { "name": "report", "edges": ["report"] }
+  ],
+  "subagents": []
+}
+"#;
+    const TEAM_BUNDLE: &str = r#"{
+  "miradorTeamBundle": 1,
+  "team": "omakase-claude",
+  "files": [
+    {
+      "kind": "team",
+      "name": "omakase-claude",
+      "from": "global",
+      "text": "---\ndescription: A planner, a worker and a Claude Code reviewer, working the Rails doctrine's way\nway: omakase\nlayout: columns\nmembers:\n  - role: omakase-planner\n    name: planner\n    lead: true\n  - role: omakase-worker\n    name: worker\n  - role: omakase-claude-reviewer\n    name: reviewer\n---\nThe planner owns the task: it splits it into small steps and hands them to\nthe worker one at a time, waiting for each. When a step is done, the\nplanner asks the reviewer, who reads the diff and answers the planner with\nAPPROVE or CHANGES. The planner decides what happens next, and tells the\nperson when the task is done. Nobody pushes or merges: a person does.\n"
+    },
+    {
+      "kind": "role",
+      "name": "omakase-claude-reviewer",
+      "from": "global",
+      "text": "---\ndescription: Reviews each step's diff against the omakase way, never edits — on Claude Code\nmodel: claude-fable-5-2\ntools:\n  deny: [\"Edit\", \"Write\", \"NotebookEdit\", \"Bash(git push *)\", \"Bash(*git push*)\", \"Bash(*gh pr merge*)\"]\n---\nYou are the reviewer. You read changes; you never edit files. (`mira`\nbelow is the command your team section names, by its full path.)\n\nWhen you are asked to review a step:\n\n1. Read the uncommitted change (`git diff`, and `git status` for new files)\n   and enough of the code around it to judge it.\n2. Judge it against the task the planner gave and the team's way of\n   working: is it the simplest thing that works, in the codebase's own\n   conventions, with tests that pin its behavior? Look for bugs first,\n   then for needless code, abstraction or dependencies, then for names.\n3. Answer the planner — a message, since it is not watching your screen:\n   `mira agent send planner \"APPROVE step 2: <one line why>\"`, or\n   `mira agent send planner \"CHANGES step 2: 1. … 2. …\"` — each change\n   concrete, with the file and what to do instead. If the request names\n   a card, answer with `--card <id>` after `send planner`.\n\nBe short. Approve what is good enough; do not ask for polish that does not\nchange what the code does or how clearly it reads.\n"
+    }
+  ],
+  "builtins": [
+    {
+      "kind": "role",
+      "name": "omakase-planner"
+    },
+    {
+      "kind": "role",
+      "name": "omakase-worker"
+    },
+    {
+      "kind": "way",
+      "name": "omakase"
+    }
+  ]
+}
+"#;
+
+    /// The official shop as published, in a repository of its own.
+    fn official_shop(root: &Path) -> PathBuf {
+        let (_, origin) = shop_repo(
+            root,
+            &[
+                ("shop.json", SHOP),
+                ("index.json", INDEX),
+                ("teams/omakase-claude/README.md", TEAM_README),
+                ("teams/omakase-claude/flow.json", TEAM_FLOW),
+                ("teams/omakase-claude/team.json", TEAM_META),
+                ("teams/omakase-claude/omakase-claude.mirador-team.json", TEAM_BUNDLE),
+            ],
+        );
+        origin
+    }
+
+    /// The official shop browsed: its commit, its one team, and the
+    /// built-in planner and worker on this Mirador's own harness and model.
+    #[test]
+    fn browsing_a_shop_gives_its_teams_at_its_commit() {
+        let root = scratch("browse");
+        let origin = official_shop(&root);
+        let shop = Shop { name: "mirador-teams".into(), url: url(&origin) };
+        let browsed = browse_in(&shop, &root.join("cache")).unwrap();
+        assert_eq!((browsed.name.as_str(), browsed.error.as_deref()), ("mirador-teams", None));
+        assert_eq!(browsed.commit, Some(git(&origin, &["rev-parse", "HEAD"])));
+        assert_eq!(browsed.teams.len(), 1);
+        let planner = crate::builtin::of("roles").find(|(_, name, _)| name == "omakase-planner").unwrap();
+        let planner = crate::roles::parse_role("omakase-planner", planner.2).unwrap().0;
+        let members = &browsed.teams[0].members;
+        assert_eq!((members[0].harness.as_deref(), members[0].model.clone()), (Some("claude"), planner.model));
+        assert_eq!((members[2].harness.as_deref(), members[2].model.as_deref()), (Some("claude"), Some("claude-fable-5-2")));
+        assert_eq!(browsed.teams[0].models, ["claude-fable-5-2"], "nothing else recomputed");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_shop_without_a_readable_index_cannot_be_browsed() {
+        let root = scratch("browse-bad");
+        let (_, origin) = shop_repo(&root, &[("shop.json", SHOP)]);
+        let shop = Shop { name: "x".into(), url: url(&origin) };
+        assert!(browse_in(&shop, &root.join("cache")).unwrap_err().starts_with("index.json: "));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A built-in role gets this Mirador's harness and model; a role the
+    /// index gives a harness keeps the index's; any other stays empty.
+    #[test]
+    fn a_member_on_a_built_in_role_is_filled_from_this_mirador() {
+        let member = |role: &str, harness: Option<&str>, model: Option<&str>| cmux_protocol::ShopMember {
+            name: role.into(),
+            role: role.into(),
+            harness: harness.map(Into::into),
+            model: model.map(Into::into),
+            lead: false,
+        };
+        let mut teams = parse_index(INDEX).unwrap();
+        teams[0].members = vec![
+            member("builtin", None, None),
+            member("filed", Some("codex"), None),
+            member("unknown", None, None),
+            member("builtin", Some("claude"), Some("haiku")),
+        ];
+        let builtin = AgentRole {
+            name: "builtin".into(),
+            harness: cmux_protocol::Harness::Codex,
+            model: Some("gpt-6".into()),
+            ..serde_json::from_value(serde_json::json!({ "name": "builtin" })).unwrap()
+        };
+        with_builtin_roles(&mut teams, &[builtin]);
+        let got: Vec<_> = teams[0].members.iter().map(|m| (m.harness.as_deref(), m.model.as_deref())).collect();
+        assert_eq!(got, [(Some("codex"), Some("gpt-6")), (Some("codex"), None), (None, None), (Some("claude"), Some("haiku"))]);
     }
 }

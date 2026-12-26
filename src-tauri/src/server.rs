@@ -1048,6 +1048,32 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
             let (shop, teams) = cmux_core::config::settings::add_shop(&url)?;
             Ok(json!({ "shop": shop, "url": url.trim(), "teams": teams }))
         }
+        // Fetches, as ShopAdd does, on this connection's own thread.
+        Request::TeamBrowse { shop } => {
+            let shops = cmux_core::config::shops_in(&crate::settings::saved_config()?);
+            let browsed = match shop {
+                Some(name) => {
+                    let Some(shop) = shops.iter().find(|s| s.name == name.trim()) else {
+                        let names: Vec<&str> = shops.iter().map(|s| s.name.as_str()).collect();
+                        return Err(format!("there is no shop `{}`: the shops are {}", name.trim(), names.join(", ")));
+                    };
+                    vec![cmux_core::shop::browse(shop)?]
+                }
+                None => shops
+                    .iter()
+                    .map(|shop| {
+                        cmux_core::shop::browse(shop).unwrap_or_else(|error| cmux_protocol::BrowsedShop {
+                            name: shop.name.clone(),
+                            url: shop.url.clone(),
+                            commit: None,
+                            teams: Vec::new(),
+                            error: Some(error),
+                        })
+                    })
+                    .collect(),
+            };
+            Ok(json!({ "browsed": browsed }))
+        }
         Request::ShopRemove { name } => {
             cmux_core::config::settings::remove_shop(&name)?;
             Ok(Value::Null)

@@ -1264,6 +1264,14 @@ pub enum Request {
     ShopAdd { url: String },
     /// Removes the saved shop `name`; the official one cannot be.
     ShopRemove { name: String },
+    /// The teams of the shop `shop`, or of every shop in order, each
+    /// fetched: `browsed`, a [`BrowsedShop`] each. One that cannot be
+    /// fetched or read has its error in its entry; a shop named that
+    /// cannot is the request's error.
+    TeamBrowse {
+        #[serde(default)]
+        shop: Option<String>,
+    },
     /// Forward (or cancel) `localhost:<port>` → remote's `localhost:<port>`
     /// over a remote pane's ControlMaster.
     SshForward {
@@ -2343,6 +2351,21 @@ pub struct ShopTeam {
     pub members: Vec<ShopMember>,
     pub harnesses: Vec<String>,
     pub models: Vec<String>,
+}
+
+/// One shop as `team browse` gives it: its teams at the commit fetched,
+/// or why it could not be read (`error`, with no commit or teams).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowsedShop {
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub commit: Option<String>,
+    #[serde(default)]
+    pub teams: Vec<ShopTeam>,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 /// One member of a [`ShopTeam`]. A member on a built-in role has no

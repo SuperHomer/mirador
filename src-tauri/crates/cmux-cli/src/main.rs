@@ -529,6 +529,10 @@ enum TeamAction {
         #[arg(short, long)]
         output: Option<String>,
     },
+    /// The teams of a shop, or of every shop (`mira shop list`), each
+    /// fetched now: per team its version, license, description and
+    /// members.
+    Browse { shop: Option<String> },
     /// Install a team from a file `team export` wrote, into your config
     /// directory: first what it would write, and what each of its roles
     /// may use; with --yes, the files. Nothing already there is
@@ -1484,6 +1488,23 @@ fn run(cli: Cli) -> Result<(), String> {
                 };
                 println!("Wrote team `{team}` to {path}");
                 return Ok(());
+            }
+            TeamAction::Browse { shop } => {
+                let resp = send_request(Request::TeamBrowse { shop })?;
+                if cli.json || !resp.ok {
+                    return render(resp, cli.json, false, None);
+                }
+                let browsed: Vec<cmux_protocol::BrowsedShop> =
+                    serde_json::from_value(resp.data.unwrap_or_default()["browsed"].clone())
+                        .map_err(|e| format!("bad response: {e}"))?;
+                for line in browse_lines(&browsed) {
+                    println!("{line}");
+                }
+                let failed: Vec<&str> = browsed.iter().filter(|b| b.error.is_some()).map(|b| b.name.as_str()).collect();
+                return match failed.is_empty() {
+                    true => Ok(()),
+                    false => Err(format!("could not browse {}", failed.join(", "))),
+                };
             }
             TeamAction::Import { file, repo, rename, yes } => {
                 let bundle = std::fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?;
@@ -2461,6 +2482,41 @@ fn defined_teams(json: bool) -> Result<(), String> {
         println!("{line}");
     }
     Ok(())
+}
+
+/// `team browse`: per shop a header (name, URL, short commit) or its
+/// error, then per team its name, version and license, its description,
+/// and a member a line with the lead marked.
+fn browse_lines(browsed: &[cmux_protocol::BrowsedShop]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (i, shop) in browsed.iter().enumerate() {
+        if i > 0 {
+            out.push(String::new());
+        }
+        let commit = shop.commit.as_deref().map(|c| format!(" @ {}", &c[..c.len().min(7)])).unwrap_or_default();
+        out.push(format!("{}  {}{commit}", shop.name, shop.url));
+        if let Some(error) = &shop.error {
+            out.extend(error.lines().map(|l| format!("  error: {l}")));
+            continue;
+        }
+        if shop.teams.is_empty() {
+            out.push("  (no teams)".into());
+        }
+        for team in &shop.teams {
+            out.push(format!("  {}  {}  {}", team.name, team.version, team.license));
+            out.push(format!("    {}", team.description));
+            for m in &team.members {
+                let runs = match (&m.harness, &m.model) {
+                    (Some(h), Some(model)) => format!("{h}/{model}"),
+                    (Some(h), None) => h.clone(),
+                    (None, _) => "?".into(),
+                };
+                let lead = if m.lead { "  (lead)" } else { "" };
+                out.push(format!("    {:<14}  {:<24}  {runs}{lead}", m.name, m.role));
+            }
+        }
+    }
+    out
 }
 
 /// What `team import` writes, a file per line with what it finds there;
@@ -4292,6 +4348,70 @@ mod tests {
         assert_eq!(name, "acme");
         assert!(matches!(parse(&["shop", "list"]), Command::Shop { action: ShopAction::List }));
         assert!(Cli::try_parse_from(["mira", "shop", "add"]).is_err());
+    }
+
+    /// A browsed shop's teams under its header, and a shop that failed
+    /// with its error, the others still shown.
+    #[test]
+    fn a_browse_shows_each_shops_teams_or_its_error() {
+        let member = |name: &str, role: &str, harness: Option<&str>, model: Option<&str>, lead| cmux_protocol::ShopMember {
+            name: name.into(),
+            role: role.into(),
+            harness: harness.map(Into::into),
+            model: model.map(Into::into),
+            lead,
+        };
+        let team = cmux_protocol::ShopTeam {
+            name: "omakase-claude".into(),
+            description: "A planner, a worker and a Claude Code reviewer, working the Rails doctrine's way".into(),
+            version: "1.0.0".into(),
+            license: "MIT".into(),
+            path: "teams/omakase-claude".into(),
+            members: vec![
+                member("planner", "omakase-planner", Some("claude"), Some("claude-opus-5-6"), true),
+                member("worker", "omakase-worker", Some("claude"), Some("claude-opus-5-6"), false),
+                member("reviewer", "omakase-claude-reviewer", Some("claude"), Some("claude-fable-5-2"), false),
+                member("odd", "gone", None, None, false),
+            ],
+            harnesses: vec!["claude".into()],
+            models: vec!["claude-fable-5-2".into()],
+        };
+        let browsed = [
+            cmux_protocol::BrowsedShop {
+                name: "mirador-teams".into(),
+                url: "https://github.com/SuperHomer/mirador-teams".into(),
+                commit: Some("02e6eae0123456789abcdef0123456789abcdef0".into()),
+                teams: vec![team],
+                error: None,
+            },
+            cmux_protocol::BrowsedShop {
+                name: "acme".into(),
+                url: "git@git.acme.example:teams.git".into(),
+                commit: None,
+                teams: Vec::new(),
+                error: Some("fatal: Could not read from remote repository.\nThe host refused ssh: …".into()),
+            },
+        ];
+        let lines = browse_lines(&browsed);
+        assert_eq!(
+            lines,
+            [
+                "mirador-teams  https://github.com/SuperHomer/mirador-teams @ 02e6eae",
+                "  omakase-claude  1.0.0  MIT",
+                "    A planner, a worker and a Claude Code reviewer, working the Rails doctrine's way",
+                "    planner         omakase-planner           claude/claude-opus-5-6  (lead)",
+                "    worker          omakase-worker            claude/claude-opus-5-6",
+                "    reviewer        omakase-claude-reviewer   claude/claude-fable-5-2",
+                "    odd             gone                      ?",
+                "",
+                "acme  git@git.acme.example:teams.git",
+                "  error: fatal: Could not read from remote repository.",
+                "  error: The host refused ssh: …",
+            ]
+        );
+        let Command::Team { action: TeamAction::Browse { shop } } = parse(&["team", "browse", "acme"]) else { panic!() };
+        assert_eq!(shop.as_deref(), Some("acme"));
+        assert!(matches!(parse(&["team", "browse"]), Command::Team { action: TeamAction::Browse { shop: None } }));
     }
 
     /// The list marks the official shop; an add says what was added.

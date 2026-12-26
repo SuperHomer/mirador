@@ -955,6 +955,7 @@ team's page and Import… beside Teams, through the system's file dialogs.
 mira shop list                                   # name and URL, the official one marked; --json for the data
 mira shop add git@git.example.com:platform/teams.git
 mira shop remove platform-teams
+mira team browse                                 # every shop's teams; or one: mira team browse mirador-teams
 ```
 
 A shop is a git repository of teams, on any host, laid out as the
@@ -967,6 +968,16 @@ that name, its description, maintainer, license, how many teams its index
 lists, and the URL. A shop whose `shop.json` or `index.json` does not
 parse is refused, and so is a name or URL already listed. To change a
 shop's URL, remove it and add it again.
+
+`team browse` fetches each shop again and prints, under its name, URL
+and commit, each team's name, version, license and description, and its
+members with their role, harness and model, the lead marked. A member on
+a role that ships with Mirador shows this Mirador's harness and model
+for it: the shop's index leaves them out. A shop that cannot be fetched
+or read shows its error and the others still print; the exit code is
+then 1. Over the socket: `{"cmd":"team_browse","shop":null}` answers
+`browsed`, an entry per shop with `name`, `url`, `commit` and `teams`,
+or `error`.
 
 The fetch is plain `git`, so a private shop works through your own git
 credentials: a credential helper for HTTPS, ssh keys or an agent for SSH.
