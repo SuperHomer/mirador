@@ -492,16 +492,15 @@ pub fn add_shop(url: &str) -> Result<(ShopInfo, usize), String> {
     if let Some(s) = super::shops_in(&config).into_iter().find(|s| s.url == url) {
         return Err(format!("`{url}` is already the shop `{}`", s.name));
     }
-    let fetched = crate::shop::fetch(url)?;
-    let read = |file: &str| {
-        std::fs::read_to_string(fetched.dir.join(file)).map_err(|e| format!("{file}: {e}: not a team shop"))
-    };
-    let added = (|| {
+    let added = crate::shop::fetched(url, |fetched| {
+        let read = |file: &str| {
+            std::fs::read_to_string(fetched.dir.join(file)).map_err(|e| format!("{file}: {e}: not a team shop"))
+        };
         let info = crate::shop::parse_shop(&read("shop.json")?)?;
         let teams = crate::shop::parse_index(&read("index.json")?)?.len();
         add_shop_in(&config_path(), &info.name, url)?;
         Ok((info, teams))
-    })();
+    });
     // A shop refused is not kept in the cache either.
     if added.is_err() {
         let _ = crate::shop::forget(url);

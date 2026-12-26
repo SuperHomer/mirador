@@ -1017,6 +1017,24 @@ pub enum Request {
         #[serde(default)]
         pane_id: Option<String>,
     },
+    /// [`TeamImport`] for the team `team` of a shop: `from` is a listed
+    /// shop's name, or a git URL, which is not added to the list. The shop
+    /// is fetched and the team's folder checked first. Answers the import's
+    /// `plan` and `problem`, plus `team`, `shop` (its name when listed), `url`,
+    /// `commit`, `version` and `license`. With `yes`, the install's pin is
+    /// written beside the team file.
+    TeamInstall {
+        from: String,
+        team: String,
+        #[serde(default)]
+        repo: bool,
+        #[serde(default)]
+        rename: Option<String>,
+        #[serde(default)]
+        yes: bool,
+        #[serde(default)]
+        pane_id: Option<String>,
+    },
     /// Saves one agent's conversation: `name` as `AgentSend` finds it,
     /// else `pane_id`'s, as `save_as` (what it goes by, by default).
     AgentSave {

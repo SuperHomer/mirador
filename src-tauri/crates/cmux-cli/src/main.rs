@@ -529,6 +529,25 @@ enum TeamAction {
         #[arg(short, long)]
         output: Option<String>,
     },
+    /// Install a team from a shop: SHOP/TEAM for a listed shop, or a git
+    /// URL and TEAM for one not added. First what it would write and what
+    /// each of its roles may use, as `team import` shows; with --yes, the
+    /// files, and a pin of the commit beside the team file.
+    Install {
+        from: String,
+        team: Option<String>,
+        /// Into this repository's .mirador instead, shared through git. A
+        /// repository's role cannot allow tools or pick a Codex profile.
+        #[arg(long)]
+        repo: bool,
+        /// Install every file as <PREFIX>-<name>, beside files of the
+        /// same names.
+        #[arg(long)]
+        rename: Option<String>,
+        /// Write the files.
+        #[arg(long)]
+        yes: bool,
+    },
     /// The teams of a shop, or of every shop (`mira shop list`), each
     /// fetched now: per team its version, license, description and
     /// members.
@@ -1512,26 +1531,19 @@ fn run(cli: Cli) -> Result<(), String> {
                 if cli.json || !resp.ok {
                     return render(resp, cli.json, false, None);
                 }
+                return finish_import(&resp.data.unwrap_or_default(), yes);
+            }
+            TeamAction::Install { from, team, repo, rename, yes } => {
+                let (from, team) = install_source(&from, team.as_deref())?;
+                let resp = send_request(Request::TeamInstall { from, team, repo, rename, yes, pane_id: own_pane() })?;
+                if cli.json || !resp.ok {
+                    return render(resp, cli.json, false, None);
+                }
                 let data = resp.data.unwrap_or_default();
-                let plan: cmux_protocol::TeamImportPlan =
-                    serde_json::from_value(data["plan"].clone()).map_err(|_| "the app sent no import plan")?;
-                for line in import_plan_lines(&plan) {
+                for line in install_lines(&data) {
                     println!("{line}");
                 }
-                if !yes {
-                    if plan.files.iter().any(|f| f.state == cmux_protocol::PlannedState::Conflict) {
-                        return Err("nothing was installed: a file above is already there with another text — \
-                                    import with --rename <prefix> to install the team beside it"
-                            .into());
-                    }
-                    return Err("nothing was installed: run it again with --yes to install it".into());
-                }
-                let written = plan.files.iter().filter(|f| f.state == cmux_protocol::PlannedState::New).count();
-                println!("\nInstalled team `{}`: {written} file(s) written.", plan.team);
-                return match data["problem"].as_str() {
-                    Some(problem) => Err(format!("team `{}` cannot start: {problem}", plan.team)),
-                    None => Ok(()),
-                };
+                return finish_import(&data, yes);
             }
         },
         Command::Task { action } => match action {
@@ -2482,6 +2494,60 @@ fn defined_teams(json: bool) -> Result<(), String> {
         println!("{line}");
     }
     Ok(())
+}
+
+/// The rest of `team import` and `team install` once the app answered:
+/// the plan, then why nothing was installed, or what was.
+fn finish_import(data: &serde_json::Value, yes: bool) -> Result<(), String> {
+    let plan: cmux_protocol::TeamImportPlan =
+        serde_json::from_value(data["plan"].clone()).map_err(|_| "the app sent no import plan")?;
+    for line in import_plan_lines(&plan) {
+        println!("{line}");
+    }
+    if !yes {
+        if plan.files.iter().any(|f| f.state == cmux_protocol::PlannedState::Conflict) {
+            return Err("nothing was installed: a file above is already there with another text — \
+                        import with --rename <prefix> to install the team beside it"
+                .into());
+        }
+        return Err("nothing was installed: run it again with --yes to install it".into());
+    }
+    let written = plan.files.iter().filter(|f| f.state == cmux_protocol::PlannedState::New).count();
+    println!("\nInstalled team `{}`: {written} file(s) written.", plan.team);
+    match data["problem"].as_str() {
+        Some(problem) => Err(format!("team `{}` cannot start: {problem}", plan.team)),
+        None => Ok(()),
+    }
+}
+
+/// `team install`'s two forms: `<shop>/<team>`, or a URL and a team.
+fn install_source(from: &str, team: Option<&str>) -> Result<(String, String), String> {
+    if let Some(team) = team {
+        return Ok((from.into(), team.into()));
+    }
+    match from.split_once('/') {
+        Some((shop, team)) if cmux_core::roles::is_name(shop) && cmux_core::roles::is_name(team) => Ok((shop.into(), team.into())),
+        _ => Err(format!("`{from}` is not <shop>/<team>: give a listed shop and a team, or a URL and a team")),
+    }
+}
+
+/// What `team install` says above the import plan: where the team comes
+/// from, at which commit, and what trusting it means.
+fn install_lines(data: &serde_json::Value) -> Vec<String> {
+    let text = |key: &str| data[key].as_str().unwrap_or_default().to_string();
+    let (team, url, commit) = (text("team"), text("url"), text("commit"));
+    let shop = data["shop"].as_str();
+    let short = &commit[..commit.len().min(7)];
+    let trust = match shop {
+        Some(cmux_core::shop::OFFICIAL_NAME) => "\"in the official shop\" means reviewed, not safe".to_string(),
+        Some(_) => "this one is from a shop you added".to_string(),
+        None => format!("this one is from {url}"),
+    };
+    vec![
+        format!("{team} {} from {} at {short}, {}", text("version"), shop.unwrap_or(&url), text("license")),
+        format!("A team is prompts and permissions: {trust}. Read the roles before --yes."),
+        String::new(),
+    ]
 }
 
 /// `team browse`: per shop a header (name, URL, short commit) or its
@@ -4348,6 +4414,52 @@ mod tests {
         assert_eq!(name, "acme");
         assert!(matches!(parse(&["shop", "list"]), Command::Shop { action: ShopAction::List }));
         assert!(Cli::try_parse_from(["mira", "shop", "add"]).is_err());
+    }
+
+    #[test]
+    fn a_team_installs_from_shop_slash_team_or_a_url_and_a_team() {
+        let Command::Team { action: TeamAction::Install { from, team, yes, .. } } =
+            parse(&["team", "install", "mirador-teams/omakase-claude", "--yes"])
+        else {
+            panic!()
+        };
+        assert_eq!((from.as_str(), team, yes), ("mirador-teams/omakase-claude", None, true));
+        assert_eq!(install_source(&from, None), Ok(("mirador-teams".into(), "omakase-claude".into())));
+        let url = "https://git.example.com/me/teams";
+        assert_eq!(install_source(url, Some("squad")), Ok((url.into(), "squad".into())));
+        assert!(install_source(url, None).unwrap_err().contains("is not <shop>/<team>"));
+        assert!(install_source("mirador-teams", None).is_err());
+    }
+
+    /// Where the team comes from and at which commit, then what trusting
+    /// it means, said for the official shop, a shop added, and a URL.
+    #[test]
+    fn an_install_says_where_from_and_what_trusting_it_means() {
+        let data = |shop: serde_json::Value| {
+            serde_json::json!({
+                "team": "omakase-claude", "shop": shop, "url": "https://github.com/SuperHomer/mirador-teams",
+                "commit": "02e6eae0123456789abcdef0123456789abcdef0", "version": "1.0.0", "license": "MIT",
+                "plan": { "team": "acme-omakase-claude" },
+            })
+        };
+        assert_eq!(
+            install_lines(&data(serde_json::json!("mirador-teams"))),
+            [
+                "omakase-claude 1.0.0 from mirador-teams at 02e6eae, MIT",
+                "A team is prompts and permissions: \"in the official shop\" means reviewed, not safe. Read the roles before --yes.",
+                "",
+            ]
+        );
+        assert_eq!(
+            install_lines(&data(serde_json::json!("acme")))[1],
+            "A team is prompts and permissions: this one is from a shop you added. Read the roles before --yes."
+        );
+        let lines = install_lines(&data(serde_json::Value::Null));
+        assert_eq!(lines[0], "omakase-claude 1.0.0 from https://github.com/SuperHomer/mirador-teams at 02e6eae, MIT");
+        assert_eq!(
+            lines[1],
+            "A team is prompts and permissions: this one is from https://github.com/SuperHomer/mirador-teams. Read the roles before --yes."
+        );
     }
 
     /// A browsed shop's teams under its header, and a shop that failed

@@ -686,6 +686,10 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
             let (plan, problem) = crate::teams::team_import(&state, &bundle, repo, rename.as_deref(), yes, pane_id)?;
             Ok(json!({ "plan": plan, "problem": problem }))
         }
+        // Fetches, as ShopAdd does, on this connection's own thread.
+        Request::TeamInstall { from, team, repo, rename, yes, pane_id } => {
+            crate::teams::team_install(&state, &from, &team, repo, rename.as_deref(), yes, pane_id)
+        }
         Request::TaskList { all, pane_id } => Ok(json!({ "cards": crate::tasks::list(&state, all, pane_id)? })),
         Request::Recap { hours } => Ok(json!({ "recap": crate::tasks::recap(&state, hours)? })),
         Request::Next { hours } => Ok(json!({ "next": crate::tasks::next(&state, hours)? })),

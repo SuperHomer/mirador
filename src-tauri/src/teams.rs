@@ -222,13 +222,64 @@ pub fn team_import(
     yes: bool,
     pane_id: Option<String>,
 ) -> Result<(cmux_protocol::TeamImportPlan, Option<String>), String> {
-    let bundle = cmux_core::team_bundle::parse(text)?;
+    import_bundle(state, &cmux_core::team_bundle::parse(text)?, repo, rename, yes, pane_id)
+}
+
+/// [`team_import`] of a bundle already parsed: a shop's team comes this way.
+pub fn import_bundle(
+    state: &AppState,
+    bundle: &cmux_core::team_bundle::Bundle,
+    repo: bool,
+    rename: Option<&str>,
+    yes: bool,
+    pane_id: Option<String>,
+) -> Result<(cmux_protocol::TeamImportPlan, Option<String>), String> {
     let places = places_of(state, pane_id.as_deref());
     let target = if repo { RoleSource::Repo } else { RoleSource::Global };
     if !yes {
-        return Ok((cmux_core::team_bundle::plan(&bundle, &places, target, rename)?, None));
+        return Ok((cmux_core::team_bundle::plan(bundle, &places, target, rename)?, None));
     }
-    install_team(state, &bundle, &places, cwd_of(state, pane_id.as_deref()).as_deref(), target, rename)
+    install_team(state, bundle, &places, cwd_of(state, pane_id.as_deref()).as_deref(), target, rename)
+}
+
+/// `team install`: the team `team` of the shop `from` (a listed shop's
+/// name, or a URL), fetched and checked, then imported as [`team_import`]
+/// imports. With `yes`, once installed, its pin is written beside it.
+/// Answers the import, the shop's name if listed, its URL, the commit and
+/// the team's version and license.
+pub fn team_install(
+    state: &AppState,
+    from: &str,
+    team: &str,
+    repo: bool,
+    rename: Option<&str>,
+    yes: bool,
+    pane_id: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let (shop, url) = cmux_core::shop::source(&cmux_core::config::shops_in(&crate::settings::saved_config()?), from)?;
+    // The folder is read while the cache is held, so the pin's commit is
+    // the one these files came from.
+    let (commit, files) = cmux_core::shop::fetched(&url, |f| Ok((f.commit.clone(), cmux_core::shop::team_in(&f.dir, team)?)))?;
+    let (plan, problem) = import_bundle(state, &files.bundle, repo, rename, yes, pane_id)?;
+    if yes {
+        let pin = cmux_core::shop::Pin {
+            url: url.clone(),
+            commit: commit.clone(),
+            path: files.entry.path.clone(),
+            version: files.meta.version.clone(),
+        };
+        cmux_core::shop::write_pin(&plan, &pin)?;
+    }
+    Ok(serde_json::json!({
+        "plan": plan,
+        "problem": problem,
+        "team": files.entry.name,
+        "shop": shop,
+        "url": url,
+        "commit": commit,
+        "version": files.meta.version,
+        "license": files.entry.license,
+    }))
 }
 
 /// Installs `bundle`, then checks the team as starting it from `cwd`

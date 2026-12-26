@@ -956,6 +956,8 @@ mira shop list                                   # name and URL, the official on
 mira shop add git@git.example.com:platform/teams.git
 mira shop remove platform-teams
 mira team browse                                 # every shop's teams; or one: mira team browse mirador-teams
+mira team install mirador-teams/omakase-claude   # the plan; --yes installs it
+mira team install https://git.example.com/me/teams squad   # from a shop not added
 ```
 
 A shop is a git repository of teams, on any host, laid out as the
@@ -978,6 +980,28 @@ or read shows its error and the others still print; the exit code is
 then 1. Over the socket: `{"cmd":"team_browse","shop":null}` answers
 `browsed`, an entry per shop with `name`, `url`, `commit` and `teams`,
 or `error`.
+
+`team install` fetches the shop, reads the team's own folder and checks
+that the index says what it does (the folder's files are what is
+installed, never the index's description of them), then goes on as
+`team import` does, with its `--repo`, `--rename`, `--yes` and `--json`.
+Above the plan it says where the team comes from and what trusting it
+means:
+
+```
+omakase-claude 1.0.0 from mirador-teams at 02e6eae, MIT
+A team is prompts and permissions: "in the official shop" means reviewed, not safe. Read the roles before --yes.
+```
+
+A team that ships skills, or names skills the user must already have, is
+refused for now: this Mirador does not install a team's skills yet. With
+`--yes`, once installed, a pin is written beside the team file,
+`<teams dir>/<team>.shop.json` (the installed name, after `--rename`):
+`{"url", "commit", "path", "version"}`, what a later update compares
+with. Over the socket:
+`{"cmd":"team_install","from":"mirador-teams","team":"omakase-claude","repo":false,"rename":null,"yes":false}`
+answers the import's `plan` and `problem`, and `team`, `shop` (null for
+a URL), `url`, `commit`, `version` and `license`.
 
 The fetch is plain `git`, so a private shop works through your own git
 credentials: a credential helper for HTTPS, ssh keys or an agent for SSH.

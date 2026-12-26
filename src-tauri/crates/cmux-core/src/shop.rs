@@ -13,8 +13,8 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use cmux_protocol::{AgentRole, BrowsedShop, Shop, ShopInfo, ShopMember, ShopTeam};
-use serde::Deserialize;
+use cmux_protocol::{AgentRole, BrowsedShop, CatalogKind, Shop, ShopInfo, ShopMember, ShopTeam, TeamImportPlan};
+use serde::{Deserialize, Serialize};
 
 use crate::role_files::Kind;
 use crate::roles::is_name;
@@ -238,10 +238,25 @@ pub struct Fetched {
 }
 
 /// Fetches the shop at `url` into the app's cache, replacing what an
-/// earlier fetch left there.
-pub fn fetch(url: &str) -> Result<Fetched, String> {
+/// earlier fetch left there, and answers what `read` makes of it. The
+/// cache is held until `read` is done, so what it reads is the commit
+/// fetched, not one another fetch of the same shop put there since.
+pub fn fetched<T>(url: &str, read: impl FnOnce(&Fetched) -> Result<T, String>) -> Result<T, String> {
     check_url(url)?;
-    fetch_into(url, &cache_dir(), MAX_SHOP_BYTES)
+    fetched_in(url, &cache_dir(), MAX_SHOP_BYTES, read)
+}
+
+/// One fetch or removal at a time: two of one shop would race on
+/// `<key>.tmp` and `<key>`. They are rare, so one at a time is fine.
+static CACHE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn held_cache() -> std::sync::MutexGuard<'static, ()> {
+    CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn fetched_in<T>(url: &str, cache: &Path, max_bytes: u64, read: impl FnOnce(&Fetched) -> Result<T, String>) -> Result<T, String> {
+    let _held = held_cache();
+    read(&fetch_into(url, cache, max_bytes)?)
 }
 
 fn cache_dir() -> PathBuf {
@@ -264,17 +279,15 @@ pub fn browse(shop: &Shop) -> Result<BrowsedShop, String> {
 }
 
 fn browse_in(shop: &Shop, cache: &Path) -> Result<BrowsedShop, String> {
-    let fetched = fetch_into(&shop.url, cache, MAX_SHOP_BYTES)?;
-    let read = |file: &str| {
-        std::fs::read_to_string(fetched.dir.join(file)).map_err(|e| format!("{file}: {e}: not a team shop"))
-    };
-    parse_shop(&read("shop.json")?)?;
-    let mut teams = parse_index(&read("index.json")?)?;
+    let (commit, mut teams) = fetched_in(&shop.url, cache, MAX_SHOP_BYTES, |fetched| {
+        parse_shop(&read_capped(&fetched.dir, "shop.json")?)?;
+        Ok((fetched.commit.clone(), parse_index(&read_capped(&fetched.dir, "index.json")?)?))
+    })?;
     let builtins: Vec<AgentRole> = crate::builtin::of("roles")
         .filter_map(|(_, name, text)| crate::roles::parse_role(&name, text).ok().map(|(role, _)| role))
         .collect();
     with_builtin_roles(&mut teams, &builtins);
-    Ok(BrowsedShop { name: shop.name.clone(), url: shop.url.clone(), commit: Some(fetched.commit), teams, error: None })
+    Ok(BrowsedShop { name: shop.name.clone(), url: shop.url.clone(), commit: Some(commit), teams, error: None })
 }
 
 /// An index has no harness or model for a member on a built-in role, so
@@ -417,23 +430,62 @@ fn read_capped(dir: &Path, file: &str) -> Result<String, String> {
     std::fs::read_to_string(&path).map_err(|e| format!("{file}: {e}"))
 }
 
+/// Where `team install` takes a team from: a listed shop by its name, or
+/// a remote by its URL, which is not added to the list. Answers the
+/// shop's name when it is listed, and the URL.
+pub fn source(shops: &[Shop], from: &str) -> Result<(Option<String>, String), String> {
+    let from = from.trim();
+    if let Some(shop) = shops.iter().find(|s| s.name == from || s.url == from) {
+        return Ok((Some(shop.name.clone()), shop.url.clone()));
+    }
+    if is_name(from) {
+        let names: Vec<&str> = shops.iter().map(|s| s.name.as_str()).collect();
+        return Err(format!("there is no shop `{from}`: the shops are {}", names.join(", ")));
+    }
+    check_url(from)?;
+    Ok((None, from.to_string()))
+}
+
+/// What a team installed from a shop was installed from: the shop's URL,
+/// the commit fetched, the team's folder there and its version. An
+/// update compares a later fetch with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pin {
+    pub url: String,
+    pub commit: String,
+    pub path: String,
+    pub version: String,
+}
+
+/// Writes `pin` beside the team file `plan` installed, as
+/// `<team>.shop.json`, the team named as installed. The catalog reads
+/// only `*.md` in a teams directory (`roles::catalog`), so no loader sees
+/// it as a team.
+pub fn write_pin(plan: &TeamImportPlan, pin: &Pin) -> Result<PathBuf, String> {
+    let Some(team_file) = plan.files.iter().find(|f| f.kind == CatalogKind::Team) else {
+        return Err(format!("the install of `{}` wrote no team file", plan.team));
+    };
+    let path = Path::new(&team_file.path).with_file_name(format!("{}.shop.json", plan.team));
+    let text = serde_json::to_string_pretty(pin).map_err(|e| e.to_string())? + "\n";
+    std::fs::write(&path, text).map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    Ok(path)
+}
+
 /// Removes what fetching `url` left in the app's cache.
 pub fn forget(url: &str) -> Result<(), String> {
     forget_in(url, &cache_dir())
 }
 
 fn forget_in(url: &str, cache: &Path) -> Result<(), String> {
+    let _held = held_cache();
     remove(&cache.join(cache_key(url)))
 }
 
-/// A fresh shallow clone into `<key>.tmp`, which then replaces `<key>`:
+/// A fresh shallow clone into `<key>.tmp`, which then replaces `<key>`,
+/// with the cache held by the caller ([`fetched_in`]):
 /// nothing of an earlier fetch survives into the next, and a failed one
 /// leaves the earlier in place.
 fn fetch_into(url: &str, cache: &Path, max_bytes: u64) -> Result<Fetched, String> {
-    // Two fetches of one shop would race on `<key>.tmp`. Fetches are
-    // rare, so one at a time is fine.
-    static FETCHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one_at_a_time = FETCHING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     std::fs::create_dir_all(cache).map_err(|e| format!("could not create {}: {e}", cache.display()))?;
     let key = cache_key(url);
     let dir = cache.join(&key);
@@ -891,6 +943,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// What is read is read with the cache held: the directory and the
+    /// commit of this fetch.
+    #[test]
+    fn the_read_sees_the_fetch_it_follows() {
+        let root = scratch("fetched");
+        let (_, origin) = shop_repo(&root, &[("shop.json", "{}")]);
+        let cache = root.join("cache");
+        let (dir, commit, text) = fetched_in(&url(&origin), &cache, MAX_SHOP_BYTES, |f| {
+            Ok((f.dir.clone(), f.commit.clone(), std::fs::read_to_string(f.dir.join("shop.json")).unwrap()))
+        })
+        .unwrap();
+        assert_eq!((dir, commit, text.as_str()), (cache.join(cache_key(&url(&origin))), git(&origin, &["rev-parse", "HEAD"]), "{}"));
+        let err = fetched_in(&url(&origin), &cache, MAX_SHOP_BYTES, |_| Err::<(), _>("refused".into())).unwrap_err();
+        assert_eq!(err, "refused", "the read's error is the answer");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn a_refused_login_says_how_to_set_one_up() {
         let https = "fatal: could not read Username for 'https://git.example.com': terminal prompts disabled";
@@ -1202,5 +1271,64 @@ Then give the planner the task.
             Some(if file.ends_with("/team.json") { text.replacen('{', "{ \"requiredSkills\": [\"pdf\"],", 1) } else { text.into() })
         };
         check("required", &required, &none, "omakase-claude", "it requires skills");
+    }
+
+    #[test]
+    fn a_team_comes_from_a_listed_shop_or_a_url() {
+        let shops = [Shop { name: "acme".into(), url: "git@git.acme.example:teams.git".into() }];
+        assert_eq!(source(&shops, " acme "), Ok((Some("acme".into()), "git@git.acme.example:teams.git".into())));
+        assert_eq!(source(&shops, "git@git.acme.example:teams.git").unwrap().0.as_deref(), Some("acme"), "a listed URL");
+        assert_eq!(source(&shops, "https://x.example/shop"), Ok((None, "https://x.example/shop".into())));
+        assert_eq!(source(&shops, "other").unwrap_err(), "there is no shop `other`: the shops are acme");
+        assert!(source(&shops, "/srv/shop.git").unwrap_err().contains("a local path is not a shop"));
+    }
+
+    #[test]
+    fn the_pin_is_written_beside_the_installed_team_file() {
+        let dir = scratch("pin");
+        let plan = TeamImportPlan {
+            team: "acme-squad".into(),
+            target: cmux_protocol::RoleSource::Global,
+            files: vec![cmux_protocol::PlannedFile {
+                kind: CatalogKind::Team,
+                name: "acme-squad".into(),
+                path: dir.join("teams").join("acme-squad.md").to_string_lossy().into_owned(),
+                state: cmux_protocol::PlannedState::New,
+            }],
+            builtins: Vec::new(),
+            grants: Vec::new(),
+            warnings: Vec::new(),
+        };
+        std::fs::create_dir_all(dir.join("teams")).unwrap();
+        let pin = Pin { url: "https://x.example/shop".into(), commit: "abc".into(), path: "teams/squad".into(), version: "1.2.0".into() };
+        let path = write_pin(&plan, &pin).unwrap();
+        assert_eq!(path, dir.join("teams").join("acme-squad.shop.json"));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{\n  \"url\": \"https://x.example/shop\",\n  \"commit\": \"abc\",\n  \"path\": \"teams/squad\",\n  \"version\": \"1.2.0\"\n}\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The whole way from a shop's remote to an installed team: fetched,
+    /// its folder checked, installed as `team import` installs, and the
+    /// pin naming the commit fetched.
+    #[test]
+    fn a_team_installs_from_a_shop_with_its_pin() {
+        let root = scratch("install");
+        let origin = official_shop(&root);
+        let fetched = fetch_into(&url(&origin), &root.join("cache"), MAX_SHOP_BYTES).unwrap();
+        let files = team_in(&fetched.dir, "omakase-claude").unwrap();
+        let places = crate::role_files::Places { repo: None, global: root.join("config") };
+        let plan = crate::team_bundle::install(&files.bundle, &places, cmux_protocol::RoleSource::Global, None).unwrap();
+        let pin = Pin { url: url(&origin), commit: fetched.commit.clone(), path: files.entry.path.clone(), version: files.meta.version.clone() };
+        let path = write_pin(&plan, &pin).unwrap();
+        assert_eq!(path, root.join("config").join("teams").join("omakase-claude.shop.json"));
+        let written: Pin = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written.commit, git(&origin, &["rev-parse", "HEAD"]));
+        assert_eq!((written.path.as_str(), written.version.as_str()), ("teams/omakase-claude", "1.0.0"));
+        assert!(root.join("config").join("teams").join("omakase-claude.md").exists());
+        assert!(root.join("config").join("roles").join("omakase-claude-reviewer.md").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
