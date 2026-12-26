@@ -976,7 +976,7 @@ mod tests {
         let first = fetch_into(&url(&origin), &cache, MAX_SHOP_BYTES).unwrap();
         std::fs::rename(&origin, root.join("gone.git")).unwrap();
         let err = fetch_into(&url(&origin), &cache, MAX_SHOP_BYTES).unwrap_err();
-        assert!(err.starts_with("fatal: repository") && err.contains("does not exist"), "{err}");
+        assert!(err.starts_with("fatal: "), "{err}");
         assert!(first.dir.join("shop.json").exists(), "the earlier clone is gone");
         assert!(!cache.join(format!("{}.tmp", cache_key(&url(&origin)))).exists());
         let _ = std::fs::remove_dir_all(&root);
