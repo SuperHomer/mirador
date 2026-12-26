@@ -19,6 +19,10 @@ use serde::Deserialize;
 use crate::roles::is_name;
 use crate::team_bundle::MAX_TEXT;
 
+/// The official shop, always listed first.
+pub const OFFICIAL_NAME: &str = "mirador-teams";
+pub const OFFICIAL_URL: &str = "https://github.com/SuperHomer/mirador-teams";
+
 /// The shop format this Mirador reads: `miradorShop`, `miradorShopIndex`.
 const VERSION: u64 = 1;
 
@@ -248,6 +252,15 @@ fn cache_dir() -> PathBuf {
 fn cache_key(url: &str) -> String {
     let hash = url.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
     format!("{hash:016x}")
+}
+
+/// Removes what fetching `url` left in the app's cache.
+pub fn forget(url: &str) -> Result<(), String> {
+    forget_in(url, &cache_dir())
+}
+
+fn forget_in(url: &str, cache: &Path) -> Result<(), String> {
+    remove(&cache.join(cache_key(url)))
 }
 
 /// A fresh shallow clone into `<key>.tmp`, which then replaces `<key>`:
@@ -678,6 +691,9 @@ mod tests {
         let fetched = fetch_into(&url(&origin), &cache, MAX_SHOP_BYTES).unwrap();
         assert_eq!(fetched.commit, git(&origin, &["rev-parse", "HEAD"]));
         assert!(fetched.dir.join("new.json").exists() && !fetched.dir.join("old.json").exists());
+        forget_in(&url(&origin), &cache).unwrap();
+        assert!(!fetched.dir.exists(), "forgotten");
+        forget_in(&url(&origin), &cache).unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 

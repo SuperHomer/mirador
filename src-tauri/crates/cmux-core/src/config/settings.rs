@@ -5,7 +5,7 @@
 use std::ffi::OsStr;
 use std::path::Path;
 
-use cmux_protocol::{ChoiceOption, SettingKind, SettingRow};
+use cmux_protocol::{ChoiceOption, SettingKind, SettingRow, Shop, ShopInfo};
 use serde_json::{json, Value};
 
 use super::zoom::{FONT_SIZE_MAX, FONT_SIZE_MIN, UI_SCALE_MAX, UI_SCALE_MIN};
@@ -142,6 +142,8 @@ pub fn settings() -> Vec<Setting> {
             "Named ways to start a Claude Code agent, each with its own model and system prompt."),
         setting("computers", "Agents", ReadOnly, "none",
             "Computers agents can work on over SSH: a name, an ssh host and the directory there. Added, changed and removed in the Computers pane or with mira computer."),
+        setting("shops", "Agents", ReadOnly, "none",
+            "Team shops to browse and install teams from, after the official one: a name and a git URL. Added and removed with mira shop."),
         setting("claudeAccounts", "Agents", ReadOnly, "none",
             "Claude Code accounts whose usage always shows, each a name and its config directory (what CLAUDE_CONFIG_DIR names): [{ \"name\": \"Work\", \"configDir\": \"~/.claude-work\" }]. An account an agent runs on shows without one."),
         setting("editorOpensIn", "Panes", choice(&["tab", "split"]), "tab", "Where the roles, ways and teams editor opens."),
@@ -478,6 +480,102 @@ pub(super) fn remove_computer_in(path: &Path, name: &str) -> Result<(), String> 
     write_object(path, obj)
 }
 
+/// Fetches the shop at `url` and adds it to mirador.json's `shops`,
+/// under the name its `shop.json` gives: answers that `shop.json` and how
+/// many teams its index lists. A shop whose index does not parse is
+/// refused here, not when someone browses it.
+pub fn add_shop(url: &str) -> Result<(ShopInfo, usize), String> {
+    let url = url.trim();
+    crate::shop::check_url(url)?;
+    // Before the network: a URL already listed needs no fetch to refuse.
+    let (config, _) = super::load();
+    if let Some(s) = super::shops_in(&config).into_iter().find(|s| s.url == url) {
+        return Err(format!("`{url}` is already the shop `{}`", s.name));
+    }
+    let fetched = crate::shop::fetch(url)?;
+    let read = |file: &str| {
+        std::fs::read_to_string(fetched.dir.join(file)).map_err(|e| format!("{file}: {e}: not a team shop"))
+    };
+    let added = (|| {
+        let info = crate::shop::parse_shop(&read("shop.json")?)?;
+        let teams = crate::shop::parse_index(&read("index.json")?)?.len();
+        add_shop_in(&config_path(), &info.name, url)?;
+        Ok((info, teams))
+    })();
+    // A shop refused is not kept in the cache either.
+    if added.is_err() {
+        let _ = crate::shop::forget(url);
+    }
+    added
+}
+
+/// Removes the shop `name` from mirador.json's `shops`, and its files
+/// from the app's cache.
+pub fn remove_shop(name: &str) -> Result<(), String> {
+    let removed = remove_shop_in(&config_path(), name)?;
+    crate::shop::forget(&removed.url)
+}
+
+/// Appends a shop to `shops` in the file at `path`, as
+/// [`add_computer_in`] adds a computer. No two listed shops share a name
+/// or a URL, the official one included.
+pub(super) fn add_shop_in(path: &Path, name: &str, url: &str) -> Result<Shop, String> {
+    let shop = Shop { name: name.trim().into(), url: url.trim().into() };
+    if !crate::roles::is_name(&shop.name) {
+        return Err(format!("`{}` can't name a shop: letters, digits, `-`, `_` and `.`, not starting with `-` or `.`", shop.name));
+    }
+    crate::shop::check_url(&shop.url)?;
+    let mut obj = read_object(path)?;
+    let mut list = shop_list(&obj)?;
+    let config: Config = serde_json::from_value(json!({ "shops": list })).map_err(|e| e.to_string())?;
+    for listed in super::shops_in(&config) {
+        if listed.name == shop.name {
+            return Err(format!("there is already a shop `{}`", shop.name));
+        }
+        if listed.url == shop.url {
+            return Err(format!("`{}` is already the shop `{}`", shop.url, listed.name));
+        }
+    }
+    list.push(serde_json::to_value(&shop).map_err(|e| e.to_string())?);
+    obj.insert("shops".into(), Value::Array(list));
+    write_object(path, obj)?;
+    Ok(shop)
+}
+
+/// Removes the shop `name` from the file at `path`: the entry
+/// `shops_in` lists as it. The official shop is not in the file and
+/// cannot be removed.
+pub(super) fn remove_shop_in(path: &Path, name: &str) -> Result<Shop, String> {
+    let name = name.trim();
+    if name == crate::shop::OFFICIAL_NAME {
+        return Err(format!("`{name}` is the official shop: it is always listed"));
+    }
+    let mut obj = read_object(path)?;
+    let mut list = shop_list(&obj)?;
+    let config: Config = serde_json::from_value(json!({ "shops": list })).map_err(|e| e.to_string())?;
+    let unknown = || format!("there is no shop `{name}`");
+    let listed = super::shops_in(&config).into_iter().find(|s| s.name == name).ok_or_else(unknown)?;
+    let trimmed = |s: &Shop| Shop { name: s.name.trim().into(), url: s.url.trim().into() };
+    let at = config.shops.iter().position(|s| trimmed(s) == listed).ok_or_else(unknown)?;
+    list.remove(at);
+    obj.insert("shops".into(), Value::Array(list));
+    write_object(path, obj)?;
+    Ok(listed)
+}
+
+/// `shops` in `obj`, to be edited, refused as [`computer_list`] refuses.
+fn shop_list(obj: &serde_json::Map<String, Value>) -> Result<Vec<Value>, String> {
+    let list = match obj.get("shops") {
+        None => Vec::new(),
+        Some(Value::Array(list)) => list.clone(),
+        Some(_) => return Err("shops in mirador.json is not a list".into()),
+    };
+    if serde_json::from_value::<Config>(json!({ "shops": list })).is_err() {
+        return Err("shops in mirador.json has an entry that is not a shop".into());
+    }
+    Ok(list)
+}
+
 /// A computer as it is saved: trimmed. The name goes on command lines and
 /// in palette entries, so it is a role's kind of name (`roles::is_name`).
 fn checked_computer(name: &str, host: &str, dir: &str) -> Result<Computer, String> {
@@ -690,6 +788,53 @@ mod tests {
         assert_eq!(read(&path)["computers"], json!([unusable, later]));
         let config: Config = serde_json::from_value(read(&path)).unwrap();
         assert_eq!(super::super::computers_in(&config)[0].host, "h2", "the later one is listed now");
+    }
+
+    #[test]
+    fn a_shop_is_added_and_removed_and_nothing_else_changes() {
+        let path = temp_config("shops");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"fontSize": 14, "someFutureKey": {"kept": true}}"#).unwrap();
+        let added = add_shop_in(&path, " acme ", "git@git.acme.example:teams/shop.git").unwrap();
+        assert_eq!(added, Shop { name: "acme".into(), url: "git@git.acme.example:teams/shop.git".into() });
+        add_shop_in(&path, "mine", "https://git.example.com/me/teams").unwrap();
+        let file = read(&path);
+        assert_eq!((&file["fontSize"], &file["someFutureKey"]), (&json!(14), &json!({ "kept": true })));
+        assert_eq!(
+            file["shops"],
+            json!([
+                { "name": "acme", "url": "git@git.acme.example:teams/shop.git" },
+                { "name": "mine", "url": "https://git.example.com/me/teams" }
+            ])
+        );
+        assert_eq!(remove_shop_in(&path, " acme ").unwrap().url, "git@git.acme.example:teams/shop.git");
+        assert_eq!(read(&path)["shops"], json!([{ "name": "mine", "url": "https://git.example.com/me/teams" }]));
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(remove_shop_in(&path, "acme").unwrap_err(), "there is no shop `acme`");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+
+    /// No two shops share a name or a URL, the official one included,
+    /// and it cannot be removed. A refusal writes nothing.
+    #[test]
+    fn a_shop_is_refused_when_listed_bad_or_official() {
+        let path = temp_config("shops-refused");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"shops": [{ "name": "acme", "url": "https://git.acme.example/shop" }]}"#).unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        for (name, url, says) in [
+            ("acme", "https://other.example/shop", "there is already a shop `acme`"),
+            ("other", "https://git.acme.example/shop", "is already the shop `acme`"),
+            ("mirador-teams", "https://fork.example/teams", "there is already a shop `mirador-teams`"),
+            ("copy", "https://github.com/SuperHomer/mirador-teams", "is already the shop `mirador-teams`"),
+            ("my shop", "https://x.example/shop", "can't name a shop"),
+            ("local", "/srv/shop.git", "a local path is not a shop"),
+        ] {
+            let err = add_shop_in(&path, name, url).unwrap_err();
+            assert!(err.contains(says), "{name} {url}: {err}");
+        }
+        assert_eq!(remove_shop_in(&path, "mirador-teams").unwrap_err(), "`mirador-teams` is the official shop: it is always listed");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
     }
 
     #[test]

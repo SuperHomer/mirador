@@ -1041,6 +1041,17 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
             #[cfg(not(windows))]
             Ok(json!({ "check": cmux_core::ssh::check_computer(&host, &dir, env!("CARGO_PKG_VERSION"))? }))
         }
+        Request::ShopList => Ok(json!({ "shops": cmux_core::config::shops_in(&crate::settings::saved_config()?) })),
+        // A fetch over the network: on this connection's own thread, and
+        // holding nothing of the app's, so no other request waits on it.
+        Request::ShopAdd { url } => {
+            let (shop, teams) = cmux_core::config::settings::add_shop(&url)?;
+            Ok(json!({ "shop": shop, "url": url.trim(), "teams": teams }))
+        }
+        Request::ShopRemove { name } => {
+            cmux_core::config::settings::remove_shop(&name)?;
+            Ok(Value::Null)
+        }
         Request::SshForward {
             pane_id,
             port,

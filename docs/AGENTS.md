@@ -949,6 +949,33 @@ the plan and the problem; the app reads no file it is pointed at, so a
 bundle goes as its text. The agent editor does the same with Export… on a
 team's page and Import… beside Teams, through the system's file dialogs.
 
+### Team shops
+
+```bash
+mira shop list                                   # name and URL, the official one marked; --json for the data
+mira shop add git@git.example.com:platform/teams.git
+mira shop remove platform-teams
+```
+
+A shop is a git repository of teams, on any host, laid out as the
+official shop's README says:
+[SuperHomer/mirador-teams](https://github.com/SuperHomer/mirador-teams),
+listed first and always. `shop add` takes an `https://`, `ssh://` or
+`user@host:path` remote, refuses any other form, fetches it, and saves it
+in mirador.json's `shops` under the name its `shop.json` gives, printing
+that name, its description, maintainer, license, how many teams its index
+lists, and the URL. A shop whose `shop.json` or `index.json` does not
+parse is refused, and so is a name or URL already listed. To change a
+shop's URL, remove it and add it again.
+
+The fetch is plain `git`, so a private shop works through your own git
+credentials: a credential helper for HTTPS, ssh keys or an agent for SSH.
+Mirador stores no token. It fetches where nobody would see a password
+prompt, so a host that asks for one is refused, with git's error and a
+hint saying which to set up. Over the socket: `{"cmd":"shop_list"}`,
+`{"cmd":"shop_add","url":"…"}` (answers `shop`, `url` and `teams`) and
+`{"cmd":"shop_remove","name":"…"}`.
+
 ### Handoffs
 
 ```bash

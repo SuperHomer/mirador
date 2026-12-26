@@ -296,6 +296,11 @@ enum Command {
         #[command(subcommand)]
         action: ComputerAction,
     },
+    /// Team shops: git repositories of teams, saved in mirador.json.
+    Shop {
+        #[command(subcommand)]
+        action: ShopAction,
+    },
     /// Send a notification (prints OSC 777; works from inside any pane,
     /// even over SSH). Use --socket to target the app directly instead.
     Notify {
@@ -842,6 +847,17 @@ enum SshAction {
         #[arg(long)]
         pane: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum ShopAction {
+    /// The shops, the official one first: name and URL, one per line.
+    List,
+    /// Fetch the shop at URL, a git remote (https://, ssh:// or
+    /// user@host:path), and save it under the name its shop.json gives.
+    Add { url: String },
+    /// Remove a saved shop. The official one is always listed.
+    Remove { name: String },
 }
 
 #[derive(Subcommand)]
@@ -1605,6 +1621,11 @@ fn run(cli: Cli) -> Result<(), String> {
                 cancel: true,
             },
         },
+        Command::Shop { action } => match action {
+            ShopAction::List => Request::ShopList,
+            ShopAction::Add { url } => Request::ShopAdd { url },
+            ShopAction::Remove { name } => Request::ShopRemove { name },
+        },
         Command::Computer { action } => match action {
             ComputerAction::List => Request::ComputerList,
             ComputerAction::Add { name, host, dir } => Request::ComputerAdd { name, host, dir },
@@ -1952,6 +1973,18 @@ fn render(resp: ResponseEnvelope, raw_json: bool, quiet: bool, empty_note: Optio
                 }
                 for h in hosts {
                     println!("{}", h.as_str().unwrap_or(""));
+                }
+            } else if let Some(shops) = map.get("shops") {
+                let shops: Vec<cmux_protocol::Shop> =
+                    serde_json::from_value(shops.clone()).map_err(|e| format!("bad response: {e}"))?;
+                for line in shop_lines(&shops) {
+                    println!("{line}");
+                }
+            } else if let (Some(shop), Some(url)) = (map.get("shop"), map.get("url").and_then(|v| v.as_str())) {
+                let shop: cmux_protocol::ShopInfo =
+                    serde_json::from_value(shop.clone()).map_err(|e| format!("bad response: {e}"))?;
+                for line in added_shop_lines(&shop, url, map["teams"].as_u64().unwrap_or(0)) {
+                    println!("{line}");
                 }
             } else if let Some(computers) = map.get("computers").or_else(|| map.get("computer")) {
                 // A list, or the one computer saved: a line each.
@@ -3027,6 +3060,28 @@ fn render_runs(data: &serde_json::Value) {
             run["paneId"].as_str().unwrap_or(""),
         );
     }
+}
+
+/// A shop a line: name and URL, the official one marked.
+fn shop_lines(shops: &[cmux_protocol::Shop]) -> Vec<String> {
+    shops
+        .iter()
+        .map(|s| match s.name == cmux_core::shop::OFFICIAL_NAME && s.url == cmux_core::shop::OFFICIAL_URL {
+            true => format!("{}\t{}\t(official)", s.name, s.url),
+            false => format!("{}\t{}", s.name, s.url),
+        })
+        .collect()
+}
+
+/// What `shop add` added, as its shop.json says.
+fn added_shop_lines(shop: &cmux_protocol::ShopInfo, url: &str, teams: u64) -> Vec<String> {
+    let by = shop.maintainer.as_deref().map(|m| format!(", by {m}")).unwrap_or_default();
+    let teams = if teams == 1 { "1 team".to_string() } else { format!("{teams} teams") };
+    vec![
+        format!("Added shop `{}`{by}: {}", shop.name, shop.description),
+        format!("  {teams}, license {}", shop.license),
+        format!("  {url}"),
+    ]
 }
 
 /// A computer's test as `mira computer test` shows it, a line each, as
@@ -4225,6 +4280,41 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(["mira"].iter().chain(refused)).is_err(), "{refused:?}");
         }
+    }
+
+    #[test]
+    fn shops_are_listed_added_and_removed() {
+        let Command::Shop { action: ShopAction::Add { url } } = parse(&["shop", "add", "git@git.acme.example:teams.git"]) else {
+            panic!()
+        };
+        assert_eq!(url, "git@git.acme.example:teams.git");
+        let Command::Shop { action: ShopAction::Remove { name } } = parse(&["shop", "remove", "acme"]) else { panic!() };
+        assert_eq!(name, "acme");
+        assert!(matches!(parse(&["shop", "list"]), Command::Shop { action: ShopAction::List }));
+        assert!(Cli::try_parse_from(["mira", "shop", "add"]).is_err());
+    }
+
+    /// The list marks the official shop; an add says what was added.
+    #[test]
+    fn a_shop_prints_its_name_and_url() {
+        let shop = |name: &str, url: &str| cmux_protocol::Shop { name: name.into(), url: url.into() };
+        let shops = [shop("mirador-teams", "https://github.com/SuperHomer/mirador-teams"), shop("acme", "git@acme.example:t.git")];
+        assert_eq!(
+            shop_lines(&shops),
+            ["mirador-teams\thttps://github.com/SuperHomer/mirador-teams\t(official)", "acme\tgit@acme.example:t.git"]
+        );
+        let info = cmux_protocol::ShopInfo {
+            name: "acme".into(),
+            description: "Acme's teams".into(),
+            maintainer: Some("Platform".into()),
+            license: "MIT".into(),
+        };
+        assert_eq!(
+            added_shop_lines(&info, "git@acme.example:t.git", 2),
+            ["Added shop `acme`, by Platform: Acme's teams", "  2 teams, license MIT", "  git@acme.example:t.git"]
+        );
+        let info = cmux_protocol::ShopInfo { maintainer: None, ..info };
+        assert_eq!(added_shop_lines(&info, "u", 1)[..2], ["Added shop `acme`: Acme's teams", "  1 team, license MIT"]);
     }
 
     /// A computer's test as `computer test` prints it: reached and its

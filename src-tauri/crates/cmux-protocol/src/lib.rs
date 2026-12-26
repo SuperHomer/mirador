@@ -1256,6 +1256,14 @@ pub enum Request {
         #[serde(default)]
         dir: Option<String>,
     },
+    /// The team shops, the official one first: `shops`.
+    ShopList,
+    /// Fetches the shop at `url`, a git remote, and saves it under the
+    /// name its `shop.json` gives. Answers what was added: `shop` (its
+    /// `shop.json`), `url` and `teams`, how many its index lists.
+    ShopAdd { url: String },
+    /// Removes the saved shop `name`; the official one cannot be.
+    ShopRemove { name: String },
     /// Forward (or cancel) `localhost:<port>` → remote's `localhost:<port>`
     /// over a remote pane's ControlMaster.
     SshForward {
@@ -2296,6 +2304,17 @@ pub struct RoleGrant {
     pub mcp: Option<Vec<String>>,
     pub plugins: Option<Vec<String>>,
     pub skills: Option<Vec<String>>,
+}
+
+/// A team shop in the shop list (`shops` in mirador.json): the name its
+/// `shop.json` gave it when it was added, and the git URL it is fetched
+/// from. Fields default, as `Computer`'s do, so a bad entry is dropped by
+/// `config::shops_in` rather than failing the file.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Shop {
+    pub name: String,
+    pub url: String,
 }
 
 /// A team shop, as its `shop.json` describes it.
