@@ -1108,7 +1108,8 @@ clicking an agent shows the tab's wall with that agent large (or, with
 `agentClick` set to `"pane"`, the agent's pane alone, filling its tab).
 Under the agents come the tab's tools, each with an icon for what it
 is and its title, and no status; clicking one shows it on the wall as
-an agent's row does (or, with `"pane"`, alone). Each tab's agents are
+an agent's row does (or, with `"pane"`, alone). Hovering an agent or a
+tool shows a × that closes its pane. Each tab's agents are
 its own: switch tabs and the tree moves with you,
 and every other tab shows a pip per agent with its status. The tab
 shortcuts (`mod+1…9`, next and previous tab) go over tabs only, by the
