@@ -238,7 +238,7 @@ fn the_built_in_omakase_team_starts_out_of_the_box() {
     assert_eq!(names, ["planner", "worker", "reviewer"]);
 
     let planner = sb.nth_start(&pane_of(&sb, "planner"), 1);
-    assert_eq!(cmux_e2e::flag(&planner, "--model").as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(cmux_e2e::flag(&planner, "--model").as_deref(), Some("claude-opus-5-6"));
     assert_eq!(planner.last().map(String::as_str), Some("add a health check"));
     let settings: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(cmux_e2e::flag(&planner, "--settings").expect("the planner's limits")).unwrap(),
@@ -249,7 +249,7 @@ fn the_built_in_omakase_team_starts_out_of_the_box() {
     assert!(prompt.contains("You are the planner") && prompt.contains("# The omakase way"), "{prompt}");
 
     let worker = sb.nth_start(&pane_of(&sb, "worker"), 1);
-    assert_eq!(cmux_e2e::flag(&worker, "--model").as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(cmux_e2e::flag(&worker, "--model").as_deref(), Some("claude-opus-5-6"));
     // The worker is not limited: its settings only allow the `mira` a
     // team talks with (#322).
     let settings: serde_json::Value = serde_json::from_str(
