@@ -492,7 +492,9 @@ fn fetch_into(url: &str, cache: &Path, max_bytes: u64) -> Result<Fetched, String
     let tmp = cache.join(format!("{key}.tmp"));
     remove(&tmp)?;
     let clone = crate::proc::command("git")
-        .args(["clone", "--depth", "1", "--no-tags", "--single-branch"])
+        // Quiet, so a refusal starts with git's error rather than its
+        // "Cloning into <the cache's path>"; errors still reach stderr.
+        .args(["clone", "--quiet", "--depth", "1", "--no-tags", "--single-branch"])
         .args(["-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=30"])
         // A link in a shop checks out as a small file holding its target,
         // so nothing in the cache points outside it.
@@ -926,6 +928,18 @@ mod tests {
         assert!(err.starts_with("fatal: repository") && err.contains("does not exist"), "{err}");
         assert!(first.dir.join("shop.json").exists(), "the earlier clone is gone");
         assert!(!cache.join(format!("{}.tmp", cache_key(&url(&origin)))).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A refusal is git's error alone, not its "Cloning into …", which a
+    /// `file://` remote prints before failing and which names the cache.
+    #[test]
+    fn a_refusal_starts_with_gits_error() {
+        let root = scratch("quiet");
+        let path = root.join("missing.git").to_string_lossy().replace('\\', "/");
+        let remote = format!("file://{}{path}", if path.starts_with('/') { "" } else { "/" });
+        let err = fetch_into(&remote, &root.join("cache"), MAX_SHOP_BYTES).unwrap_err();
+        assert!(err.starts_with("fatal: ") && !err.contains("Cloning into"), "{err}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
