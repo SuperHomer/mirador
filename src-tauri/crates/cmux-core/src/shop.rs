@@ -11,6 +11,7 @@
 //! here, by the format's rules; nothing from them is used unparsed.
 
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 use cmux_protocol::{ShopInfo, ShopTeam};
 use serde::Deserialize;
@@ -217,6 +218,168 @@ fn versioned(file: &str, key: &str, text: &str) -> Result<serde_json::Value, Str
         }
         Some(_) => Ok(value),
     }
+}
+
+/// The most a shop's files may weigh once fetched, history aside. It is
+/// checked after the download: git has no client-side limit on what a
+/// server sends, so this is not a limit on the transfer.
+pub const MAX_SHOP_BYTES: u64 = 20 * 1024 * 1024;
+
+/// A shop as fetched: its files in the app's cache, at a commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fetched {
+    pub dir: PathBuf,
+    pub commit: String,
+}
+
+/// Fetches the shop at `url` into the app's cache, replacing what an
+/// earlier fetch left there.
+pub fn fetch(url: &str) -> Result<Fetched, String> {
+    check_url(url)?;
+    fetch_into(url, &cache_dir(), MAX_SHOP_BYTES)
+}
+
+fn cache_dir() -> PathBuf {
+    crate::session::data_dir().join("shops")
+}
+
+/// A shop's directory in the cache, named for its URL. FNV-1a, since
+/// std's hasher may change between Rust releases and move every cache.
+fn cache_key(url: &str) -> String {
+    let hash = url.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    format!("{hash:016x}")
+}
+
+/// A fresh shallow clone into `<key>.tmp`, which then replaces `<key>`:
+/// nothing of an earlier fetch survives into the next, and a failed one
+/// leaves the earlier in place.
+fn fetch_into(url: &str, cache: &Path, max_bytes: u64) -> Result<Fetched, String> {
+    // Two fetches of one shop would race on `<key>.tmp`. Fetches are
+    // rare, so one at a time is fine.
+    static FETCHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one_at_a_time = FETCHING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    std::fs::create_dir_all(cache).map_err(|e| format!("could not create {}: {e}", cache.display()))?;
+    let key = cache_key(url);
+    let dir = cache.join(&key);
+    let tmp = cache.join(format!("{key}.tmp"));
+    remove(&tmp)?;
+    let clone = crate::proc::command("git")
+        .args(["clone", "--depth", "1", "--no-tags", "--single-branch"])
+        .args(["-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=30"])
+        // A link in a shop checks out as a small file holding its target,
+        // so nothing in the cache points outside it.
+        .args(["-c", "core.symlinks=false", "--"])
+        .arg(url)
+        .arg(&tmp)
+        // Never a password prompt: the fetch runs in the background and
+        // nobody is there to answer it. A refusal says how to set one up.
+        .env("GIT_TERMINAL_PROMPT", "0")
+        // An empty askpass is none, so git falls to the terminal prompt
+        // turned off above, rather than open a dialog. This is read from
+        // git's prompt.c, not checked against a host that asks.
+        .env("GIT_ASKPASS", "")
+        .env("GIT_SSH_COMMAND", ssh_command(env_ssh_command(), config_ssh_command()))
+        // A shop has no use for LFS, and a smudge would download files
+        // the size cap never sees.
+        .env("GIT_LFS_SKIP_SMUDGE", "1")
+        // git's English, which `login_hint` reads.
+        .env("LC_ALL", "C")
+        .output()
+        .map_err(|e| format!("could not run git: {e}"))?;
+    if !clone.status.success() {
+        remove(&tmp)?;
+        let stderr = String::from_utf8_lossy(&clone.stderr);
+        let words = git_words(&stderr);
+        return Err(match login_hint(&stderr) {
+            Some(hint) => format!("{words}\n{hint}"),
+            None => words,
+        });
+    }
+    let fetched = tree_bytes(&tmp, true)
+        .map_err(|e| format!("could not read the shop: {e}"))
+        .and_then(|bytes| match bytes > max_bytes {
+            true => Err(format!("the shop is larger than {} MB: refused", max_bytes / (1024 * 1024))),
+            false => head(&tmp),
+        });
+    let commit = match fetched {
+        Ok(commit) => commit,
+        Err(e) => {
+            remove(&tmp)?;
+            return Err(e);
+        }
+    };
+    remove(&dir)?;
+    std::fs::rename(&tmp, &dir).map_err(|e| format!("could not move the shop into {}: {e}", dir.display()))?;
+    Ok(Fetched { dir, commit })
+}
+
+fn env_ssh_command() -> Option<String> {
+    std::env::var("GIT_SSH_COMMAND").ok()
+}
+
+fn config_ssh_command() -> Option<String> {
+    let out = crate::proc::command("git").args(["config", "--get", "core.sshCommand"]).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// The person's own ssh, as git would pick it (`GIT_SSH_COMMAND`, then
+/// `core.sshCommand`), made never to prompt.
+fn ssh_command(env: Option<String>, config: Option<String>) -> String {
+    let ssh = [env, config].into_iter().flatten().find(|c| !c.trim().is_empty()).unwrap_or_else(|| "ssh".into());
+    format!("{ssh} -o BatchMode=yes -o ConnectTimeout=15")
+}
+
+/// git's stderr as shown to the person: no control character but the
+/// newline, so no escape sequence a server sent, and its last 10 lines.
+fn git_words(stderr: &str) -> String {
+    let clean: String = stderr.chars().filter(|&c| c == '\n' || !c.is_control()).collect();
+    let lines: Vec<&str> = clean.trim().lines().collect();
+    lines[lines.len().saturating_sub(10)..].join("\n")
+}
+
+fn head(repo: &Path) -> Result<String, String> {
+    let out = crate::proc::command("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(repo)
+        .output()
+        .map_err(|e| format!("could not run git: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// The bytes of the files under `dir`, the clone's `.git` aside. A link
+/// counts as itself, never what it points to.
+fn tree_bytes(dir: &Path, top: bool) -> std::io::Result<u64> {
+    let mut total = 0;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if top && entry.file_name() == ".git" {
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(entry.path())?;
+        total += if meta.is_dir() { tree_bytes(&entry.path(), false)? } else { meta.len() };
+    }
+    Ok(total)
+}
+
+fn remove(dir: &Path) -> Result<(), String> {
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("could not remove {}: {e}", dir.display())),
+        _ => Ok(()),
+    }
+}
+
+/// What to do when git's refusal means a host asked for a login.
+fn login_hint(stderr: &str) -> Option<&'static str> {
+    if stderr.contains("terminal prompts disabled") || stderr.contains("could not read Username") {
+        return Some("The host asked for a login: set up a git credential helper for it, then try again.");
+    }
+    if stderr.contains("Permission denied (publickey") || stderr.contains("Host key verification failed") {
+        return Some("The host refused ssh: add your key to it or to an ssh agent, and the host to known_hosts, then try again.");
+    }
+    None
 }
 
 #[cfg(test)]
@@ -446,5 +609,159 @@ mod tests {
         assert_eq!(parse_team_meta(&skills).unwrap_err(), "team.json: `../x` in `requiredSkills` is not a skill name");
         let skills = TEAM_META.replacen('{', "{ \"requiredSkills\": [\"pdf\"],", 1);
         assert_eq!(parse_team_meta(&skills).unwrap().required_skills, ["pdf"]);
+    }
+
+    /// A scratch directory of the test's own, empty.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("mira-shop-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = crate::proc::command("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// A work repository with `files` committed, and a bare one cloned
+    /// from it to fetch: what a shop's remote is.
+    fn shop_repo(root: &Path, files: &[(&str, &str)]) -> (PathBuf, PathBuf) {
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        git(&work, &["init", "-q", "-b", "main"]);
+        commit(&work, files);
+        git(root, &["clone", "-q", "--bare", "work", "origin.git"]);
+        (work, root.join("origin.git"))
+    }
+
+    fn commit(work: &Path, files: &[(&str, &str)]) {
+        for (name, text) in files {
+            std::fs::write(work.join(name), text).unwrap();
+        }
+        git(work, &["add", "-A"]);
+        git(work, &["commit", "-q", "-m", "files"]);
+    }
+
+    fn url(path: &Path) -> String {
+        path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn a_fetch_gives_the_remotes_commit_and_files() {
+        let root = scratch("fetch");
+        let (_, origin) = shop_repo(&root, &[("shop.json", "{}")]);
+        let fetched = fetch_into(&url(&origin), &root.join("cache"), MAX_SHOP_BYTES).unwrap();
+        assert_eq!(fetched.commit, git(&origin, &["rev-parse", "HEAD"]));
+        assert_eq!(fetched.dir, root.join("cache").join(cache_key(&url(&origin))));
+        assert_eq!(std::fs::read_to_string(fetched.dir.join("shop.json")).unwrap(), "{}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The next fetch is a fresh clone: the new commit, and nothing of
+    /// the old files left.
+    #[test]
+    fn a_second_fetch_replaces_the_first() {
+        let root = scratch("refetch");
+        let (work, origin) = shop_repo(&root, &[("old.json", "{}")]);
+        let cache = root.join("cache");
+        fetch_into(&url(&origin), &cache, MAX_SHOP_BYTES).unwrap();
+        std::fs::remove_file(work.join("old.json")).unwrap();
+        commit(&work, &[("new.json", "{}")]);
+        git(&work, &["push", "-q", &url(&origin), "main"]);
+        let fetched = fetch_into(&url(&origin), &cache, MAX_SHOP_BYTES).unwrap();
+        assert_eq!(fetched.commit, git(&origin, &["rev-parse", "HEAD"]));
+        assert!(fetched.dir.join("new.json").exists() && !fetched.dir.join("old.json").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// git's own words, and the earlier clone kept.
+    #[test]
+    fn a_failed_fetch_keeps_the_earlier_one() {
+        let root = scratch("failed");
+        let (_, origin) = shop_repo(&root, &[("shop.json", "{}")]);
+        let cache = root.join("cache");
+        let first = fetch_into(&url(&origin), &cache, MAX_SHOP_BYTES).unwrap();
+        std::fs::rename(&origin, root.join("gone.git")).unwrap();
+        let err = fetch_into(&url(&origin), &cache, MAX_SHOP_BYTES).unwrap_err();
+        assert!(err.starts_with("fatal: repository") && err.contains("does not exist"), "{err}");
+        assert!(first.dir.join("shop.json").exists(), "the earlier clone is gone");
+        assert!(!cache.join(format!("{}.tmp", cache_key(&url(&origin)))).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The cap counts the files, not git's history, and a refused shop
+    /// leaves nothing in the cache.
+    #[test]
+    fn a_shop_over_the_cap_is_refused() {
+        let root = scratch("cap");
+        let (_, origin) = shop_repo(&root, &[("big.json", &"x".repeat(2000))]);
+        let cache = root.join("cache");
+        let err = fetch_into(&url(&origin), &cache, 1000).unwrap_err();
+        assert!(err.contains("larger than"), "{err}");
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0, "a clone was left");
+        assert!(fetch_into(&url(&origin), &cache, 3000).is_ok(), "history counted against the cap");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_refused_login_says_how_to_set_one_up() {
+        let https = "fatal: could not read Username for 'https://git.example.com': terminal prompts disabled";
+        assert!(login_hint(https).unwrap().contains("credential helper"));
+        let key = "git@git.example.com: Permission denied (publickey).\nfatal: Could not read from remote repository.";
+        assert!(login_hint(key).unwrap().contains("ssh agent"));
+        assert!(login_hint("Host key verification failed.\nfatal: Could not read from remote repository.").unwrap().contains("known_hosts"));
+        assert_eq!(login_hint("fatal: repository 'https://github.com/x/y/' not found"), None);
+        assert_eq!(login_hint(""), None);
+    }
+
+    /// A cache directory keeps its name across Rust releases and runs:
+    /// FNV-1a's own test vector, and the official shop's URL.
+    #[test]
+    fn the_cache_key_is_stable() {
+        assert_eq!(cache_key("a"), "af63dc4c8601ec8c");
+        assert_eq!(cache_key("https://github.com/SuperHomer/mirador-teams"), "876a094e8713ff7d");
+    }
+
+    #[test]
+    fn the_persons_ssh_is_kept_and_made_never_to_prompt() {
+        let some = |s: &str| Some(s.to_string());
+        let tail = " -o BatchMode=yes -o ConnectTimeout=15";
+        assert_eq!(ssh_command(some("ssh -i ~/.ssh/work"), some("ssh -F cfg")), format!("ssh -i ~/.ssh/work{tail}"));
+        assert_eq!(ssh_command(None, some("ssh -F cfg")), format!("ssh -F cfg{tail}"));
+        assert_eq!(ssh_command(None, None), format!("ssh{tail}"));
+        assert_eq!(ssh_command(some(""), None), format!("ssh{tail}"));
+    }
+
+    /// A link checks out as a file holding its target, never a link out
+    /// of the cache.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_a_shop_is_a_plain_file() {
+        let root = scratch("link");
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", work.join("link")).unwrap();
+        let (_, origin) = shop_repo(&root, &[("shop.json", "{}")]);
+        let fetched = fetch_into(&url(&origin), &root.join("cache"), MAX_SHOP_BYTES).unwrap();
+        let link = fetched.dir.join("link");
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_file());
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "/etc/passwd");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gits_words_lose_escapes_and_keep_the_end() {
+        assert_eq!(git_words("fatal: \u{1b}[31mno\u{1b}[0m\r\n"), "fatal: [31mno[0m");
+        let long: String = (1..=30).map(|i| format!("line {i}\n")).collect();
+        let words = git_words(&long);
+        assert_eq!(words.lines().count(), 10);
+        assert!(words.starts_with("line 21\n") && words.ends_with("line 30"), "{words}");
     }
 }
