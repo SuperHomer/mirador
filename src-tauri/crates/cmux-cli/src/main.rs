@@ -3260,10 +3260,20 @@ fn shop_new(dir: &std::path::Path, new: &cmux_core::shop::NewShop) -> Result<(),
         println!("  {file}");
     }
     println!("Next:");
-    println!("  cd {} && git init -b main && git add -A && git commit -m \"Start the shop\"", dir.display());
+    println!("  cd {} && git init -b main && git add -A && git commit -m \"Start the shop\"", cd_word(dir));
     println!("  add a LICENSE file with the {} license's text", shop.license);
     println!("  push it to a git host, then: mira shop add <its URL>");
     Ok(())
+}
+
+/// `dir` as `cd` takes it in the person's shell: as it is when it is
+/// plain, quoted when it holds a space or anything else a shell reads.
+fn cd_word(dir: &std::path::Path) -> String {
+    let dir = dir.display().to_string();
+    match dir.chars().all(|c| c.is_alphanumeric() || "/._-+:@,".contains(c)) {
+        true => dir,
+        false => cmux_core::pty::shell::quote_arg(&dir),
+    }
 }
 
 /// Each problem on its own line, or one line saying the shop passes.
@@ -4518,6 +4528,10 @@ mod tests {
         assert_eq!(dir, std::path::PathBuf::from("acme-teams"));
         assert_eq!((name.as_deref(), description, license.as_deref(), maintainer), (Some("acme"), None, Some("Apache-2.0"), None));
         assert!(Cli::try_parse_from(["mira", "shop", "new"]).is_err(), "a shop needs its folder");
+        assert_eq!(cd_word(std::path::Path::new("/srv/acme-teams")), "/srv/acme-teams");
+        let spaced = std::path::Path::new("/srv/acme teams");
+        assert_eq!(cd_word(spaced), cmux_core::pty::shell::quote_arg("/srv/acme teams"));
+        assert_ne!(cd_word(spaced), "/srv/acme teams");
     }
 
     #[test]
