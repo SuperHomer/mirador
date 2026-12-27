@@ -897,6 +897,24 @@ enum ShopAction {
         #[arg(long, value_name = "REF")]
         base: Option<String>,
     },
+    /// Write a new shop with no team in DIR, which passes `shop check`:
+    /// shop.json, index.json, teams/, a README and a GitHub workflow
+    /// that checks each pull request. Needs no Mirador running.
+    New {
+        dir: std::path::PathBuf,
+        /// The shop's name; the folder's by default.
+        #[arg(long)]
+        name: Option<String>,
+        /// One line; "Teams for Mirador" by default.
+        #[arg(long)]
+        description: Option<String>,
+        /// An SPDX id covering its teams; MIT by default.
+        #[arg(long)]
+        license: Option<String>,
+        /// Who runs the shop.
+        #[arg(long)]
+        maintainer: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1675,6 +1693,15 @@ fn run(cli: Cli) -> Result<(), String> {
             ShopAction::Add { url } => Request::ShopAdd { url },
             ShopAction::Remove { name } => Request::ShopRemove { name },
             ShopAction::Check { dir, write, base } => return shop_check(&dir, write, base.as_deref()),
+            ShopAction::New { dir, name, description, license, maintainer } => {
+                let new = cmux_core::shop::NewShop {
+                    name: name.as_deref(),
+                    description: description.as_deref(),
+                    license: license.as_deref(),
+                    maintainer: maintainer.as_deref(),
+                };
+                return shop_new(&dir, &new);
+            }
         },
         Command::Computer { action } => match action {
             ComputerAction::List => Request::ComputerList,
@@ -3225,6 +3252,20 @@ fn shop_check(dir: &std::path::Path, write: bool, base: Option<&str>) -> Result<
     }
 }
 
+/// `mira shop new`: the files written, and what is left to do.
+fn shop_new(dir: &std::path::Path, new: &cmux_core::shop::NewShop) -> Result<(), String> {
+    let (shop, written) = cmux_core::shop::new_shop(dir, new)?;
+    println!("Wrote shop `{}` in {}:", shop.name, dir.display());
+    for file in written {
+        println!("  {file}");
+    }
+    println!("Next:");
+    println!("  cd {} && git init -b main && git add -A && git commit -m \"Start the shop\"", dir.display());
+    println!("  add a LICENSE file with the {} license's text", shop.license);
+    println!("  push it to a git host, then: mira shop add <its URL>");
+    Ok(())
+}
+
 /// Each problem on its own line, or one line saying the shop passes.
 fn shop_check_lines(check: &cmux_core::shop::ShopCheck, write: bool) -> Vec<String> {
     let mut lines = check.problems.clone();
@@ -4469,6 +4510,14 @@ mod tests {
             panic!()
         };
         assert_eq!((dir, write, base.as_deref()), (std::path::PathBuf::from("teams-repo"), true, Some("origin/main")));
+        let Command::Shop { action: ShopAction::New { dir, name, description, license, maintainer } } =
+            parse(&["shop", "new", "acme-teams", "--name", "acme", "--license", "Apache-2.0"])
+        else {
+            panic!()
+        };
+        assert_eq!(dir, std::path::PathBuf::from("acme-teams"));
+        assert_eq!((name.as_deref(), description, license.as_deref(), maintainer), (Some("acme"), None, Some("Apache-2.0"), None));
+        assert!(Cli::try_parse_from(["mira", "shop", "new"]).is_err(), "a shop needs its folder");
     }
 
     #[test]

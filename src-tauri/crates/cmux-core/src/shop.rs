@@ -590,8 +590,7 @@ pub fn check_shop(dir: &Path, write: bool, base: Option<&str>) -> ShopCheck {
     if check.name.is_none() || entries.len() != folders.len() {
         return check;
     }
-    let index = serde_json::json!({ "miradorShopIndex": VERSION, "teams": entries });
-    let index = serde_json::to_string_pretty(&index).expect("an index serializes") + "\n";
+    let index = index_text(&entries);
     check.index_stale = std::fs::read_to_string(dir.join("index.json")).ok().as_ref() != Some(&index);
     if write && check.index_stale && check.problems.is_empty() {
         match std::fs::write(dir.join("index.json"), &index) {
@@ -601,6 +600,79 @@ pub fn check_shop(dir: &Path, write: bool, base: Option<&str>) -> ShopCheck {
     }
     check.index = Some(index);
     check
+}
+
+/// index.json for `teams`, as the format writes it: what `shop check`
+/// compares to the byte.
+fn index_text(teams: &[ShopTeam]) -> String {
+    let index = serde_json::json!({ "miradorShopIndex": VERSION, "teams": teams });
+    serde_json::to_string_pretty(&index).expect("an index serializes") + "\n"
+}
+
+/// What `mira shop new` writes, beside shop.json and index.json.
+const TEMPLATE: &[(&str, &str)] = &[
+    ("teams/.gitkeep", ""),
+    (".gitignore", include_str!("shop_template/gitignore")),
+    ("README.md", include_str!("shop_template/README.md")),
+    (".github/workflows/check.yml", include_str!("shop_template/check.yml")),
+];
+
+/// What a new shop's shop.json says; `None` takes the default.
+#[derive(Debug, Clone, Default)]
+pub struct NewShop<'a> {
+    /// The folder's name by default.
+    pub name: Option<&'a str>,
+    pub description: Option<&'a str>,
+    /// MIT by default.
+    pub license: Option<&'a str>,
+    pub maintainer: Option<&'a str>,
+}
+
+/// Writes a new shop with no team into `dir`, which may not exist yet
+/// but holds nothing if it does: its shop.json and index.json, an empty
+/// teams/, a README, and a CI workflow that runs `mira shop check` on
+/// each push and pull request. Answers its shop.json and the files
+/// written. Nothing is written when anything is refused.
+pub fn new_shop(dir: &Path, new: &NewShop) -> Result<(ShopInfo, Vec<&'static str>), String> {
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
+        let empty = meta.is_dir() && std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_none());
+        if !empty {
+            return Err(format!("{} is already there and not an empty folder", dir.display()));
+        }
+    }
+    let folder = std::path::absolute(dir).ok().and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()));
+    let Some(name) = new.name.map(String::from).or(folder) else {
+        return Err("a shop needs a name: --name".into());
+    };
+    let mut shop = serde_json::json!({
+        "miradorShop": VERSION,
+        "name": name,
+        "description": new.description.unwrap_or("Teams for Mirador"),
+    });
+    if let Some(maintainer) = new.maintainer {
+        shop["maintainer"] = maintainer.into();
+    }
+    shop["license"] = new.license.unwrap_or("MIT").into();
+    let shop_text = serde_json::to_string_pretty(&shop).expect("a shop serializes") + "\n";
+    let info = parse_shop(&shop_text).map_err(|e| match is_name(&name) {
+        true => e,
+        false => format!("{e}: give it one with --name (letters, digits, `-`, `_` and `.`)"),
+    })?;
+    let readme = |text: &str| text.replace("{name}", &info.name).replace("{description}", &info.description);
+    let index = index_text(&[]);
+    let files = [("shop.json", shop_text), ("index.json", index)]
+        .into_iter()
+        .chain(TEMPLATE.iter().map(|&(file, text)| (file, if file == "README.md" { readme(text) } else { text.into() })));
+    let mut written = Vec::new();
+    for (file, text) in files {
+        let path = dir.join(file);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+        }
+        std::fs::write(&path, text).map_err(|e| format!("could not write {}: {e}", path.display()))?;
+        written.push(file);
+    }
+    Ok((info, written))
 }
 
 /// The commit `name` names in the git work tree at `dir`.
@@ -1820,6 +1892,52 @@ Then give the planner the task.
         assert!(problems.len() == 1 && problems[0].starts_with("--base: fatal: not a git repository"), "{problems:?}");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&plain);
+    }
+
+    /// A new shop passes the check as written, its index the one the
+    /// check derives.
+    #[test]
+    fn a_new_shop_passes_its_check() {
+        let root = scratch("new");
+        let dir = root.join("acme-teams");
+        let (info, written) = new_shop(&dir, &NewShop::default()).unwrap();
+        assert_eq!((info.name.as_str(), info.license.as_str(), info.maintainer), ("acme-teams", "MIT", None));
+        assert_eq!(written, ["shop.json", "index.json", "teams/.gitkeep", ".gitignore", "README.md", ".github/workflows/check.yml"]);
+        let check = check_shop(&dir, false, None);
+        assert_eq!((check.problems.clone(), check.index_stale, check.teams), (vec![], false, 0));
+        assert_eq!(check.index.unwrap(), std::fs::read_to_string(dir.join("index.json")).unwrap());
+        assert!(std::fs::read_to_string(dir.join("README.md")).unwrap().contains("mira team install acme-teams/<team>"));
+
+        let given = NewShop { name: Some("acme"), description: Some("Acme's teams"), license: Some("Apache-2.0"), maintainer: Some("Acme") };
+        new_shop(&root.join("given"), &given).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("given/shop.json")).unwrap(),
+            "{\n  \"miradorShop\": 1,\n  \"name\": \"acme\",\n  \"description\": \"Acme's teams\",\n  \"maintainer\": \"Acme\",\n  \"license\": \"Apache-2.0\"\n}\n"
+        );
+        std::fs::create_dir(root.join("empty")).unwrap();
+        assert!(new_shop(&root.join("empty"), &NewShop::default()).is_ok(), "an empty folder");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_new_shop_is_refused_before_anything_is_written() {
+        let root = scratch("new-refused");
+        let refused = |dir: &str, new: NewShop| {
+            let err = new_shop(&root.join(dir), &new).unwrap_err();
+            assert!(!root.join(dir).join("shop.json").exists(), "{dir}: written");
+            err
+        };
+        assert!(refused("my teams", NewShop::default()).contains("give it one with --name"), "a folder's name that is no shop name");
+        assert!(refused("ok", NewShop { name: Some("../x"), ..NewShop::default() }).contains("not a shop name"));
+        assert!(refused("ok", NewShop { license: Some(" "), ..NewShop::default() }).contains("no `license`"));
+        assert!(refused("ok", NewShop { description: Some("two\nlines"), ..NewShop::default() }).contains("control character"));
+        std::fs::create_dir_all(root.join("full")).unwrap();
+        std::fs::write(root.join("full/notes.md"), "mine").unwrap();
+        assert!(refused("full", NewShop::default()).contains("already there and not an empty folder"));
+        assert_eq!(std::fs::read_to_string(root.join("full/notes.md")).unwrap(), "mine");
+        std::fs::write(root.join("file"), "").unwrap();
+        assert!(new_shop(&root.join("file"), &NewShop::default()).is_err(), "a file");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The official shop passes, and the index its folders give is the
