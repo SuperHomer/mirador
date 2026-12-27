@@ -591,7 +591,10 @@ pub fn check_shop(dir: &Path, write: bool, base: Option<&str>) -> ShopCheck {
         return check;
     }
     let index = index_text(&entries);
-    check.index_stale = std::fs::read_to_string(dir.join("index.json")).ok().as_ref() != Some(&index);
+    // As committed, not as checked out: Git on Windows writes the file
+    // with CRLF (core.autocrlf), and --write's LF would be no change to it.
+    let on_disk = std::fs::read_to_string(dir.join("index.json")).ok().map(|text| text.replace("\r\n", "\n"));
+    check.index_stale = on_disk.as_ref() != Some(&index);
     if write && check.index_stale && check.problems.is_empty() {
         match std::fs::write(dir.join("index.json"), &index) {
             Ok(()) => check.index_stale = false,
@@ -2063,6 +2066,9 @@ Then give the planner the task.
         assert!(!check_shop(&dir, true, None).index_stale);
         assert_eq!(std::fs::read_to_string(dir.join("index.json")).unwrap(), INDEX);
         assert_eq!(check_shop(&dir, false, None), ShopCheck { name: Some("mirador-teams".into()), teams: 1, problems: vec![], index: Some(INDEX.into()), index_stale: false });
+        std::fs::write(dir.join("index.json"), INDEX.replace('\n', "\r\n")).unwrap();
+        assert_eq!(check_shop(&dir, false, None).problems, Vec::<String>::new());
+        assert!(!check_shop(&dir, false, None).index_stale, "an index checked out with CRLF");
         std::fs::remove_file(dir.join("index.json")).unwrap();
         assert!(check_shop(&dir, false, None).index_stale, "a missing index");
         let _ = std::fs::remove_dir_all(&dir);
