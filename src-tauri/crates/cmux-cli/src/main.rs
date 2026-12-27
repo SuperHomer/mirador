@@ -881,6 +881,18 @@ enum ShopAction {
     Add { url: String },
     /// Remove a saved shop. The official one is always listed.
     Remove { name: String },
+    /// Check a shop's working copy by the format, as its CI does: every
+    /// problem, one per line, and exit 1; or one line saying it is fine.
+    /// Needs no Mirador running.
+    Check {
+        /// The shop's folder.
+        #[arg(default_value = ".")]
+        dir: std::path::PathBuf,
+        /// Write index.json from the team folders, when it is the only
+        /// problem.
+        #[arg(long)]
+        write: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1658,6 +1670,7 @@ fn run(cli: Cli) -> Result<(), String> {
             ShopAction::List => Request::ShopList,
             ShopAction::Add { url } => Request::ShopAdd { url },
             ShopAction::Remove { name } => Request::ShopRemove { name },
+            ShopAction::Check { dir, write } => return shop_check(&dir, write),
         },
         Command::Computer { action } => match action {
             ComputerAction::List => Request::ComputerList,
@@ -3185,6 +3198,35 @@ fn render_runs(data: &serde_json::Value) {
 }
 
 /// A shop a line: name and URL, the official one marked.
+fn shop_check(dir: &std::path::Path, write: bool) -> Result<(), String> {
+    let check = cmux_core::shop::check_shop(dir, write);
+    let lines = shop_check_lines(&check, write);
+    for line in &lines {
+        println!("{line}");
+    }
+    match check.problems.is_empty() && !check.index_stale {
+        true => Ok(()),
+        false => Err(format!("the shop at {} does not pass", dir.display())),
+    }
+}
+
+/// Each problem on its own line, or one line saying the shop passes.
+fn shop_check_lines(check: &cmux_core::shop::ShopCheck, write: bool) -> Vec<String> {
+    let mut lines = check.problems.clone();
+    if check.index_stale {
+        lines.push(match write {
+            true => "index.json: not written while the shop has other problems".into(),
+            false => "index.json: not what the team folders give: run mira shop check --write".into(),
+        });
+    }
+    if lines.is_empty() {
+        let name = check.name.as_deref().unwrap_or("?");
+        let teams = if check.teams == 1 { "1 team".to_string() } else { format!("{} teams", check.teams) };
+        lines.push(format!("ok: shop `{name}`, {teams}"));
+    }
+    lines
+}
+
 fn shop_lines(shops: &[cmux_protocol::Shop]) -> Vec<String> {
     shops
         .iter()
@@ -4414,6 +4456,29 @@ mod tests {
         assert_eq!(name, "acme");
         assert!(matches!(parse(&["shop", "list"]), Command::Shop { action: ShopAction::List }));
         assert!(Cli::try_parse_from(["mira", "shop", "add"]).is_err());
+        let Command::Shop { action: ShopAction::Check { dir, write } } = parse(&["shop", "check"]) else { panic!() };
+        assert_eq!((dir, write), (std::path::PathBuf::from("."), false));
+        let Command::Shop { action: ShopAction::Check { dir, write } } = parse(&["shop", "check", "teams-repo", "--write"]) else {
+            panic!()
+        };
+        assert_eq!((dir, write), (std::path::PathBuf::from("teams-repo"), true));
+    }
+
+    #[test]
+    fn a_shop_check_prints_its_problems_or_one_ok_line() {
+        let check = |problems: &[&str], index_stale| cmux_core::shop::ShopCheck {
+            name: Some("acme".into()),
+            teams: 2,
+            problems: problems.iter().map(|p| p.to_string()).collect(),
+            index: None,
+            index_stale,
+        };
+        assert_eq!(shop_check_lines(&check(&[], false), false), ["ok: shop `acme`, 2 teams"]);
+        assert_eq!(
+            shop_check_lines(&check(&["teams/a/flow.json: missing from the shop"], true), false),
+            ["teams/a/flow.json: missing from the shop", "index.json: not what the team folders give: run mira shop check --write"]
+        );
+        assert_eq!(shop_check_lines(&check(&["x"], true), true)[1], "index.json: not written while the shop has other problems");
     }
 
     #[test]

@@ -14,10 +14,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use cmux_protocol::{AgentRole, BrowsedShop, CatalogKind, Shop, ShopInfo, ShopMember, ShopTeam, TeamImportPlan};
+use cmux_protocol::{AgentRole, BrowsedShop, CatalogKind, RoleSource, Shop, ShopInfo, ShopMember, ShopTeam, TeamImportPlan};
 use serde::{Deserialize, Serialize};
 
-use crate::role_files::Kind;
+use crate::role_files::{Kind, Places};
 use crate::roles::is_name;
 use crate::team_bundle::{Bundle, MAX_TEXT};
 
@@ -455,33 +455,193 @@ pub fn team_in(dir: &Path, team: &str) -> Result<ShopTeamFiles, String> {
     if !std::fs::symlink_metadata(dir.join(folder)).is_ok_and(|m| m.is_dir()) {
         return Err(format!("{folder}: the index lists team `{team}`, but the shop has no such folder"));
     }
-    let bundle_file = format!("{folder}/{team}.mirador-team.json");
-    // README.md is only read here, for the cap: it is shown as text.
-    read_capped(dir, &format!("{folder}/README.md"))?;
-    let flow_text = read_capped(dir, &format!("{folder}/flow.json"))?;
-    let bundle_text = read_capped(dir, &bundle_file)?;
-    let meta_text = read_capped(dir, &format!("{folder}/team.json"))?;
     // Slice D: until skills install with their team, a team that needs
     // any is refused rather than installed without them.
     if dir.join(folder).join("skills").exists() {
         return Err(format!("{folder}/skills: this Mirador does not install a team's skills yet"));
     }
-    let bundle = crate::team_bundle::parse(&bundle_text).map_err(|e| format!("{bundle_file}: {e}"))?;
-    if bundle.team != entry.name {
-        return Err(format!("{bundle_file}: the bundle is team `{}`, not `{}`", bundle.team, entry.name));
-    }
-    let meta = parse_team_meta(&meta_text).map_err(|e| format!("{folder}/{e}"))?;
+    let (bundle, meta, derived) = read_folder(dir, folder, team, &shop.license).map_err(|problems| problems.join("\n"))?;
     if !meta.required_skills.is_empty() {
         return Err(format!("{folder}/team.json: it requires skills, and this Mirador does not install a team's skills yet"));
     }
-    let derived = index_entry(&bundle, &meta, &shop.license)?;
     let as_json = |t: &ShopTeam| serde_json::to_value(t).map_err(|e| e.to_string());
     if let Some(field) = first_difference(&as_json(&derived)?, &as_json(&entry)?, String::new()) {
         return Err(format!("index.json: team `{team}`'s `{field}` is not what its folder says: the index is out of date"));
     }
-    let members: Vec<String> = derived.members.iter().map(|m| m.name.clone()).collect();
-    parse_flow(&flow_text, &members).map_err(|e| format!("{folder}/{e}"))?;
     Ok(ShopTeamFiles { bundle, meta, entry })
+}
+
+/// The team folder `folder` (`teams/<team>`) of the shop at `dir`, read
+/// as both an install and `mira shop check` read it: every mandatory
+/// file there and under the cap, a bundle of team `team`, its team.json,
+/// its index entry as derived, and its flow.json against the members.
+/// Every problem found, when there is one; a check that needs a file
+/// another problem left unread is not made.
+fn read_folder(dir: &Path, folder: &str, team: &str, shop_license: &str) -> Result<(Bundle, TeamMeta, ShopTeam), Vec<String>> {
+    let mut problems = Vec::new();
+    // README.md is only read, for the cap: it is shown as text.
+    if let Err(e) = read_capped(dir, &format!("{folder}/README.md")) {
+        problems.push(e);
+    }
+    let bundle_file = format!("{folder}/{team}.mirador-team.json");
+    let bundle = read_capped(dir, &bundle_file).and_then(|text| {
+        let bundle = crate::team_bundle::parse(&text).map_err(|e| format!("{bundle_file}: {e}"))?;
+        match bundle.team == team {
+            true => Ok(bundle),
+            false => Err(format!("{bundle_file}: the bundle is team `{}`, not `{team}`", bundle.team)),
+        }
+    });
+    let meta = read_capped(dir, &format!("{folder}/team.json"))
+        .and_then(|text| parse_team_meta(&text).map_err(|e| format!("{folder}/{e}")));
+    let flow = read_capped(dir, &format!("{folder}/flow.json"));
+    let derived = match (&bundle, &meta) {
+        (Ok(bundle), Ok(meta)) => Some(index_entry(bundle, meta, shop_license).map_err(|e| format!("{bundle_file}: {e}"))),
+        _ => None,
+    };
+    problems.extend([bundle.as_ref().err(), meta.as_ref().err(), flow.as_ref().err()].into_iter().flatten().cloned());
+    problems.extend(derived.as_ref().and_then(|d| d.as_ref().err()).cloned());
+    if let (Ok(text), Some(Ok(entry))) = (&flow, &derived) {
+        let members: Vec<String> = entry.members.iter().map(|m| m.name.clone()).collect();
+        if let Err(e) = parse_flow(text, &members) {
+            problems.push(format!("{folder}/{e}"));
+        }
+    }
+    match (bundle, meta, derived) {
+        (Ok(bundle), Ok(meta), Some(Ok(entry))) if problems.is_empty() => Ok((bundle, meta, entry)),
+        _ => Err(problems),
+    }
+}
+
+/// What `mira shop check` found in a shop's working copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShopCheck {
+    /// The shop's name, when its shop.json parses.
+    pub name: Option<String>,
+    /// Team folders under `teams/`.
+    pub teams: usize,
+    /// Every problem but the index's, each on its own.
+    pub problems: Vec<String>,
+    /// The index.json its team folders give, when every one of them does.
+    pub index: Option<String>,
+    /// index.json on disk is not `index`.
+    pub index_stale: bool,
+}
+
+/// Paths of one person's computer, which a role shared in a shop must
+/// not carry: a home, or inside an app bundle. A home is matched where a
+/// path can start, so `/home/` in a URL's path is not one.
+const MACHINE_PATHS: &[&str] = &["/Users/", "/home/", "C:\\Users\\", "C:/Users/", ".app/Contents/"];
+
+/// Checks the shop whose working copy is at `dir` by the format, as its
+/// maintainer or its CI runs it: every problem, not the first. With
+/// `write`, a stale or missing index.json is written when it is the only
+/// problem; any other leaves it as it is.
+pub fn check_shop(dir: &Path, write: bool) -> ShopCheck {
+    let mut problems = Vec::new();
+    let shop = read_capped(dir, "shop.json").and_then(|text| parse_shop(&text));
+    let name = shop.as_ref().ok().map(|s| s.name.clone());
+    let license = shop.as_ref().map(|s| s.license.clone()).unwrap_or_default();
+    if let Err(e) = shop {
+        problems.push(e);
+    }
+    let mut folders = Vec::new();
+    match std::fs::read_dir(dir.join("teams")) {
+        Err(e) => problems.push(format!("teams: {e}")),
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                match entry.file_type().is_ok_and(|t| t.is_dir()) && is_name(&name) {
+                    true => folders.push(name),
+                    false => problems.push(format!("teams/{name}: not a team folder")),
+                }
+            }
+        }
+    }
+    folders.sort();
+    let mut entries = Vec::new();
+    for team in &folders {
+        let folder = format!("teams/{team}");
+        match read_folder(dir, &folder, team, &license) {
+            Err(found) => problems.extend(found),
+            Ok((bundle, meta, entry)) => {
+                problems.extend(bundle_problems(dir, &folder, &bundle, &meta));
+                entries.push(entry);
+            }
+        }
+    }
+    let mut check = ShopCheck { name, teams: folders.len(), problems, index: None, index_stale: false };
+    if check.name.is_none() || entries.len() != folders.len() {
+        return check;
+    }
+    let index = serde_json::json!({ "miradorShopIndex": VERSION, "teams": entries });
+    let index = serde_json::to_string_pretty(&index).expect("an index serializes") + "\n";
+    check.index_stale = std::fs::read_to_string(dir.join("index.json")).ok().as_ref() != Some(&index);
+    if write && check.index_stale && check.problems.is_empty() {
+        match std::fs::write(dir.join("index.json"), &index) {
+            Ok(()) => check.index_stale = false,
+            Err(e) => check.problems.push(format!("index.json: {e}")),
+        }
+    }
+    check.index = Some(index);
+    check
+}
+
+/// What a team import would refuse in `bundle`, the skills its roles
+/// name that neither come with it nor are required, a skill it carries
+/// that no role names, and a path of one computer in a role.
+fn bundle_problems(dir: &Path, folder: &str, bundle: &Bundle, meta: &TeamMeta) -> Vec<String> {
+    let mut problems = Vec::new();
+    let bundle_file = format!("{folder}/{}.mirador-team.json", bundle.team);
+    // Into the person's own place, as `mira team install` does by default.
+    // Nothing is written: the place is only read, to see what is there.
+    let nowhere = Places { repo: None, global: dir.join(folder).join(".no-place") };
+    if let Err(e) = crate::team_bundle::plan(bundle, &nowhere, RoleSource::Global, None) {
+        problems.push(format!("{bundle_file}: {e}"));
+    }
+    let mut named = BTreeSet::new();
+    for file in bundle.files.iter().filter(|f| f.kind == Kind::Role) {
+        if let Ok((role, _)) = crate::roles::parse_role(&file.name, &file.text) {
+            named.extend(role.skills.unwrap_or_default());
+        }
+        if let Some(path) = machine_path(&file.text) {
+            problems.push(format!("{bundle_file}: role `{}` holds `{path}`, a path of one computer", file.name));
+        }
+    }
+    let mut carried = BTreeSet::new();
+    if let Ok(skills) = std::fs::read_dir(dir.join(folder).join("skills")) {
+        for skill in skills.flatten() {
+            let name = skill.file_name().to_string_lossy().into_owned();
+            let at = format!("{folder}/skills/{name}");
+            if !std::fs::symlink_metadata(skill.path().join("SKILL.md")).is_ok_and(|m| m.is_file()) {
+                problems.push(format!("{at}: no SKILL.md in it"));
+            } else if !named.contains(&name) {
+                problems.push(format!("{at}: no role of the team names skill `{name}`"));
+            }
+            carried.insert(name);
+        }
+    }
+    for skill in named.iter().filter(|s| !carried.contains(*s) && !meta.required_skills.contains(*s)) {
+        problems.push(format!(
+            "{folder}: a role names skill `{skill}`, which is neither in skills/{skill}/SKILL.md nor in team.json's `requiredSkills`"
+        ));
+    }
+    problems
+}
+
+/// The first path of [`MACHINE_PATHS`] in `text`, from where it starts
+/// to the next space or quote.
+fn machine_path(text: &str) -> Option<&str> {
+    let at = MACHINE_PATHS
+        .iter()
+        .filter_map(|path| {
+            text.match_indices(path).map(|(at, _)| at).find(|&at| {
+                path.starts_with('.') || !text[..at].ends_with(|c: char| c.is_alphanumeric() || "._-".contains(c))
+            })
+        })
+        .min()?;
+    let rest = &text[at..];
+    let end = rest.find(|c: char| c.is_whitespace() || "\"'`)".contains(c)).unwrap_or(rest.len());
+    Some(&rest[..end])
 }
 
 /// A team's entry in the index, as the format derives it from its
@@ -1503,6 +1663,133 @@ Then give the planner the task.
 
     fn as_published(_: &str, text: &str) -> Option<String> {
         Some(text.into())
+    }
+
+    /// The official shop passes, and the index its folders give is the
+    /// published index.json, to the byte.
+    #[test]
+    fn the_official_shop_passes_its_check() {
+        let dir = official_dir("check", as_published);
+        let check = check_shop(&dir, false);
+        assert_eq!(check.problems, Vec::<String>::new());
+        assert_eq!((check.name.as_deref(), check.teams, check.index_stale), (Some("mirador-teams"), 1, false));
+        assert_eq!(check.index.as_deref(), Some(INDEX));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The reviewer's role text in the official bundle, as JSON escapes it.
+    const REVIEWER_FRONT: &str = r"---\ndescription: Reviews each step";
+
+    /// Each kind of problem, by its words, with what else the shop holds.
+    #[test]
+    fn a_shop_short_of_the_format_has_its_problems_listed() {
+        let check = |name: &str, change: &dyn Fn(&str, &str) -> Option<String>, extra: &dyn Fn(&Path), says: &str| {
+            let dir = official_dir(name, change);
+            extra(&dir);
+            let check = check_shop(&dir, false);
+            assert!(check.problems.iter().any(|p| p.contains(says)), "{name}: {:?}", check.problems);
+            let _ = std::fs::remove_dir_all(&dir);
+            check
+        };
+        let none = |_: &Path| {};
+        let in_file = |suffix: &'static str, from: &'static str, to: &'static str| {
+            move |file: &str, text: &str| Some(if file.ends_with(suffix) { text.replacen(from, to, 1) } else { text.into() })
+        };
+        let unlicensed = check("unlicensed", &in_file("shop.json", r#""license": "MIT""#, r#""license": """#), &none, "shop.json: no `license`");
+        assert_eq!(unlicensed.index, None, "an index without the shop's license");
+        let stray = |dir: &Path| std::fs::write(dir.join("teams/notes.txt"), "x").unwrap();
+        check("stray", &as_published, &stray, "teams/notes.txt: not a team folder");
+        let without_flow = |file: &str, text: &str| (!file.ends_with("/flow.json")).then(|| text.to_string());
+        check("no-flow", &without_flow, &none, "teams/omakase-claude/flow.json: missing from the shop");
+        let other = in_file(".mirador-team.json", r#""team": "omakase-claude""#, r#""team": "other""#);
+        check("other-team", &other, &none, "the bundle is team `other`, not `omakase-claude`");
+        let no_way = in_file(".mirador-team.json", r#""builtins": ["#, r#""builtins": [{ "kind": "way", "name": "no-such-way" },"#);
+        check("import", &no_way, &none, "omakase-claude.mirador-team.json: this Mirador has no built-in way of working `no-such-way`");
+        check("version", &in_file("/team.json", "1.0.0", "1.0"), &none, "teams/omakase-claude/team.json: version `1.0`");
+        let stranger = in_file("/flow.json", r#""to": "reviewer""#, r#""to": "stranger""#);
+        check("flow", &stranger, &none, "teams/omakase-claude/flow.json: `edges[3].to` is `stranger`");
+        let home = in_file(".mirador-team.json", "You are the reviewer.", "You are the reviewer (see /Users/someone/notes.md).");
+        check("home", &home, &none, "role `omakase-claude-reviewer` holds `/Users/someone/notes.md`, a path of one computer");
+
+        let wants_pdf = in_file(".mirador-team.json", REVIEWER_FRONT, r"---\nskills: [pdf]\ndescription: Reviews each step");
+        check("unshipped-skill", &wants_pdf, &none, "a role names skill `pdf`, which is neither in skills/pdf/SKILL.md nor in team.json's `requiredSkills`");
+        let skill = |name: &'static str, file: &'static str| {
+            move |dir: &Path| {
+                std::fs::create_dir_all(dir.join("teams/omakase-claude/skills").join(name)).unwrap();
+                std::fs::write(dir.join("teams/omakase-claude/skills").join(name).join(file), "# skill").unwrap();
+            }
+        };
+        check("unnamed-skill", &as_published, &skill("charts", "SKILL.md"), "teams/omakase-claude/skills/charts: no role of the team names skill `charts`");
+        check("no-skill-md", &wants_pdf, &skill("pdf", "skill.txt"), "teams/omakase-claude/skills/pdf: no SKILL.md in it");
+        let dir = official_dir("shipped", wants_pdf);
+        skill("pdf", "SKILL.md")(&dir);
+        assert_eq!(check_shop(&dir, false).problems, Vec::<String>::new(), "a skill shipped with its team");
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir = official_dir("required", |file: &str, text: &str| {
+            Some(match file {
+                f if f.ends_with(".mirador-team.json") => text.replacen(REVIEWER_FRONT, r"---\nskills: [pdf]\ndescription: Reviews each step", 1),
+                f if f.ends_with("/team.json") => text.replacen('{', r#"{ "requiredSkills": ["pdf"],"#, 1),
+                _ => text.into(),
+            })
+        });
+        assert_eq!(check_shop(&dir, false).problems, Vec::<String>::new(), "a skill the team requires");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every problem, not the first: of the shop, and of each team.
+    #[test]
+    fn a_check_lists_every_problem() {
+        let dir = official_dir("every", |file: &str, text: &str| match file {
+            "shop.json" => Some(text.replacen(r#""license": "MIT""#, r#""license": """#, 1)),
+            f if f.ends_with("/README.md") => None,
+            f if f.ends_with("/team.json") => Some(text.replacen("1.0.0", "one", 1)),
+            _ => Some(text.into()),
+        });
+        let check = check_shop(&dir, false);
+        assert_eq!(check.problems.len(), 3, "{:?}", check.problems);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_path_of_one_computer_is_found_where_a_path_starts() {
+        for (text, found) in [
+            ("run /Users/ana/bin/tool first", Some("/Users/ana/bin/tool")),
+            ("`/home/ana/.cargo/bin`", Some("/home/ana/.cargo/bin")),
+            (r"at C:\Users\ana\tools", Some(r"C:\Users\ana\tools")),
+            ("at C:/Users/ana/tools.", Some("C:/Users/ana/tools.")),
+            ("mira is /Applications/Mirador.app/Contents/MacOS/mira", Some(".app/Contents/MacOS/mira")),
+            ("see https://example.com/home/docs", None),
+            ("the ~/notes and $HOME/.config", None),
+        ] {
+            assert_eq!(machine_path(text), found, "{text}");
+        }
+    }
+
+    /// An index out of date, or none, is the index's problem alone: what
+    /// `--write` writes, and the shop passes after.
+    #[test]
+    fn a_stale_index_is_written_only_when_it_is_the_only_problem() {
+        let stale = |file: &str, text: &str| match file {
+            "index.json" => Some(text.replacen("1.0.0", "0.9.0", 1)),
+            _ => Some(text.into()),
+        };
+        let dir = official_dir("stale", stale);
+        let check = check_shop(&dir, false);
+        assert_eq!((check.problems.len(), check.index_stale), (0, true));
+        assert!(std::fs::read_to_string(dir.join("index.json")).unwrap().contains("0.9.0"), "written without --write");
+        assert!(!check_shop(&dir, true).index_stale);
+        assert_eq!(std::fs::read_to_string(dir.join("index.json")).unwrap(), INDEX);
+        assert_eq!(check_shop(&dir, false), ShopCheck { name: Some("mirador-teams".into()), teams: 1, problems: vec![], index: Some(INDEX.into()), index_stale: false });
+        std::fs::remove_file(dir.join("index.json")).unwrap();
+        assert!(check_shop(&dir, false).index_stale, "a missing index");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir = official_dir("stale-and-more", stale);
+        std::fs::write(dir.join("teams/notes.txt"), "x").unwrap();
+        let check = check_shop(&dir, true);
+        assert!(check.index_stale && !check.problems.is_empty());
+        assert!(std::fs::read_to_string(dir.join("index.json")).unwrap().contains("0.9.0"), "written beside another problem");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The official team passes, and the entry derived from its folder is
