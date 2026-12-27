@@ -15,6 +15,8 @@ const COMMANDS = [
   'mira shop add https://git.example.com/acme/teams',
   'mira team browse',
   'mira team install mirador-teams/omakase-claude',
+  'mira shop new acme-teams',
+  'mira shop check --base origin/main',
   'mira usage',
   'mira gpu',
   'mira agent board',
@@ -89,6 +91,8 @@ export default function CliShowcase() {
           <div><span style={{ color: "var(--muted)" }}>$</span> mira shop add <span style={{ color: "var(--green)" }}>https://git.example.com/acme/teams</span><span style={{ color: "var(--muted)" }}> # a team shop: any git repo</span></div>
           <div><span style={{ color: "var(--muted)" }}>$</span> mira team browse<span style={{ color: "var(--muted)" }}>           # the teams your shops offer</span></div>
           <div><span style={{ color: "var(--muted)" }}>$</span> mira team install <span style={{ color: "var(--mauve)" }}>mirador-teams/omakase-claude</span><span style={{ color: "var(--muted)" }}> # its plan, at the shop's commit</span></div>
+          <div><span style={{ color: "var(--muted)" }}>$</span> mira shop new <span style={{ color: "var(--mauve)" }}>acme-teams</span><span style={{ color: "var(--muted)" }}>     # a shop of your own, with its CI</span></div>
+          <div><span style={{ color: "var(--muted)" }}>$</span> mira shop check --base <span style={{ color: "var(--sapphire)" }}>origin/main</span><span style={{ color: "var(--muted)" }}> # each team by the format, versions raised</span></div>
           <div><span style={{ color: "var(--muted)" }}>$</span> mira usage<span style={{ color: "var(--muted)" }}>                 # your plans, limits and tokens</span></div>
           <div><span style={{ color: "var(--muted)" }}>$</span> mira gpu<span style={{ color: "var(--muted)" }}>                   # this computer's GPUs</span></div>
           <div><span style={{ color: "var(--muted)" }}>$</span> mira agent board<span style={{ color: "var(--muted)" }}>           # who is doing what</span></div>
