@@ -3316,6 +3316,11 @@ fn team_publish(
         println!("  {file}");
     }
     println!("Committed {} on branch {}", &done.commit[..done.commit.len().min(12)], done.branch);
+    println!("The clone is now on {}. Before the next publish, go back and pull:", done.branch);
+    match &done.was_on {
+        Some(branch) => println!("  cd {} && git switch {branch} && git pull", cd_word(dir)),
+        None => println!("  cd {} && git switch <the shop's default branch> && git pull", cd_word(dir)),
+    }
     if !done.published.problems.is_empty() {
         println!("The shop's check finds problems in other teams; a pull request's check will too:");
         for problem in &done.published.problems {
@@ -3333,7 +3338,9 @@ fn team_publish(
         cmux_core::external_editor::find_on_path(program, &path, &["", ".exe", ".cmd"]).is_some()
     };
     let tool: Option<(&str, Vec<&str>)> = if host == "github.com" && on_path("gh") {
-        Some(("gh", vec!["pr", "create", "--fill", "--head", &done.branch]))
+        // No --head: with it gh looks for the branch in the shop itself,
+        // not in the fork the push just set as its upstream.
+        Some(("gh", vec!["pr", "create", "--fill"]))
     } else if host.contains("gitlab") && on_path("glab") {
         Some(("glab", vec!["mr", "create", "--fill"]))
     } else {

@@ -846,6 +846,9 @@ pub struct PublishedBranch {
     /// `publish/<team>-<version>`.
     pub branch: String,
     pub commit: String,
+    /// The branch the clone was on before, to go back to; `None` when it
+    /// was on no branch.
+    pub was_on: Option<String>,
 }
 
 /// [`publish_team`] into the shop's git work tree at `dir`, a clone of
@@ -866,20 +869,39 @@ pub fn publish_branch(dir: &Path, bundle: &Bundle, bump: Bump, description: Opti
     }
     let version = next_version(dir, &bundle.team, bump)?;
     let branch = format!("publish/{}-{version}", bundle.team);
+    // A team name may hold `..`, which no branch name may.
+    if !matches!(git_at(dir, &["check-ref-format", "--branch", &branch]), Ok(Some(_))) {
+        return Err(format!("`{branch}` is not a name git takes for a branch: publish the team under another name"));
+    }
     if git_at(dir, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")])?.is_some() {
         return Err(format!("branch `{branch}` is already there: this version was published; remove the branch or raise --bump"));
     }
+    // Else the commit fails after the files are written.
+    if !matches!(git_at(dir, &["var", "GIT_COMMITTER_IDENT"]), Ok(Some(_))) {
+        return Err("git has no name or email for your commits: set them with git config user.name and user.email".into());
+    }
+    let was_on = git_must(dir, &["branch", "--show-current"])?;
+    let was_on = (!was_on.is_empty()).then_some(was_on);
     let published = publish_team(dir, bundle, bump, description)?;
     let folder = published.folder.clone();
     let subject = match published.old_version {
         None => format!("Add {} {version}", bundle.team),
         Some(_) => format!("Update {} to {version}", bundle.team),
     };
-    git_must(dir, &["switch", "-q", "-c", &branch])?;
-    git_must(dir, &["add", "--", &folder, "index.json"])?;
-    git_must(dir, &["commit", "-q", "-m", &subject, "-m", "Published with mira team publish."])?;
+    let before = was_on.as_deref().map_or("the commit it was on".to_string(), |b| format!("branch {b}"));
+    let left = |e: String, on: &str, staged: bool| {
+        let staged = if staged { " and staged" } else { "" };
+        format!(
+            "{e}\n{folder} and index.json are written{staged}, not committed, on {on}: commit them with git commit, \
+             or put the clone back with git restore --staged --worktree . and git clean -fd -- {folder}"
+        )
+    };
+    git_must(dir, &["switch", "-q", "-c", &branch]).map_err(|e| left(e, &before, false))?;
+    let on = format!("branch {branch}");
+    git_must(dir, &["add", "--", &folder, "index.json"]).map_err(|e| left(e, &on, false))?;
+    git_must(dir, &["commit", "-q", "-m", &subject, "-m", "Published with mira team publish."]).map_err(|e| left(e, &on, true))?;
     let commit = git_must(dir, &["rev-parse", "HEAD"])?;
-    Ok(PublishedBranch { published, branch, commit })
+    Ok(PublishedBranch { published, branch, commit, was_on })
 }
 
 /// The version publishing `team` with `bump` gives it: 1.0.0 for a
@@ -901,11 +923,11 @@ fn next_version(dir: &Path, team: &str, bump: Bump) -> Result<String, String> {
 /// its output is theirs to read.
 pub fn push(dir: &Path, branch: &str) -> Result<(), String> {
     // Not proc::command: on Windows that hides the console a prompt needs.
-    let status = std::process::Command::new("git")
-        .args(["push", "-u", "origin", branch])
-        .current_dir(dir)
-        .status()
-        .map_err(|e| format!("could not run git: {e}"))?;
+    let mut git = std::process::Command::new("git");
+    git.args(["push", "-u", "origin", branch]).current_dir(dir);
+    #[cfg(test)]
+    tests::without_the_persons_config(&mut git);
+    let status = git.status().map_err(|e| format!("could not run git: {e}"))?;
     match status.success() {
         true => Ok(()),
         false => Err(format!("git push -u origin {branch} failed")),
@@ -1028,13 +1050,11 @@ fn version_problem(dir: &Path, folder: &str, name: &str, commit: &str, version: 
 /// English. Its output trimmed when it succeeds, `None` when it exits 1
 /// (no such object, or a difference), and git's words on any other exit.
 fn git_at(dir: &Path, args: &[&str]) -> Result<Option<String>, String> {
-    let out = crate::proc::command("git")
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("LC_ALL", "C")
-        .output()
-        .map_err(|e| format!("could not run git: {e}"))?;
+    let mut git = crate::proc::command("git");
+    git.args(args).current_dir(dir).env("GIT_TERMINAL_PROMPT", "0").env("LC_ALL", "C");
+    #[cfg(test)]
+    tests::without_the_persons_config(&mut git);
+    let out = git.output().map_err(|e| format!("could not run git: {e}"))?;
     match out.status.code() {
         Some(0) => Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_string())),
         Some(1) => Ok(None),
@@ -1708,13 +1728,24 @@ mod tests {
         dir
     }
 
+    /// git as a test runs it: never with the person's own config or
+    /// identity, which would make a test pass or fail by their computer.
+    pub(super) fn without_the_persons_config(git: &mut std::process::Command) {
+        let empty = std::env::temp_dir().join(format!("mira-shop-{}-gitconfig", std::process::id()));
+        if !empty.exists() {
+            std::fs::write(&empty, "").unwrap();
+        }
+        git.env("GIT_CONFIG_GLOBAL", empty).env("GIT_CONFIG_NOSYSTEM", "1");
+        for var in ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"] {
+            git.env_remove(var);
+        }
+    }
+
     fn git(dir: &Path, args: &[&str]) -> String {
-        let out = crate::proc::command("git")
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
-            .args(args)
-            .current_dir(dir)
-            .output()
-            .unwrap();
+        let mut git = crate::proc::command("git");
+        git.args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]).args(args).current_dir(dir);
+        without_the_persons_config(&mut git);
+        let out = git.output().unwrap();
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
@@ -2688,7 +2719,7 @@ Then give the planner the task.
     fn publishing_commits_the_team_on_its_own_branch() {
         let (dir, origin) = clone_for("branch");
         let first = publish_branch(&dir, &pair(&[("boss", true), ("helper", false)], ""), Bump::Patch, Some("A pair")).unwrap();
-        assert_eq!(first.branch, "publish/pair-1.0.0");
+        assert_eq!((first.branch.as_str(), first.was_on.as_deref()), ("publish/pair-1.0.0", Some("main")));
         assert_eq!(git(&dir, &["branch", "--show-current"]), first.branch);
         assert_eq!(git(&dir, &["rev-list", "--count", "main..HEAD"]), "1");
         assert_eq!(git(&dir, &["log", "-1", "--format=%s%n%an"]), "Add pair 1.0.0\nt");
@@ -2729,6 +2760,17 @@ Then give the planner the task.
         assert!(e.starts_with("branch `publish/pair-1.0.0` is already there"), "{e}");
         assert!(!dir.join("teams/pair").exists());
         assert_eq!(git(&dir, &["branch", "--show-current"]), "main");
+
+        git(&dir, &["branch", "-D", "publish/pair-1.0.0"]);
+        let dotted = Bundle { team: "a..b".into(), ..bundle.clone() };
+        let e = publish_branch(&dir, &dotted, Bump::Patch, Some("A pair")).unwrap_err();
+        assert_eq!(e, "`publish/a..b-1.0.0` is not a name git takes for a branch: publish the team under another name");
+        assert!(!dir.join("teams/a..b").exists());
+        git(&dir, &["config", "user.name", ""]);
+        let e = publish_branch(&dir, &bundle, Bump::Patch, Some("A pair")).unwrap_err();
+        assert!(e.starts_with("git has no name or email for your commits"), "{e}");
+        assert!(!dir.join("teams/pair").exists());
+        assert_eq!((git(&dir, &["branch", "--show-current"]), git(&dir, &["status", "--porcelain"])), ("main".into(), String::new()));
 
         let plain = scratch("branch-plain");
         new_shop(&plain.join("s"), &NewShop::default()).unwrap();
