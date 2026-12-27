@@ -961,6 +961,7 @@ mira team install https://git.example.com/me/teams squad   # from a shop not add
 mira shop new acme-teams                         # a new shop, with its CI; --name --description --license --maintainer
 mira shop check                                  # this folder's shop by the format; --write writes index.json
 mira shop check --base origin/main               # and every team changed since main raised its version
+mira team publish squad ../acme-teams            # into your clone of a shop; --bump --description --no-push
 ```
 
 A shop is a git repository of teams, on any host, laid out as the
@@ -1057,6 +1058,32 @@ until it is fetched, which the workflow does first. It downloads the
 latest release's `mira` for Linux, unpinned: the job holds a read-only
 token and no secret, so a bad binary could change only the check's
 verdict. That is the trust you give Mirador when you install it.
+
+`team publish <team> <shop-dir> [--bump major|minor|patch]
+[--description <d>] [--no-push]` puts a team this directory sees into a
+shop, as a pull request. You fork the shop and clone your fork yourself;
+`<shop-dir>` is that clone. The team is exported as `team export`
+exports it and written into `teams/<team>/`. A team new to the shop
+needs `--description`, and gets version 1.0.0, a `flow.json` from you to
+its lead and from the lead to each other member, and a README from its
+members, both for you to write on. A team already there gets its bundle
+and its version raised (`--bump`, patch by default) and keeps its
+README and flow; `--description` replaces its description. A team
+whose roles use skills is refused until skills install with their
+team. The team is checked as `shop check` checks it before anything is
+written, and the index is written after.
+
+The clone must be a git work tree with nothing uncommitted. Publish
+commits the team and the index on a new branch,
+`publish/<team>-<version>`, with your own git identity; then it pushes
+the branch to `origin` and opens the pull request: with `gh` when
+origin is on github.com and `gh` is installed, with `glab` when its host
+is a GitLab one, otherwise it prints the branch to open one from.
+`--no-push` stops after the commit and prints the push. The push and
+the pull request run in your terminal, and may ask for your
+credentials. It branches from wherever the clone is, so switch it to
+the shop's default branch and pull first; and after a publish the clone
+is left on the publish branch, which the command reminds you of.
 
 ### Handoffs
 
