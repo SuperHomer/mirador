@@ -838,6 +838,104 @@ fn bumped(version: &str, bump: Bump) -> Result<String, String> {
     })
 }
 
+/// What `mira team publish` leaves in a shop's working copy: the team
+/// written, then committed on a branch of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishedBranch {
+    pub published: Published,
+    /// `publish/<team>-<version>`.
+    pub branch: String,
+    pub commit: String,
+}
+
+/// [`publish_team`] into the shop's git work tree at `dir`, a clone of
+/// the author's fork, then a branch `publish/<team>-<version>` with that
+/// commit on it, for a pull request. Refused with nothing written when
+/// the tree has changes of its own, which the commit would mix in, or
+/// when that branch is already there. The commit is the person's, by
+/// their git identity; nothing is pushed.
+pub fn publish_branch(dir: &Path, bundle: &Bundle, bump: Bump, description: Option<&str>) -> Result<PublishedBranch, String> {
+    if git_at(dir, &["rev-parse", "--is-inside-work-tree"]).ok().flatten().as_deref() != Some("true") {
+        return Err(format!("{} is not a git work tree: publish into a clone of your fork of the shop", dir.display()));
+    }
+    let status = git_at(dir, &["status", "--porcelain"])?.unwrap_or_default();
+    if let Some(first) = status.lines().next() {
+        // `XY path`, its leading space trimmed away with the output's.
+        let path = first.trim_start_matches(|c| c != ' ').trim_start();
+        return Err(format!("{}: `{path}` is not committed: commit or stash it first", dir.display()));
+    }
+    let version = next_version(dir, &bundle.team, bump)?;
+    let branch = format!("publish/{}-{version}", bundle.team);
+    if git_at(dir, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")])?.is_some() {
+        return Err(format!("branch `{branch}` is already there: this version was published; remove the branch or raise --bump"));
+    }
+    let published = publish_team(dir, bundle, bump, description)?;
+    let folder = published.folder.clone();
+    let subject = match published.old_version {
+        None => format!("Add {} {version}", bundle.team),
+        Some(_) => format!("Update {} to {version}", bundle.team),
+    };
+    git_must(dir, &["switch", "-q", "-c", &branch])?;
+    git_must(dir, &["add", "--", &folder, "index.json"])?;
+    git_must(dir, &["commit", "-q", "-m", &subject, "-m", "Published with mira team publish."])?;
+    let commit = git_must(dir, &["rev-parse", "HEAD"])?;
+    Ok(PublishedBranch { published, branch, commit })
+}
+
+/// The version publishing `team` with `bump` gives it: 1.0.0 for a
+/// team new to the shop at `dir`.
+fn next_version(dir: &Path, team: &str, bump: Bump) -> Result<String, String> {
+    if !is_name(team) {
+        return Err(format!("`{team}` is not a team name"));
+    }
+    let folder = format!("teams/{team}");
+    if std::fs::symlink_metadata(dir.join(&folder)).is_err() {
+        return Ok("1.0.0".into());
+    }
+    let meta = parse_team_meta(&read_capped(dir, &format!("{folder}/team.json"))?).map_err(|e| format!("{folder}/{e}"))?;
+    bumped(&meta.version, bump).map_err(|e| format!("{folder}/team.json: {e}"))
+}
+
+/// `git push -u origin <branch>` from `dir`, in the person's terminal:
+/// it may ask for their credentials, so nothing turns prompts off and
+/// its output is theirs to read.
+pub fn push(dir: &Path, branch: &str) -> Result<(), String> {
+    // Not proc::command: on Windows that hides the console a prompt needs.
+    let status = std::process::Command::new("git")
+        .args(["push", "-u", "origin", branch])
+        .current_dir(dir)
+        .status()
+        .map_err(|e| format!("could not run git: {e}"))?;
+    match status.success() {
+        true => Ok(()),
+        false => Err(format!("git push -u origin {branch} failed")),
+    }
+}
+
+/// The host of the shop clone's `origin`, to pick the tool that opens a
+/// pull request there.
+pub fn origin_host(dir: &Path) -> Option<String> {
+    let url = git_at(dir, &["remote", "get-url", "origin"]).ok()??;
+    host_of(&url).map(String::from)
+}
+
+/// The host of a git remote: `https://host/…`, `ssh://user@host:22/…`,
+/// `user@host:path`. `None` for a path with no host.
+fn host_of(url: &str) -> Option<&str> {
+    let authority = match url.split_once("://") {
+        Some((_, rest)) => rest.split('/').next()?,
+        None => url.split_once(':').filter(|(left, _)| !left.contains('/'))?.0,
+    };
+    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let host = host.split(':').next()?;
+    (!host.is_empty()).then_some(host)
+}
+
+/// git, run as [`git_at`] runs it, where any exit but 0 is a failure.
+fn git_must(dir: &Path, args: &[&str]) -> Result<String, String> {
+    git_at(dir, args)?.ok_or_else(|| format!("git {} failed", args[0]))
+}
+
 /// A new team's flow.json: the person gives the lead the task, and the
 /// lead gives each other member work, all in one phase.
 fn first_flow(members: &[ShopMember]) -> String {
@@ -2566,5 +2664,85 @@ Then give the planner the task.
         let e = unwritten(publish_team(&dir, &pair(&[("boss", true)], ""), Bump::Patch, Some("A pair")).unwrap_err());
         assert!(e.starts_with("shop.json:"), "{e}");
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// A shop from new_shop as an author's clone: committed, with the
+    /// test's own identity in its config, and a bare repository as origin.
+    fn clone_for(name: &str) -> (PathBuf, PathBuf) {
+        let dir = shop_for(name);
+        let origin = dir.parent().unwrap().join("origin.git");
+        git(&dir, &["init", "-q", "-b", "main"]);
+        for (key, value) in [("user.name", "t"), ("user.email", "t@example.com"), ("commit.gpgsign", "false")] {
+            git(&dir, &["config", key, value]);
+        }
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "Start the shop"]);
+        git(&dir, &["init", "-q", "--bare", origin.to_str().unwrap()]);
+        git(&dir, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        (dir, origin)
+    }
+
+    /// Publish commits the team alone on a branch of its own, and an
+    /// update on top raises the version as a pull request's check wants.
+    #[test]
+    fn publishing_commits_the_team_on_its_own_branch() {
+        let (dir, origin) = clone_for("branch");
+        let first = publish_branch(&dir, &pair(&[("boss", true), ("helper", false)], ""), Bump::Patch, Some("A pair")).unwrap();
+        assert_eq!(first.branch, "publish/pair-1.0.0");
+        assert_eq!(git(&dir, &["branch", "--show-current"]), first.branch);
+        assert_eq!(git(&dir, &["rev-list", "--count", "main..HEAD"]), "1");
+        assert_eq!(git(&dir, &["log", "-1", "--format=%s%n%an"]), "Add pair 1.0.0\nt");
+        let files = git(&dir, &["diff", "--name-only", "main", "HEAD"]);
+        assert_eq!(files, "index.json\nteams/pair/README.md\nteams/pair/flow.json\nteams/pair/pair.mirador-team.json\nteams/pair/team.json");
+        assert_eq!(git(&dir, &["status", "--porcelain"]), "");
+        assert!(check_shop(&dir, false, None).problems.is_empty());
+
+        let changed = pair(&[("boss", true), ("helper", false)], "model: claude-haiku-5-5\n");
+        let update = publish_branch(&dir, &changed, Bump::Minor, None).unwrap();
+        assert_eq!((update.branch.as_str(), update.published.version.as_str()), ("publish/pair-1.1.0", "1.1.0"));
+        assert_eq!(git(&dir, &["log", "-1", "--format=%s"]), "Update pair to 1.1.0");
+        let check = check_shop(&dir, false, Some(&first.commit));
+        assert_eq!((check.problems, check.index_stale), (vec![], false), "the version went up since the first publish");
+
+        push(&dir, &update.branch).unwrap();
+        assert_eq!(git(&origin, &["rev-parse", "refs/heads/publish/pair-1.1.0"]), update.commit);
+        assert_eq!(git(&dir, &["rev-parse", "--abbrev-ref", "@{upstream}"]), "origin/publish/pair-1.1.0");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn publishing_refuses_a_dirty_tree_and_a_branch_already_there() {
+        let (dir, _) = clone_for("branch-refused");
+        let bundle = pair(&[("boss", true)], "");
+        std::fs::write(dir.join("notes.md"), "mine").unwrap();
+        let e = publish_branch(&dir, &bundle, Bump::Patch, Some("A pair")).unwrap_err();
+        assert!(e.ends_with("`notes.md` is not committed: commit or stash it first"), "{e}");
+        std::fs::write(dir.join("README.md"), "changed").unwrap();
+        std::fs::remove_file(dir.join("notes.md")).unwrap();
+        let e = publish_branch(&dir, &bundle, Bump::Patch, Some("A pair")).unwrap_err();
+        assert!(e.contains("`README.md` is not committed"), "a modified file, its status starting with a space: {e}");
+        assert!(!dir.join("teams/pair").exists());
+        git(&dir, &["checkout", "-q", "--", "README.md"]);
+
+        git(&dir, &["branch", "publish/pair-1.0.0"]);
+        let e = publish_branch(&dir, &bundle, Bump::Patch, Some("A pair")).unwrap_err();
+        assert!(e.starts_with("branch `publish/pair-1.0.0` is already there"), "{e}");
+        assert!(!dir.join("teams/pair").exists());
+        assert_eq!(git(&dir, &["branch", "--show-current"]), "main");
+
+        let plain = scratch("branch-plain");
+        new_shop(&plain.join("s"), &NewShop::default()).unwrap();
+        let e = publish_branch(&plain.join("s"), &bundle, Bump::Patch, Some("A pair")).unwrap_err();
+        assert!(e.ends_with("is not a git work tree: publish into a clone of your fork of the shop"), "{e}");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+        let _ = std::fs::remove_dir_all(&plain);
+    }
+
+    #[test]
+    fn a_remotes_host_is_found_in_each_form() {
+        assert_eq!(host_of("https://github.com/acme/teams"), Some("github.com"));
+        assert_eq!(host_of("ssh://git@gitlab.acme.example:2222/teams.git"), Some("gitlab.acme.example"));
+        assert_eq!(host_of("git@github.com:acme/teams.git"), Some("github.com"));
+        assert_eq!(host_of("/srv/teams.git"), None);
     }
 }
