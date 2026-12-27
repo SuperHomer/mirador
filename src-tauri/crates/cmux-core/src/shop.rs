@@ -535,9 +535,18 @@ const MACHINE_PATHS: &[&str] = &["/Users/", "/home/", "C:\\Users\\", "C:/Users/"
 /// Checks the shop whose working copy is at `dir` by the format, as its
 /// maintainer or its CI runs it: every problem, not the first. With
 /// `write`, a stale or missing index.json is written when it is the only
-/// problem; any other leaves it as it is.
-pub fn check_shop(dir: &Path, write: bool) -> ShopCheck {
+/// problem; any other leaves it as it is. With `base`, a git ref (a pull
+/// request's base branch), a team changed since it must have raised its
+/// version.
+pub fn check_shop(dir: &Path, write: bool, base: Option<&str>) -> ShopCheck {
     let mut problems = Vec::new();
+    let base = base.and_then(|name| match base_commit(dir, name) {
+        Ok(commit) => Some((name, commit)),
+        Err(e) => {
+            problems.push(e);
+            None
+        }
+    });
     let shop = read_capped(dir, "shop.json").and_then(|text| parse_shop(&text));
     let name = shop.as_ref().ok().map(|s| s.name.clone());
     let license = shop.as_ref().map(|s| s.license.clone()).unwrap_or_default();
@@ -570,6 +579,9 @@ pub fn check_shop(dir: &Path, write: bool) -> ShopCheck {
             Err(found) => problems.extend(found),
             Ok((bundle, meta, entry)) => {
                 problems.extend(bundle_problems(dir, &folder, &bundle, &meta));
+                if let Some((name, commit)) = &base {
+                    problems.extend(version_problem(dir, &folder, name, commit, &meta.version).err());
+                }
                 entries.push(entry);
             }
         }
@@ -589,6 +601,69 @@ pub fn check_shop(dir: &Path, write: bool) -> ShopCheck {
     }
     check.index = Some(index);
     check
+}
+
+/// The commit `name` names in the git work tree at `dir`.
+fn base_commit(dir: &Path, name: &str) -> Result<String, String> {
+    if name.starts_with('-') {
+        return Err(format!("--base `{name}`: a ref does not start with `-`"));
+    }
+    let inside = git_at(dir, &["rev-parse", "--is-inside-work-tree"]).map_err(|e| format!("--base: {e}"))?;
+    if inside.as_deref() != Some("true") {
+        return Err(format!("--base: {} is not in a git work tree", dir.display()));
+    }
+    git_at(dir, &["rev-parse", "--verify", "--quiet", &format!("{name}^{{commit}}")])?
+        .ok_or_else(|| format!("--base `{name}`: no such commit here"))
+}
+
+/// Whether the team folder `folder` changed since `commit` (the ref
+/// `name`), a file not yet added counted, and if it did, that its
+/// version went up from what it was there. A team new since, or whose
+/// team.json there does not parse, has nothing to compare.
+fn version_problem(dir: &Path, folder: &str, name: &str, commit: &str, version: &str) -> Result<(), String> {
+    // `--quiet` exits 1 on a difference: no output, so `None`.
+    let changed = git_at(dir, &["diff", "--quiet", "--no-ext-diff", commit, "--", folder])?.is_none()
+        || git_at(dir, &["ls-files", "--others", "--exclude-standard", "--", folder])?.is_some_and(|out| !out.is_empty());
+    if !changed {
+        return Ok(());
+    }
+    let file = format!("{folder}/team.json");
+    if git_at(dir, &["ls-tree", "--name-only", commit, "--", &file])?.is_none_or(|listed| listed.is_empty()) {
+        return Ok(());
+    }
+    // `./` makes the path the work tree's, from `dir`, not the repository's root.
+    let Some(text) = git_at(dir, &["show", &format!("{commit}:./{file}")])? else {
+        return Ok(());
+    };
+    let Ok(was) = parse_team_meta(&text) else {
+        return Ok(());
+    };
+    let numbers = |v: &str| v.split('.').map(|n| n.parse::<u64>().ok()).collect::<Option<Vec<_>>>();
+    match (numbers(&was.version), numbers(version)) {
+        (Some(before), Some(now)) if now <= before => Err(match now == before {
+            true => format!("{folder}: changed since {name}, but its version is still {version}"),
+            false => format!("{folder}: changed since {name}, but its version went from {} to {version}", was.version),
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// `git args` in `dir`, as a check runs it: never a prompt, and git's
+/// English. Its output trimmed when it succeeds, `None` when it exits 1
+/// (no such object, or a difference), and git's words on any other exit.
+fn git_at(dir: &Path, args: &[&str]) -> Result<Option<String>, String> {
+    let out = crate::proc::command("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        .output()
+        .map_err(|e| format!("could not run git: {e}"))?;
+    match out.status.code() {
+        Some(0) => Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_string())),
+        Some(1) => Ok(None),
+        _ => Err(git_words(&String::from_utf8_lossy(&out.stderr))),
+    }
 }
 
 /// What a team import would refuse in `bundle`, the skills its roles
@@ -1676,12 +1751,79 @@ Then give the planner the task.
         Some(text.into())
     }
 
+    /// The official shop as a git work tree: a first commit with its
+    /// shop.json alone, tagged `empty`, then the rest on `main`.
+    fn official_repo(name: &str) -> PathBuf {
+        let dir = official_dir(name, as_published);
+        git(&dir, &["init", "-q", "-b", "main"]);
+        git(&dir, &["add", "shop.json"]);
+        git(&dir, &["commit", "-q", "-m", "shop"]);
+        git(&dir, &["tag", "empty"]);
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "teams"]);
+        dir
+    }
+
+    /// The problems of a check against `base`, the index's aside.
+    fn based(dir: &Path, base: &str) -> Vec<String> {
+        check_shop(dir, false, Some(base)).problems
+    }
+
+    /// A team changed since the base raises its version; one unchanged or
+    /// new since has nothing to raise.
+    #[test]
+    fn a_changed_team_raises_its_version() {
+        let dir = official_repo("base");
+        let none = Vec::<String>::new();
+        assert_eq!(based(&dir, "main"), none, "unchanged");
+        assert_eq!(based(&dir, "empty"), none, "a team new since the base");
+        let readme = dir.join("teams/omakase-claude/README.md");
+        std::fs::write(&readme, format!("{TEAM_README}\nMore.\n")).unwrap();
+        assert_eq!(based(&dir, "main"), ["teams/omakase-claude: changed since main, but its version is still 1.0.0"]);
+        let meta = dir.join("teams/omakase-claude/team.json");
+        std::fs::write(&meta, TEAM_META.replacen("1.0.0", "0.10.0", 1)).unwrap();
+        assert_eq!(based(&dir, "main"), ["teams/omakase-claude: changed since main, but its version went from 1.0.0 to 0.10.0"]);
+        std::fs::write(&meta, TEAM_META.replacen("1.0.0", "1.0.10", 1)).unwrap();
+        assert_eq!(based(&dir, "main"), none, "raised, compared as numbers");
+        let check = check_shop(&dir, true, Some("main"));
+        assert!(!check.index_stale && check.problems.is_empty(), "--write beside a raised version: {check:?}");
+
+        git(&dir, &["checkout", "-q", "--", "."]);
+        assert_eq!(based(&dir, "main"), none, "put back");
+        std::fs::write(dir.join("teams/omakase-claude/NOTES.md"), "not added yet").unwrap();
+        assert_eq!(based(&dir, "main"), ["teams/omakase-claude: changed since main, but its version is still 1.0.0"], "an untracked file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The base's team.json that does not parse compares nothing.
+    #[test]
+    fn a_base_whose_team_json_does_not_parse_compares_nothing() {
+        let dir = official_repo("base-unparsed");
+        std::fs::write(dir.join("teams/omakase-claude/team.json"), "{").unwrap();
+        git(&dir, &["commit", "-q", "-am", "broken"]);
+        std::fs::write(dir.join("teams/omakase-claude/team.json"), TEAM_META).unwrap();
+        assert_eq!(based(&dir, "main"), Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_base_is_a_commit_of_the_shops_work_tree() {
+        let dir = official_repo("base-refused");
+        assert_eq!(based(&dir, "-x"), ["--base `-x`: a ref does not start with `-`"]);
+        assert_eq!(based(&dir, "nope"), ["--base `nope`: no such commit here"]);
+        let plain = official_dir("base-plain", as_published);
+        let problems = based(&plain, "main");
+        assert!(problems.len() == 1 && problems[0].starts_with("--base: fatal: not a git repository"), "{problems:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&plain);
+    }
+
     /// The official shop passes, and the index its folders give is the
     /// published index.json, to the byte.
     #[test]
     fn the_official_shop_passes_its_check() {
         let dir = official_dir("check", as_published);
-        let check = check_shop(&dir, false);
+        let check = check_shop(&dir, false, None);
         assert_eq!(check.problems, Vec::<String>::new());
         assert_eq!((check.name.as_deref(), check.teams, check.index_stale), (Some("mirador-teams"), 1, false));
         assert_eq!(check.index.as_deref(), Some(INDEX));
@@ -1697,7 +1839,7 @@ Then give the planner the task.
         let check = |name: &str, change: &dyn Fn(&str, &str) -> Option<String>, extra: &dyn Fn(&Path), says: &str| {
             let dir = official_dir(name, change);
             extra(&dir);
-            let check = check_shop(&dir, false);
+            let check = check_shop(&dir, false, None);
             assert!(check.problems.iter().any(|p| p.contains(says)), "{name}: {:?}", check.problems);
             let _ = std::fs::remove_dir_all(&dir);
             check
@@ -1714,7 +1856,7 @@ Then give the planner the task.
         std::fs::write(dir.join("teams/.DS_Store"), "x").unwrap();
         std::fs::create_dir_all(dir.join("teams/omakase-claude/skills")).unwrap();
         std::fs::write(dir.join("teams/omakase-claude/skills/.DS_Store"), "x").unwrap();
-        assert_eq!(check_shop(&dir, false).problems, Vec::<String>::new(), "a Finder file is a problem");
+        assert_eq!(check_shop(&dir, false, None).problems, Vec::<String>::new(), "a Finder file is a problem");
         let _ = std::fs::remove_dir_all(&dir);
         let without_flow = |file: &str, text: &str| (!file.ends_with("/flow.json")).then(|| text.to_string());
         check("no-flow", &without_flow, &none, "teams/omakase-claude/flow.json: missing from the shop");
@@ -1742,7 +1884,7 @@ Then give the planner the task.
         check("no-skill-md", &wants_pdf, &skill("pdf", "skill.txt"), "teams/omakase-claude/skills/pdf: no SKILL.md in it");
         let dir = official_dir("shipped", wants_pdf);
         skill("pdf", "SKILL.md")(&dir);
-        assert_eq!(check_shop(&dir, false).problems, Vec::<String>::new(), "a skill shipped with its team");
+        assert_eq!(check_shop(&dir, false, None).problems, Vec::<String>::new(), "a skill shipped with its team");
         let _ = std::fs::remove_dir_all(&dir);
         let dir = official_dir("required", |file: &str, text: &str| {
             Some(match file {
@@ -1751,7 +1893,7 @@ Then give the planner the task.
                 _ => text.into(),
             })
         });
-        assert_eq!(check_shop(&dir, false).problems, Vec::<String>::new(), "a skill the team requires");
+        assert_eq!(check_shop(&dir, false, None).problems, Vec::<String>::new(), "a skill the team requires");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1764,7 +1906,7 @@ Then give the planner the task.
             f if f.ends_with("/team.json") => Some(text.replacen("1.0.0", "one", 1)),
             _ => Some(text.into()),
         });
-        let check = check_shop(&dir, false);
+        let check = check_shop(&dir, false, None);
         assert_eq!(check.problems.len(), 3, "{:?}", check.problems);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1793,19 +1935,19 @@ Then give the planner the task.
             _ => Some(text.into()),
         };
         let dir = official_dir("stale", stale);
-        let check = check_shop(&dir, false);
+        let check = check_shop(&dir, false, None);
         assert_eq!((check.problems.len(), check.index_stale), (0, true));
         assert!(std::fs::read_to_string(dir.join("index.json")).unwrap().contains("0.9.0"), "written without --write");
-        assert!(!check_shop(&dir, true).index_stale);
+        assert!(!check_shop(&dir, true, None).index_stale);
         assert_eq!(std::fs::read_to_string(dir.join("index.json")).unwrap(), INDEX);
-        assert_eq!(check_shop(&dir, false), ShopCheck { name: Some("mirador-teams".into()), teams: 1, problems: vec![], index: Some(INDEX.into()), index_stale: false });
+        assert_eq!(check_shop(&dir, false, None), ShopCheck { name: Some("mirador-teams".into()), teams: 1, problems: vec![], index: Some(INDEX.into()), index_stale: false });
         std::fs::remove_file(dir.join("index.json")).unwrap();
-        assert!(check_shop(&dir, false).index_stale, "a missing index");
+        assert!(check_shop(&dir, false, None).index_stale, "a missing index");
         let _ = std::fs::remove_dir_all(&dir);
 
         let dir = official_dir("stale-and-more", stale);
         std::fs::write(dir.join("teams/notes.txt"), "x").unwrap();
-        let check = check_shop(&dir, true);
+        let check = check_shop(&dir, true, None);
         assert!(check.index_stale && !check.problems.is_empty());
         assert!(std::fs::read_to_string(dir.join("index.json")).unwrap().contains("0.9.0"), "written beside another problem");
         let _ = std::fs::remove_dir_all(&dir);

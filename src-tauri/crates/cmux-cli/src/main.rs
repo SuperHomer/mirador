@@ -892,6 +892,10 @@ enum ShopAction {
         /// problem.
         #[arg(long)]
         write: bool,
+        /// A git ref to compare with, as a pull request's base
+        /// (origin/main): a team changed since must raise its version.
+        #[arg(long, value_name = "REF")]
+        base: Option<String>,
     },
 }
 
@@ -1670,7 +1674,7 @@ fn run(cli: Cli) -> Result<(), String> {
             ShopAction::List => Request::ShopList,
             ShopAction::Add { url } => Request::ShopAdd { url },
             ShopAction::Remove { name } => Request::ShopRemove { name },
-            ShopAction::Check { dir, write } => return shop_check(&dir, write),
+            ShopAction::Check { dir, write, base } => return shop_check(&dir, write, base.as_deref()),
         },
         Command::Computer { action } => match action {
             ComputerAction::List => Request::ComputerList,
@@ -3209,8 +3213,8 @@ fn shop_lines(shops: &[cmux_protocol::Shop]) -> Vec<String> {
 }
 
 /// `mira shop check`, run here with no Mirador: a shop's CI has none.
-fn shop_check(dir: &std::path::Path, write: bool) -> Result<(), String> {
-    let check = cmux_core::shop::check_shop(dir, write);
+fn shop_check(dir: &std::path::Path, write: bool, base: Option<&str>) -> Result<(), String> {
+    let check = cmux_core::shop::check_shop(dir, write, base);
     let lines = shop_check_lines(&check, write);
     for line in &lines {
         println!("{line}");
@@ -4457,12 +4461,14 @@ mod tests {
         assert_eq!(name, "acme");
         assert!(matches!(parse(&["shop", "list"]), Command::Shop { action: ShopAction::List }));
         assert!(Cli::try_parse_from(["mira", "shop", "add"]).is_err());
-        let Command::Shop { action: ShopAction::Check { dir, write } } = parse(&["shop", "check"]) else { panic!() };
-        assert_eq!((dir, write), (std::path::PathBuf::from("."), false));
-        let Command::Shop { action: ShopAction::Check { dir, write } } = parse(&["shop", "check", "teams-repo", "--write"]) else {
+        let Command::Shop { action: ShopAction::Check { dir, write, base } } = parse(&["shop", "check"]) else { panic!() };
+        assert_eq!((dir, write, base), (std::path::PathBuf::from("."), false, None));
+        let Command::Shop { action: ShopAction::Check { dir, write, base } } =
+            parse(&["shop", "check", "teams-repo", "--write", "--base", "origin/main"])
+        else {
             panic!()
         };
-        assert_eq!((dir, write), (std::path::PathBuf::from("teams-repo"), true));
+        assert_eq!((dir, write, base.as_deref()), (std::path::PathBuf::from("teams-repo"), true, Some("origin/main")));
     }
 
     #[test]
