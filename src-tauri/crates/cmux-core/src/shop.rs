@@ -882,6 +882,7 @@ pub fn publish_branch(dir: &Path, bundle: &Bundle, bump: Bump, description: Opti
     }
     let was_on = git_must(dir, &["branch", "--show-current"])?;
     let was_on = (!was_on.is_empty()).then_some(was_on);
+    let start = git_must(dir, &["rev-parse", "HEAD"])?;
     let published = publish_team(dir, bundle, bump, description)?;
     let folder = published.folder.clone();
     let subject = match published.old_version {
@@ -889,17 +890,23 @@ pub fn publish_branch(dir: &Path, bundle: &Bundle, bump: Bump, description: Opti
         Some(_) => format!("Update {} to {version}", bundle.team),
     };
     let before = was_on.as_deref().map_or("the commit it was on".to_string(), |b| format!("branch {b}"));
-    let left = |e: String, on: &str, staged: bool| {
+    let back = match &was_on {
+        Some(b) => format!("git switch {b}"),
+        None => format!("git switch --detach {start}"),
+    };
+    let left = |e: String, on: &str, staged: bool, switched: bool| {
         let staged = if staged { " and staged" } else { "" };
+        let off = if switched { format!(", then {back} && git branch -D {branch}") } else { String::new() };
         format!(
             "{e}\n{folder} and index.json are written{staged}, not committed, on {on}: commit them with git commit, \
-             or put the clone back with git restore --staged --worktree . and git clean -fd -- {folder}"
+             or put the clone back with git restore --staged --worktree . and git clean -fd -- {folder}{off}"
         )
     };
-    git_must(dir, &["switch", "-q", "-c", &branch]).map_err(|e| left(e, &before, false))?;
+    git_must(dir, &["switch", "-q", "-c", &branch]).map_err(|e| left(e, &before, false, false))?;
     let on = format!("branch {branch}");
-    git_must(dir, &["add", "--", &folder, "index.json"]).map_err(|e| left(e, &on, false))?;
-    git_must(dir, &["commit", "-q", "-m", &subject, "-m", "Published with mira team publish."]).map_err(|e| left(e, &on, true))?;
+    git_must(dir, &["add", "--", &folder, "index.json"]).map_err(|e| left(e, &on, false, true))?;
+    let commit = ["commit", "-q", "-m", &subject, "-m", "Published with mira team publish."];
+    git_must(dir, &commit).map_err(|e| left(e, &on, true, true))?;
     let commit = git_must(dir, &["rev-parse", "HEAD"])?;
     Ok(PublishedBranch { published, branch, commit, was_on })
 }
@@ -1731,7 +1738,8 @@ mod tests {
     /// git as a test runs it: never with the person's own config or
     /// identity, which would make a test pass or fail by their computer.
     pub(super) fn without_the_persons_config(git: &mut std::process::Command) {
-        let empty = std::env::temp_dir().join(format!("mira-shop-{}-gitconfig", std::process::id()));
+        // One file for every run, left empty: nothing writes to it.
+        let empty = std::env::temp_dir().join("mira-shop-tests-gitconfig");
         if !empty.exists() {
             std::fs::write(&empty, "").unwrap();
         }
