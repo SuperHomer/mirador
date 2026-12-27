@@ -12,6 +12,9 @@ const COMMANDS = [
   'mira team cost squad',
   'mira team export squad',
   'mira team import squad.mirador-team.json',
+  'mira shop add https://git.example.com/acme/teams',
+  'mira team browse',
+  'mira team install mirador-teams/omakase-claude',
   'mira usage',
   'mira gpu',
   'mira agent board',
@@ -83,6 +86,9 @@ export default function CliShowcase() {
           <div><span style={{ color: "var(--muted)" }}>$</span> mira team cost <span style={{ color: "var(--mauve)" }}>squad</span><span style={{ color: "var(--muted)" }}>       # what it costs to start, and a turn</span></div>
           <div><span style={{ color: "var(--muted)" }}>$</span> mira team export <span style={{ color: "var(--mauve)" }}>squad</span><span style={{ color: "var(--muted)" }}>     # the team as one file, to share</span></div>
           <div><span style={{ color: "var(--muted)" }}>$</span> mira team import <span style={{ color: "var(--green)" }}>squad.mirador-team.json</span><span style={{ color: "var(--muted)" }}> # what it installs; --yes does</span></div>
+          <div><span style={{ color: "var(--muted)" }}>$</span> mira shop add <span style={{ color: "var(--green)" }}>https://git.example.com/acme/teams</span><span style={{ color: "var(--muted)" }}> # a team shop: any git repo</span></div>
+          <div><span style={{ color: "var(--muted)" }}>$</span> mira team browse<span style={{ color: "var(--muted)" }}>           # the teams your shops offer</span></div>
+          <div><span style={{ color: "var(--muted)" }}>$</span> mira team install <span style={{ color: "var(--mauve)" }}>mirador-teams/omakase-claude</span><span style={{ color: "var(--muted)" }}> # its plan, at the shop's commit</span></div>
           <div><span style={{ color: "var(--muted)" }}>$</span> mira usage<span style={{ color: "var(--muted)" }}>                 # your plans, limits and tokens</span></div>
           <div><span style={{ color: "var(--muted)" }}>$</span> mira gpu<span style={{ color: "var(--muted)" }}>                   # this computer's GPUs</span></div>
           <div><span style={{ color: "var(--muted)" }}>$</span> mira agent board<span style={{ color: "var(--muted)" }}>           # who is doing what</span></div>

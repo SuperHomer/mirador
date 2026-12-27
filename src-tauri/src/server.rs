@@ -686,6 +686,10 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
             let (plan, problem) = crate::teams::team_import(&state, &bundle, repo, rename.as_deref(), yes, pane_id)?;
             Ok(json!({ "plan": plan, "problem": problem }))
         }
+        // Fetches, as ShopAdd does, on this connection's own thread.
+        Request::TeamInstall { from, team, repo, rename, yes, pane_id } => {
+            crate::teams::team_install(&state, &from, &team, repo, rename.as_deref(), yes, pane_id)
+        }
         Request::TaskList { all, pane_id } => Ok(json!({ "cards": crate::tasks::list(&state, all, pane_id)? })),
         Request::Recap { hours } => Ok(json!({ "recap": crate::tasks::recap(&state, hours)? })),
         Request::Next { hours } => Ok(json!({ "next": crate::tasks::next(&state, hours)? })),
@@ -1040,6 +1044,43 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
             };
             #[cfg(not(windows))]
             Ok(json!({ "check": cmux_core::ssh::check_computer(&host, &dir, env!("CARGO_PKG_VERSION"))? }))
+        }
+        Request::ShopList => Ok(json!({ "shops": cmux_core::config::shops_in(&crate::settings::saved_config()?) })),
+        // A fetch over the network: on this connection's own thread, and
+        // holding nothing of the app's, so no other request waits on it.
+        Request::ShopAdd { url } => {
+            let (shop, teams) = cmux_core::config::settings::add_shop(&url)?;
+            Ok(json!({ "shop": shop, "url": url.trim(), "teams": teams }))
+        }
+        // Fetches, as ShopAdd does, on this connection's own thread.
+        Request::TeamBrowse { shop } => {
+            let shops = cmux_core::config::shops_in(&crate::settings::saved_config()?);
+            let browsed = match shop {
+                Some(name) => {
+                    let Some(shop) = shops.iter().find(|s| s.name == name.trim()) else {
+                        let names: Vec<&str> = shops.iter().map(|s| s.name.as_str()).collect();
+                        return Err(format!("there is no shop `{}`: the shops are {}", name.trim(), names.join(", ")));
+                    };
+                    vec![cmux_core::shop::browse(shop)?]
+                }
+                None => shops
+                    .iter()
+                    .map(|shop| {
+                        cmux_core::shop::browse(shop).unwrap_or_else(|error| cmux_protocol::BrowsedShop {
+                            name: shop.name.clone(),
+                            url: shop.url.clone(),
+                            commit: None,
+                            teams: Vec::new(),
+                            error: Some(error),
+                        })
+                    })
+                    .collect(),
+            };
+            Ok(json!({ "browsed": browsed }))
+        }
+        Request::ShopRemove { name } => {
+            cmux_core::config::settings::remove_shop(&name)?;
+            Ok(Value::Null)
         }
         Request::SshForward {
             pane_id,

@@ -1017,6 +1017,24 @@ pub enum Request {
         #[serde(default)]
         pane_id: Option<String>,
     },
+    /// [`TeamImport`] for the team `team` of a shop: `from` is a listed
+    /// shop's name, or a git URL, which is not added to the list. The shop
+    /// is fetched and the team's folder checked first. Answers the import's
+    /// `plan` and `problem`, plus `team`, `shop` (its name when listed), `url`,
+    /// `commit`, `version` and `license`. With `yes`, the install's pin is
+    /// written beside the team file.
+    TeamInstall {
+        from: String,
+        team: String,
+        #[serde(default)]
+        repo: bool,
+        #[serde(default)]
+        rename: Option<String>,
+        #[serde(default)]
+        yes: bool,
+        #[serde(default)]
+        pane_id: Option<String>,
+    },
     /// Saves one agent's conversation: `name` as `AgentSend` finds it,
     /// else `pane_id`'s, as `save_as` (what it goes by, by default).
     AgentSave {
@@ -1255,6 +1273,22 @@ pub enum Request {
         host: Option<String>,
         #[serde(default)]
         dir: Option<String>,
+    },
+    /// The team shops, the official one first: `shops`.
+    ShopList,
+    /// Fetches the shop at `url`, a git remote, and saves it under the
+    /// name its `shop.json` gives. Answers what was added: `shop` (its
+    /// `shop.json`), `url` and `teams`, how many its index lists.
+    ShopAdd { url: String },
+    /// Removes the saved shop `name`; the official one cannot be.
+    ShopRemove { name: String },
+    /// The teams of the shop `shop`, or of every shop in order, each
+    /// fetched: `browsed`, a [`BrowsedShop`] each. One that cannot be
+    /// fetched or read has its error in its entry; a shop named that
+    /// cannot is the request's error.
+    TeamBrowse {
+        #[serde(default)]
+        shop: Option<String>,
     },
     /// Forward (or cancel) `localhost:<port>` → remote's `localhost:<port>`
     /// over a remote pane's ControlMaster.
@@ -2296,6 +2330,74 @@ pub struct RoleGrant {
     pub mcp: Option<Vec<String>>,
     pub plugins: Option<Vec<String>>,
     pub skills: Option<Vec<String>>,
+}
+
+/// A team shop in the shop list (`shops` in mirador.json): the name its
+/// `shop.json` gave it when it was added, and the git URL it is fetched
+/// from. Fields default, as `Computer`'s do, so a bad entry is dropped by
+/// `config::shops_in` rather than failing the file.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Shop {
+    pub name: String,
+    pub url: String,
+}
+
+/// A team shop, as its `shop.json` describes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShopInfo {
+    pub name: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maintainer: Option<String>,
+    /// An SPDX id, covering every team that names none of its own.
+    pub license: String,
+}
+
+/// A team as a shop's `index.json` lists it, for browsing. The fields are
+/// in the index's key order: a generated index is compared byte for byte.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShopTeam {
+    pub name: String,
+    pub description: String,
+    pub version: String,
+    pub license: String,
+    /// Its folder in the shop: `teams/<name>`.
+    pub path: String,
+    pub members: Vec<ShopMember>,
+    pub harnesses: Vec<String>,
+    pub models: Vec<String>,
+}
+
+/// One shop as `team browse` gives it: its teams at the commit fetched,
+/// or why it could not be read (`error`, with no commit or teams).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowsedShop {
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub commit: Option<String>,
+    #[serde(default)]
+    pub teams: Vec<ShopTeam>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// One member of a [`ShopTeam`]. A member on a built-in role has no
+/// harness or model in the index: the reader fills them from its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShopMember {
+    pub name: String,
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub lead: bool,
 }
 
 /// What the editor's team form sets in a team file: `teams::set_team_fields`.

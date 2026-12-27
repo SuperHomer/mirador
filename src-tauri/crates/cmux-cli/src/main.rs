@@ -296,6 +296,11 @@ enum Command {
         #[command(subcommand)]
         action: ComputerAction,
     },
+    /// Team shops: git repositories of teams, saved in mirador.json.
+    Shop {
+        #[command(subcommand)]
+        action: ShopAction,
+    },
     /// Send a notification (prints OSC 777; works from inside any pane,
     /// even over SSH). Use --socket to target the app directly instead.
     Notify {
@@ -524,6 +529,29 @@ enum TeamAction {
         #[arg(short, long)]
         output: Option<String>,
     },
+    /// Install a team from a shop: SHOP/TEAM for a listed shop, or a git
+    /// URL and TEAM for one not added. First what it would write and what
+    /// each of its roles may use, as `team import` shows; with --yes, the
+    /// files, and a pin of the commit beside the team file.
+    Install {
+        from: String,
+        team: Option<String>,
+        /// Into this repository's .mirador instead, shared through git. A
+        /// repository's role cannot allow tools or pick a Codex profile.
+        #[arg(long)]
+        repo: bool,
+        /// Install every file as <PREFIX>-<name>, beside files of the
+        /// same names.
+        #[arg(long)]
+        rename: Option<String>,
+        /// Write the files.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// The teams of a shop, or of every shop (`mira shop list`), each
+    /// fetched now: per team its version, license, description and
+    /// members.
+    Browse { shop: Option<String> },
     /// Install a team from a file `team export` wrote, into your config
     /// directory: first what it would write, and what each of its roles
     /// may use; with --yes, the files. Nothing already there is
@@ -842,6 +870,17 @@ enum SshAction {
         #[arg(long)]
         pane: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum ShopAction {
+    /// The shops, the official one first: name and URL, one per line.
+    List,
+    /// Fetch the shop at URL, a git remote (https://, ssh:// or
+    /// user@host:path), and save it under the name its shop.json gives.
+    Add { url: String },
+    /// Remove a saved shop. The official one is always listed.
+    Remove { name: String },
 }
 
 #[derive(Subcommand)]
@@ -1469,32 +1508,42 @@ fn run(cli: Cli) -> Result<(), String> {
                 println!("Wrote team `{team}` to {path}");
                 return Ok(());
             }
+            TeamAction::Browse { shop } => {
+                let resp = send_request(Request::TeamBrowse { shop })?;
+                if cli.json || !resp.ok {
+                    return render(resp, cli.json, false, None);
+                }
+                let browsed: Vec<cmux_protocol::BrowsedShop> =
+                    serde_json::from_value(resp.data.unwrap_or_default()["browsed"].clone())
+                        .map_err(|e| format!("bad response: {e}"))?;
+                for line in browse_lines(&browsed) {
+                    println!("{line}");
+                }
+                let failed: Vec<&str> = browsed.iter().filter(|b| b.error.is_some()).map(|b| b.name.as_str()).collect();
+                return match failed.is_empty() {
+                    true => Ok(()),
+                    false => Err(format!("could not browse {}", failed.join(", "))),
+                };
+            }
             TeamAction::Import { file, repo, rename, yes } => {
                 let bundle = std::fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?;
                 let resp = send_request(Request::TeamImport { bundle, repo, rename, yes, pane_id: own_pane() })?;
                 if cli.json || !resp.ok {
                     return render(resp, cli.json, false, None);
                 }
+                return finish_import(&resp.data.unwrap_or_default(), yes);
+            }
+            TeamAction::Install { from, team, repo, rename, yes } => {
+                let (from, team) = install_source(&from, team.as_deref())?;
+                let resp = send_request(Request::TeamInstall { from, team, repo, rename, yes, pane_id: own_pane() })?;
+                if cli.json || !resp.ok {
+                    return render(resp, cli.json, false, None);
+                }
                 let data = resp.data.unwrap_or_default();
-                let plan: cmux_protocol::TeamImportPlan =
-                    serde_json::from_value(data["plan"].clone()).map_err(|_| "the app sent no import plan")?;
-                for line in import_plan_lines(&plan) {
+                for line in install_lines(&data) {
                     println!("{line}");
                 }
-                if !yes {
-                    if plan.files.iter().any(|f| f.state == cmux_protocol::PlannedState::Conflict) {
-                        return Err("nothing was installed: a file above is already there with another text — \
-                                    import with --rename <prefix> to install the team beside it"
-                            .into());
-                    }
-                    return Err("nothing was installed: run it again with --yes to install it".into());
-                }
-                let written = plan.files.iter().filter(|f| f.state == cmux_protocol::PlannedState::New).count();
-                println!("\nInstalled team `{}`: {written} file(s) written.", plan.team);
-                return match data["problem"].as_str() {
-                    Some(problem) => Err(format!("team `{}` cannot start: {problem}", plan.team)),
-                    None => Ok(()),
-                };
+                return finish_import(&data, yes);
             }
         },
         Command::Task { action } => match action {
@@ -1604,6 +1653,11 @@ fn run(cli: Cli) -> Result<(), String> {
                 port,
                 cancel: true,
             },
+        },
+        Command::Shop { action } => match action {
+            ShopAction::List => Request::ShopList,
+            ShopAction::Add { url } => Request::ShopAdd { url },
+            ShopAction::Remove { name } => Request::ShopRemove { name },
         },
         Command::Computer { action } => match action {
             ComputerAction::List => Request::ComputerList,
@@ -1952,6 +2006,18 @@ fn render(resp: ResponseEnvelope, raw_json: bool, quiet: bool, empty_note: Optio
                 }
                 for h in hosts {
                     println!("{}", h.as_str().unwrap_or(""));
+                }
+            } else if let Some(shops) = map.get("shops") {
+                let shops: Vec<cmux_protocol::Shop> =
+                    serde_json::from_value(shops.clone()).map_err(|e| format!("bad response: {e}"))?;
+                for line in shop_lines(&shops) {
+                    println!("{line}");
+                }
+            } else if let (Some(shop), Some(url)) = (map.get("shop"), map.get("url").and_then(|v| v.as_str())) {
+                let shop: cmux_protocol::ShopInfo =
+                    serde_json::from_value(shop.clone()).map_err(|e| format!("bad response: {e}"))?;
+                for line in added_shop_lines(&shop, url, map["teams"].as_u64().unwrap_or(0)) {
+                    println!("{line}");
                 }
             } else if let Some(computers) = map.get("computers").or_else(|| map.get("computer")) {
                 // A list, or the one computer saved: a line each.
@@ -2428,6 +2494,95 @@ fn defined_teams(json: bool) -> Result<(), String> {
         println!("{line}");
     }
     Ok(())
+}
+
+/// The rest of `team import` and `team install` once the app answered:
+/// the plan, then why nothing was installed, or what was.
+fn finish_import(data: &serde_json::Value, yes: bool) -> Result<(), String> {
+    let plan: cmux_protocol::TeamImportPlan =
+        serde_json::from_value(data["plan"].clone()).map_err(|_| "the app sent no import plan")?;
+    for line in import_plan_lines(&plan) {
+        println!("{line}");
+    }
+    if !yes {
+        if plan.files.iter().any(|f| f.state == cmux_protocol::PlannedState::Conflict) {
+            return Err("nothing was installed: a file above is already there with another text — \
+                        import with --rename <prefix> to install the team beside it"
+                .into());
+        }
+        return Err("nothing was installed: run it again with --yes to install it".into());
+    }
+    let written = plan.files.iter().filter(|f| f.state == cmux_protocol::PlannedState::New).count();
+    println!("\nInstalled team `{}`: {written} file(s) written.", plan.team);
+    match data["problem"].as_str() {
+        Some(problem) => Err(format!("team `{}` cannot start: {problem}", plan.team)),
+        None => Ok(()),
+    }
+}
+
+/// `team install`'s two forms: `<shop>/<team>`, or a URL and a team.
+fn install_source(from: &str, team: Option<&str>) -> Result<(String, String), String> {
+    if let Some(team) = team {
+        return Ok((from.into(), team.into()));
+    }
+    match from.split_once('/') {
+        Some((shop, team)) if cmux_core::roles::is_name(shop) && cmux_core::roles::is_name(team) => Ok((shop.into(), team.into())),
+        _ => Err(format!("`{from}` is not <shop>/<team>: give a listed shop and a team, or a URL and a team")),
+    }
+}
+
+/// What `team install` says above the import plan: where the team comes
+/// from, at which commit, and what trusting it means.
+fn install_lines(data: &serde_json::Value) -> Vec<String> {
+    let text = |key: &str| data[key].as_str().unwrap_or_default().to_string();
+    let (team, url, commit) = (text("team"), text("url"), text("commit"));
+    let shop = data["shop"].as_str();
+    let short = &commit[..commit.len().min(7)];
+    let trust = match shop {
+        Some(cmux_core::shop::OFFICIAL_NAME) => "\"in the official shop\" means reviewed, not safe".to_string(),
+        Some(_) => "this one is from a shop you added".to_string(),
+        None => format!("this one is from {url}"),
+    };
+    vec![
+        format!("{team} {} from {} at {short}, {}", text("version"), shop.unwrap_or(&url), text("license")),
+        format!("A team is prompts and permissions: {trust}. Read the roles before --yes."),
+        String::new(),
+    ]
+}
+
+/// `team browse`: per shop a header (name, URL, short commit) or its
+/// error, then per team its name, version and license, its description,
+/// and a member a line with the lead marked.
+fn browse_lines(browsed: &[cmux_protocol::BrowsedShop]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (i, shop) in browsed.iter().enumerate() {
+        if i > 0 {
+            out.push(String::new());
+        }
+        let commit = shop.commit.as_deref().map(|c| format!(" @ {}", &c[..c.len().min(7)])).unwrap_or_default();
+        out.push(format!("{}  {}{commit}", shop.name, shop.url));
+        if let Some(error) = &shop.error {
+            out.extend(error.lines().map(|l| format!("  error: {l}")));
+            continue;
+        }
+        if shop.teams.is_empty() {
+            out.push("  (no teams)".into());
+        }
+        for team in &shop.teams {
+            out.push(format!("  {}  {}  {}", team.name, team.version, team.license));
+            out.push(format!("    {}", team.description));
+            for m in &team.members {
+                let runs = match (&m.harness, &m.model) {
+                    (Some(h), Some(model)) => format!("{h}/{model}"),
+                    (Some(h), None) => h.clone(),
+                    (None, _) => "?".into(),
+                };
+                let lead = if m.lead { "  (lead)" } else { "" };
+                out.push(format!("    {:<14}  {:<24}  {runs}{lead}", m.name, m.role));
+            }
+        }
+    }
+    out
 }
 
 /// What `team import` writes, a file per line with what it finds there;
@@ -3027,6 +3182,28 @@ fn render_runs(data: &serde_json::Value) {
             run["paneId"].as_str().unwrap_or(""),
         );
     }
+}
+
+/// A shop a line: name and URL, the official one marked.
+fn shop_lines(shops: &[cmux_protocol::Shop]) -> Vec<String> {
+    shops
+        .iter()
+        .map(|s| match s.name == cmux_core::shop::OFFICIAL_NAME && s.url == cmux_core::shop::OFFICIAL_URL {
+            true => format!("{}\t{}\t(official)", s.name, s.url),
+            false => format!("{}\t{}", s.name, s.url),
+        })
+        .collect()
+}
+
+/// What `shop add` added, as its shop.json says.
+fn added_shop_lines(shop: &cmux_protocol::ShopInfo, url: &str, teams: u64) -> Vec<String> {
+    let by = shop.maintainer.as_deref().map(|m| format!(", by {m}")).unwrap_or_default();
+    let teams = if teams == 1 { "1 team".to_string() } else { format!("{teams} teams") };
+    vec![
+        format!("Added shop `{}`{by}: {}", shop.name, shop.description),
+        format!("  {teams}, license {}", shop.license),
+        format!("  {url}"),
+    ]
 }
 
 /// A computer's test as `mira computer test` shows it, a line each, as
@@ -4225,6 +4402,151 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(["mira"].iter().chain(refused)).is_err(), "{refused:?}");
         }
+    }
+
+    #[test]
+    fn shops_are_listed_added_and_removed() {
+        let Command::Shop { action: ShopAction::Add { url } } = parse(&["shop", "add", "git@git.acme.example:teams.git"]) else {
+            panic!()
+        };
+        assert_eq!(url, "git@git.acme.example:teams.git");
+        let Command::Shop { action: ShopAction::Remove { name } } = parse(&["shop", "remove", "acme"]) else { panic!() };
+        assert_eq!(name, "acme");
+        assert!(matches!(parse(&["shop", "list"]), Command::Shop { action: ShopAction::List }));
+        assert!(Cli::try_parse_from(["mira", "shop", "add"]).is_err());
+    }
+
+    #[test]
+    fn a_team_installs_from_shop_slash_team_or_a_url_and_a_team() {
+        let Command::Team { action: TeamAction::Install { from, team, yes, .. } } =
+            parse(&["team", "install", "mirador-teams/omakase-claude", "--yes"])
+        else {
+            panic!()
+        };
+        assert_eq!((from.as_str(), team, yes), ("mirador-teams/omakase-claude", None, true));
+        assert_eq!(install_source(&from, None), Ok(("mirador-teams".into(), "omakase-claude".into())));
+        let url = "https://git.example.com/me/teams";
+        assert_eq!(install_source(url, Some("squad")), Ok((url.into(), "squad".into())));
+        assert!(install_source(url, None).unwrap_err().contains("is not <shop>/<team>"));
+        assert!(install_source("mirador-teams", None).is_err());
+    }
+
+    /// Where the team comes from and at which commit, then what trusting
+    /// it means, said for the official shop, a shop added, and a URL.
+    #[test]
+    fn an_install_says_where_from_and_what_trusting_it_means() {
+        let data = |shop: serde_json::Value| {
+            serde_json::json!({
+                "team": "omakase-claude", "shop": shop, "url": "https://github.com/SuperHomer/mirador-teams",
+                "commit": "02e6eae0123456789abcdef0123456789abcdef0", "version": "1.0.0", "license": "MIT",
+                "plan": { "team": "acme-omakase-claude" },
+            })
+        };
+        assert_eq!(
+            install_lines(&data(serde_json::json!("mirador-teams"))),
+            [
+                "omakase-claude 1.0.0 from mirador-teams at 02e6eae, MIT",
+                "A team is prompts and permissions: \"in the official shop\" means reviewed, not safe. Read the roles before --yes.",
+                "",
+            ]
+        );
+        assert_eq!(
+            install_lines(&data(serde_json::json!("acme")))[1],
+            "A team is prompts and permissions: this one is from a shop you added. Read the roles before --yes."
+        );
+        let lines = install_lines(&data(serde_json::Value::Null));
+        assert_eq!(lines[0], "omakase-claude 1.0.0 from https://github.com/SuperHomer/mirador-teams at 02e6eae, MIT");
+        assert_eq!(
+            lines[1],
+            "A team is prompts and permissions: this one is from https://github.com/SuperHomer/mirador-teams. Read the roles before --yes."
+        );
+    }
+
+    /// A browsed shop's teams under its header, and a shop that failed
+    /// with its error, the others still shown.
+    #[test]
+    fn a_browse_shows_each_shops_teams_or_its_error() {
+        let member = |name: &str, role: &str, harness: Option<&str>, model: Option<&str>, lead| cmux_protocol::ShopMember {
+            name: name.into(),
+            role: role.into(),
+            harness: harness.map(Into::into),
+            model: model.map(Into::into),
+            lead,
+        };
+        let team = cmux_protocol::ShopTeam {
+            name: "omakase-claude".into(),
+            description: "A planner, a worker and a Claude Code reviewer, working the Rails doctrine's way".into(),
+            version: "1.0.0".into(),
+            license: "MIT".into(),
+            path: "teams/omakase-claude".into(),
+            members: vec![
+                member("planner", "omakase-planner", Some("claude"), Some("claude-opus-5-6"), true),
+                member("worker", "omakase-worker", Some("claude"), Some("claude-opus-5-6"), false),
+                member("reviewer", "omakase-claude-reviewer", Some("claude"), Some("claude-fable-5-2"), false),
+                member("odd", "gone", None, None, false),
+            ],
+            harnesses: vec!["claude".into()],
+            models: vec!["claude-fable-5-2".into()],
+        };
+        let browsed = [
+            cmux_protocol::BrowsedShop {
+                name: "mirador-teams".into(),
+                url: "https://github.com/SuperHomer/mirador-teams".into(),
+                commit: Some("02e6eae0123456789abcdef0123456789abcdef0".into()),
+                teams: vec![team],
+                error: None,
+            },
+            cmux_protocol::BrowsedShop {
+                name: "acme".into(),
+                url: "git@git.acme.example:teams.git".into(),
+                commit: None,
+                teams: Vec::new(),
+                error: Some("fatal: Could not read from remote repository.\nThe host refused ssh: …".into()),
+            },
+        ];
+        let lines = browse_lines(&browsed);
+        assert_eq!(
+            lines,
+            [
+                "mirador-teams  https://github.com/SuperHomer/mirador-teams @ 02e6eae",
+                "  omakase-claude  1.0.0  MIT",
+                "    A planner, a worker and a Claude Code reviewer, working the Rails doctrine's way",
+                "    planner         omakase-planner           claude/claude-opus-5-6  (lead)",
+                "    worker          omakase-worker            claude/claude-opus-5-6",
+                "    reviewer        omakase-claude-reviewer   claude/claude-fable-5-2",
+                "    odd             gone                      ?",
+                "",
+                "acme  git@git.acme.example:teams.git",
+                "  error: fatal: Could not read from remote repository.",
+                "  error: The host refused ssh: …",
+            ]
+        );
+        let Command::Team { action: TeamAction::Browse { shop } } = parse(&["team", "browse", "acme"]) else { panic!() };
+        assert_eq!(shop.as_deref(), Some("acme"));
+        assert!(matches!(parse(&["team", "browse"]), Command::Team { action: TeamAction::Browse { shop: None } }));
+    }
+
+    /// The list marks the official shop; an add says what was added.
+    #[test]
+    fn a_shop_prints_its_name_and_url() {
+        let shop = |name: &str, url: &str| cmux_protocol::Shop { name: name.into(), url: url.into() };
+        let shops = [shop("mirador-teams", "https://github.com/SuperHomer/mirador-teams"), shop("acme", "git@acme.example:t.git")];
+        assert_eq!(
+            shop_lines(&shops),
+            ["mirador-teams\thttps://github.com/SuperHomer/mirador-teams\t(official)", "acme\tgit@acme.example:t.git"]
+        );
+        let info = cmux_protocol::ShopInfo {
+            name: "acme".into(),
+            description: "Acme's teams".into(),
+            maintainer: Some("Platform".into()),
+            license: "MIT".into(),
+        };
+        assert_eq!(
+            added_shop_lines(&info, "git@acme.example:t.git", 2),
+            ["Added shop `acme`, by Platform: Acme's teams", "  2 teams, license MIT", "  git@acme.example:t.git"]
+        );
+        let info = cmux_protocol::ShopInfo { maintainer: None, ..info };
+        assert_eq!(added_shop_lines(&info, "u", 1)[..2], ["Added shop `acme`: Acme's teams", "  1 team, license MIT"]);
     }
 
     /// A computer's test as `computer test` prints it: reached and its

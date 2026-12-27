@@ -949,6 +949,68 @@ the plan and the problem; the app reads no file it is pointed at, so a
 bundle goes as its text. The agent editor does the same with Export… on a
 team's page and Import… beside Teams, through the system's file dialogs.
 
+### Team shops
+
+```bash
+mira shop list                                   # name and URL, the official one marked; --json for the data
+mira shop add git@git.example.com:platform/teams.git
+mira shop remove platform-teams
+mira team browse                                 # every shop's teams; or one: mira team browse mirador-teams
+mira team install mirador-teams/omakase-claude   # the plan; --yes installs it
+mira team install https://git.example.com/me/teams squad   # from a shop not added
+```
+
+A shop is a git repository of teams, on any host, laid out as the
+official shop's README says:
+[SuperHomer/mirador-teams](https://github.com/SuperHomer/mirador-teams),
+listed first and always. `shop add` takes an `https://`, `ssh://` or
+`user@host:path` remote, refuses any other form, fetches it, and saves it
+in mirador.json's `shops` under the name its `shop.json` gives, printing
+that name, its description, maintainer, license, how many teams its index
+lists, and the URL. A shop whose `shop.json` or `index.json` does not
+parse is refused, and so is a name or URL already listed. To change a
+shop's URL, remove it and add it again.
+
+`team browse` fetches each shop again and prints, under its name, URL
+and commit, each team's name, version, license and description, and its
+members with their role, harness and model, the lead marked. A member on
+a role that ships with Mirador shows this Mirador's harness and model
+for it: the shop's index leaves them out. A shop that cannot be fetched
+or read shows its error and the others still print; the exit code is
+then 1. Over the socket: `{"cmd":"team_browse","shop":null}` answers
+`browsed`, an entry per shop with `name`, `url`, `commit` and `teams`,
+or `error`.
+
+`team install` fetches the shop, reads the team's own folder and checks
+that the index says what it does (the folder's files are what is
+installed, never the index's description of them), then goes on as
+`team import` does, with its `--repo`, `--rename`, `--yes` and `--json`.
+Above the plan it says where the team comes from and what trusting it
+means:
+
+```
+omakase-claude 1.0.0 from mirador-teams at 02e6eae, MIT
+A team is prompts and permissions: "in the official shop" means reviewed, not safe. Read the roles before --yes.
+```
+
+A team that ships skills, or names skills the user must already have, is
+refused for now: this Mirador does not install a team's skills yet. With
+`--yes`, once installed, a pin is written beside the team file,
+`<teams dir>/<team>.shop.json` (the installed name, after `--rename`):
+`{"url", "commit", "path", "version"}`, what a later update compares
+with. Over the socket:
+`{"cmd":"team_install","from":"mirador-teams","team":"omakase-claude","repo":false,"rename":null,"yes":false}`
+answers the import's `plan` and `problem`, and `team`, `shop` (null for
+a URL), `url`, `commit`, `version` and `license`.
+
+The fetch is plain `git`, so a private shop works through your own git
+credentials: a credential helper for HTTPS, ssh keys or an agent for SSH.
+Mirador stores no token. It fetches where nobody would see a password
+prompt, so a host that asks for one is refused, with git's error and a
+hint saying which to set up. Over the socket: `{"cmd":"shop_list"}`,
+`{"cmd":"shop_add","url":"…"}` (answers `shop`, `url` and `teams`) and
+`{"cmd":"shop_remove","name":"…"}`.
+
 ### Handoffs
 
 ```bash

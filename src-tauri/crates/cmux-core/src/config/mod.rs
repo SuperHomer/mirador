@@ -12,7 +12,7 @@ pub mod wezterm;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use cmux_protocol::{AgentClick, AgentRole, CustomCommand, MarkdownClick, OpensIn, RailPosition, ResolvedColors, ResolvedConfig, UiColors};
+use cmux_protocol::{AgentClick, AgentRole, CustomCommand, Shop, MarkdownClick, OpensIn, RailPosition, ResolvedColors, ResolvedConfig, UiColors};
 use serde::{Deserialize, Serialize};
 
 /// Partial theme extracted from an import source; `None` fields fall back.
@@ -134,6 +134,9 @@ pub struct Config {
     /// Computers agents can work on over SSH, added, changed and removed
     /// from the Computers pane or `mira computer` (`settings`).
     pub computers: Vec<Computer>,
+    /// Team shops added with `mira shop add`, after the official one
+    /// (`shops_in`).
+    pub shops: Vec<Shop>,
     /// Claude Code config directories whose account usage always shows,
     /// each with the name its row goes by (`usage`). Others show once an
     /// agent runs in them.
@@ -794,6 +797,24 @@ pub fn computers_in(cfg: &Config) -> Vec<Computer> {
     computers
 }
 
+/// The team shops: the official one, then each saved one with a name
+/// `roles::is_name` takes and a URL `shop::check_url` does, each trimmed,
+/// that no earlier shop has. The rest are dropped, as computers are.
+pub fn shops_in(cfg: &Config) -> Vec<Shop> {
+    let mut shops = vec![Shop { name: crate::shop::OFFICIAL_NAME.into(), url: crate::shop::OFFICIAL_URL.into() }];
+    for s in &cfg.shops {
+        let s = Shop { name: s.name.trim().into(), url: s.url.trim().into() };
+        if !crate::roles::is_name(&s.name)
+            || crate::shop::check_url(&s.url).is_err()
+            || shops.iter().any(|k| k.name == s.name || k.url == s.url)
+        {
+            continue;
+        }
+        shops.push(s);
+    }
+    shops
+}
+
 /// The usable Claude accounts: a directory, `~` expanded, that is
 /// absolute — anything else would be relative to wherever the app runs —
 /// and that no earlier entry names, each field trimmed. A name may be
@@ -959,6 +980,33 @@ mod tests {
         let cfg: Config = serde_json::from_str(text).expect("the file still parses");
         assert_eq!(cfg.font_size, Some(15.0));
         assert_eq!(computers_in(&cfg), vec![Computer { name: "box".into(), host: "devbox".into(), dir: "~/work".into() }]);
+    }
+
+    /// The official shop comes first and stays; a saved shop with a bad
+    /// name or URL, or one an earlier shop has, is dropped.
+    #[test]
+    fn the_official_shop_is_listed_first_and_bad_shops_are_dropped() {
+        let text = r#"{
+            "fontSize": 15,
+            "shops": [
+                { "name": " acme ", "url": " git@git.acme.example:teams/shop.git " },
+                { "name": "nourl" },
+                { "name": "acme", "url": "https://other.example/shop" },
+                { "name": "again", "url": "git@git.acme.example:teams/shop.git" },
+                { "name": "mirador-teams", "url": "https://fork.example/mirador-teams" },
+                { "name": "copy", "url": "https://github.com/SuperHomer/mirador-teams" },
+                { "name": "local", "url": "/srv/shop.git" },
+                { "name": "my shop", "url": "https://x.example/shop" }
+            ]
+        }"#;
+        let cfg: Config = serde_json::from_str(text).expect("the file still parses");
+        assert_eq!(cfg.font_size, Some(15.0));
+        let shop = |name: &str, url: &str| Shop { name: name.into(), url: url.into() };
+        assert_eq!(
+            shops_in(&cfg),
+            [shop("mirador-teams", "https://github.com/SuperHomer/mirador-teams"), shop("acme", "git@git.acme.example:teams/shop.git")]
+        );
+        assert_eq!(shops_in(&Config::default()).len(), 1, "the official shop with none saved");
     }
 
     /// A Claude account with no directory, a relative one, or one an

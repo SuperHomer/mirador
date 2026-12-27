@@ -1,0 +1,1449 @@
+//! Team shops: a shop is a git repository of teams, on any host, that
+//! Mirador reads with plain `git` (the format is the official shop's
+//! README, <https://github.com/SuperHomer/mirador-teams>).
+//!
+//! A shop's URL comes from the person or from a shared link, and goes to
+//! `git` as an argument. Some forms make git run a command rather than
+//! fetch (`ext::sh -c …`), read a local path, or hand ssh an option
+//! (`-oProxyCommand=…` as a host), so only the remote forms below pass.
+//!
+//! A shop's files are read as text from a fetch and turned into types
+//! here, by the format's rules; nothing from them is used unparsed.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use cmux_protocol::{AgentRole, BrowsedShop, CatalogKind, Shop, ShopInfo, ShopMember, ShopTeam, TeamImportPlan};
+use serde::{Deserialize, Serialize};
+
+use crate::role_files::Kind;
+use crate::roles::is_name;
+use crate::team_bundle::{Bundle, MAX_TEXT};
+
+/// The official shop, always listed first.
+pub const OFFICIAL_NAME: &str = "mirador-teams";
+pub const OFFICIAL_URL: &str = "https://github.com/SuperHomer/mirador-teams";
+
+/// The shop format this Mirador reads: `miradorShop`, `miradorShopIndex`.
+const VERSION: u64 = 1;
+
+const ACCEPTED: &str = "a shop is a git remote: https://host/path, ssh://[user@]host[:port]/path or user@host:path";
+
+/// Whether `url` is a remote a shop may be fetched from: `https://`,
+/// `ssh://` or scp-like `user@host:path`. Anything else is refused with
+/// why, and the forms that are accepted.
+pub fn check_url(url: &str) -> Result<(), String> {
+    let refuse = |why: &str| Err(format!("{why}: {ACCEPTED}"));
+    if url.is_empty() {
+        return refuse("no URL");
+    }
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return refuse("a URL has no spaces or control characters");
+    }
+    if url.starts_with('-') {
+        return refuse("a URL cannot start with `-`");
+    }
+    // `<transport>::<address>` runs a remote helper: `ext::` a command.
+    if let Some((transport, _)) = url.split_once("::") {
+        if !transport.is_empty() && transport.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)) {
+            return refuse(&format!("`{transport}::` is a git transport, not a remote"));
+        }
+    }
+    if let Some((scheme, rest)) = url.split_once("://") {
+        return match scheme {
+            "https" | "ssh" => remote(rest).or_else(|why| refuse(&why)),
+            _ => refuse(&format!("`{scheme}://` is not https or ssh")),
+        };
+    }
+    // scp-like, which git takes only when no `/` comes before the `:`.
+    // The `user@` is required: `C:\x` would otherwise be host `C`.
+    match url.split_once(':') {
+        Some((left, path)) if !left.contains('/') && left.contains('@') => {
+            let (user, host) = left.split_once('@').unwrap_or_default();
+            if user.is_empty() || host.is_empty() || path.is_empty() {
+                return refuse("user@host:path needs a user, a host and a path");
+            }
+            names(user, host).or_else(|why| refuse(&why))
+        }
+        _ => refuse("a local path is not a shop"),
+    }
+}
+
+/// The part after `https://` or `ssh://`: `[user@]host[:port]/path`.
+fn remote(rest: &str) -> Result<(), String> {
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    // git decodes an ssh:// URL before splitting it, so `%2D` is a `-`.
+    if authority.contains('%') {
+        return Err("a user or host cannot be percent-encoded".into());
+    }
+    let (user, host_port) = authority.rsplit_once('@').unwrap_or(("", authority));
+    let (host, port) = host_port.split_once(':').unwrap_or((host_port, ""));
+    if host.is_empty() {
+        return Err("the URL has no host".into());
+    }
+    if host_port.contains(':') && (port.is_empty() || !port.chars().all(|c| c.is_ascii_digit())) {
+        return Err(format!("`{port}` is not a port"));
+    }
+    if path.is_empty() {
+        return Err("the URL has no path".into());
+    }
+    if user.contains(':') {
+        return Err("a URL takes no password: use a git credential helper".into());
+    }
+    names(user, host)
+}
+
+/// ssh takes a host or user beginning with `-` as an option.
+fn names(user: &str, host: &str) -> Result<(), String> {
+    if user.starts_with('-') || host.starts_with('-') {
+        return Err("a user or host cannot start with `-`".into());
+    }
+    Ok(())
+}
+
+/// A team's `team.json`: what people see of its version, and what it
+/// needs that it does not carry.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamMeta {
+    pub version: String,
+    pub description: String,
+    /// An SPDX id overriding the shop's.
+    #[serde(default)]
+    pub license: Option<String>,
+    /// Skills the user must already have.
+    #[serde(default)]
+    pub required_skills: Vec<String>,
+}
+
+/// A shop's `shop.json`.
+pub fn parse_shop(text: &str) -> Result<ShopInfo, String> {
+    let value = versioned("shop.json", "miradorShop", text)?;
+    let shop: ShopInfo = serde_json::from_value(value).map_err(|e| format!("shop.json: {e}"))?;
+    if !is_name(&shop.name) {
+        return Err(format!("shop.json: `{}` is not a shop name", shop.name));
+    }
+    license("shop.json", &shop.license)?;
+    Ok(shop)
+}
+
+/// A shop's `index.json`: its teams, as listed for browsing.
+pub fn parse_index(text: &str) -> Result<Vec<ShopTeam>, String> {
+    #[derive(Deserialize)]
+    struct Index {
+        teams: Vec<ShopTeam>,
+    }
+    let value = versioned("index.json", "miradorShopIndex", text)?;
+    let index: Index = serde_json::from_value(value).map_err(|e| format!("index.json: {e}"))?;
+    let mut seen = BTreeSet::new();
+    for team in &index.teams {
+        if !is_name(&team.name) {
+            return Err(format!("index.json: `{}` is not a team name", team.name));
+        }
+        if team.path != format!("teams/{}", team.name) {
+            return Err(format!("index.json: team `{}` is at `{}`, not `teams/{}`", team.name, team.path, team.name));
+        }
+        if !seen.insert(team.name.as_str()) {
+            return Err(format!("index.json: team `{}` is listed twice", team.name));
+        }
+        version("index.json", &team.version)?;
+        license("index.json", &team.license)?;
+        if let Some(m) = team.members.iter().find(|m| !is_name(&m.name) || !is_name(&m.role)) {
+            return Err(format!("index.json: team `{}` has a member `{}` on role `{}`: not plain names", team.name, m.name, m.role));
+        }
+    }
+    Ok(index.teams)
+}
+
+/// A team folder's `team.json`.
+pub fn parse_team_meta(text: &str) -> Result<TeamMeta, String> {
+    let value = capped("team.json", text)?;
+    let meta: TeamMeta = serde_json::from_value(value).map_err(|e| format!("team.json: {e}"))?;
+    version("team.json", &meta.version)?;
+    if let Some(l) = &meta.license {
+        license("team.json", l)?;
+    }
+    if let Some(skill) = meta.required_skills.iter().find(|s| !is_name(s)) {
+        return Err(format!("team.json: `{skill}` in `requiredSkills` is not a skill name"));
+    }
+    Ok(meta)
+}
+
+/// A team's version is MAJOR.MINOR.PATCH, digits only: what Mirador
+/// compares and shows.
+fn version(file: &str, version: &str) -> Result<(), String> {
+    let parts = version.split('.').collect::<Vec<_>>();
+    if parts.len() != 3 || !parts.iter().all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())) {
+        return Err(format!("{file}: version `{version}` is not MAJOR.MINOR.PATCH"));
+    }
+    Ok(())
+}
+
+fn license(file: &str, license: &str) -> Result<(), String> {
+    if license.trim().is_empty() {
+        return Err(format!("{file}: no `license`: a shop names an SPDX license for its teams"));
+    }
+    Ok(())
+}
+
+/// `text` as JSON, refused unread when larger than a bundle may be, and
+/// refused when any string in it holds a control character: they are
+/// shown to the person, and an escape sequence would draw what it likes.
+fn capped(file: &str, text: &str) -> Result<serde_json::Value, String> {
+    if text.len() > MAX_TEXT {
+        return Err(format!("{file}: larger than {} KB", MAX_TEXT / 1024));
+    }
+    let value = serde_json::from_str(text).map_err(|e| format!("{file}: {e}"))?;
+    match control_char_at(&value, String::new()) {
+        Some(field) => Err(format!("{file}: `{field}` holds a control character")),
+        None => Ok(value),
+    }
+}
+
+/// Where in `value` a string holds a control character, as `teams[0].name`.
+fn control_char_at(value: &serde_json::Value, at: String) -> Option<String> {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => s.chars().any(char::is_control).then_some(at),
+        Value::Array(items) => items.iter().enumerate().find_map(|(i, v)| control_char_at(v, format!("{at}[{i}]"))),
+        Value::Object(fields) => fields.iter().find_map(|(k, v)| {
+            control_char_at(v, if at.is_empty() { k.clone() } else { format!("{at}.{k}") })
+        }),
+        _ => None,
+    }
+}
+
+/// [`capped`], and only in the format version this Mirador reads.
+fn versioned(file: &str, key: &str, text: &str) -> Result<serde_json::Value, String> {
+    let value = capped(file, text)?;
+    match value.get(key).and_then(|v| v.as_u64()) {
+        None => Err(format!("{file}: it has no `{key}` version")),
+        Some(v) if v != VERSION => {
+            Err(format!("{file}: a version {v} shop; this Mirador reads version {VERSION}: update Mirador"))
+        }
+        Some(_) => Ok(value),
+    }
+}
+
+/// The most a shop's files may weigh once fetched, history aside. It is
+/// checked after the download: git has no client-side limit on what a
+/// server sends, so this is not a limit on the transfer.
+pub const MAX_SHOP_BYTES: u64 = 20 * 1024 * 1024;
+
+/// A shop as fetched: its files in the app's cache, at a commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fetched {
+    pub dir: PathBuf,
+    pub commit: String,
+}
+
+/// Fetches the shop at `url` into the app's cache, replacing what an
+/// earlier fetch left there, and answers what `read` makes of it. The
+/// cache is held until `read` is done, so what it reads is the commit
+/// fetched, not one another fetch of the same shop put there since.
+pub fn fetched<T>(url: &str, read: impl FnOnce(&Fetched) -> Result<T, String>) -> Result<T, String> {
+    check_url(url)?;
+    fetched_in(url, &cache_dir(), MAX_SHOP_BYTES, read)
+}
+
+/// One lock per cache key: two fetches or removals of one shop would race
+/// on `<key>.tmp` and `<key>`, but shops apart never touch each other.
+/// Not one lock for all, since a slow host would then hold up every
+/// shop: git has no connect timeout for https, and curl's default is
+/// about five minutes. The map keeps a lock for each shop fetched since
+/// launch, a few bytes each.
+static LOCKS: Mutex<BTreeMap<String, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+
+fn key_lock(key: &str) -> Arc<Mutex<()>> {
+    let mut locks = LOCKS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    locks.entry(key.to_string()).or_default().clone()
+}
+
+fn held(lock: &Mutex<()>) -> MutexGuard<'_, ()> {
+    lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn fetched_in<T>(url: &str, cache: &Path, max_bytes: u64, read: impl FnOnce(&Fetched) -> Result<T, String>) -> Result<T, String> {
+    let lock = key_lock(&cache_key(url));
+    let _held = held(&lock);
+    read(&fetch_into(url, cache, max_bytes)?)
+}
+
+fn cache_dir() -> PathBuf {
+    crate::session::data_dir().join("shops")
+}
+
+/// A shop's directory in the cache, named for its URL. FNV-1a, since
+/// std's hasher may change between Rust releases and move every cache.
+fn cache_key(url: &str) -> String {
+    let hash = url.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    format!("{hash:016x}")
+}
+
+/// The teams of `shop`, a listed one, fetched now: its `shop.json` and
+/// `index.json` read, nothing else of it, and each member on a built-in
+/// role given this Mirador's harness and model for it.
+pub fn browse(shop: &Shop) -> Result<BrowsedShop, String> {
+    check_url(&shop.url)?;
+    browse_in(shop, &cache_dir())
+}
+
+fn browse_in(shop: &Shop, cache: &Path) -> Result<BrowsedShop, String> {
+    let (commit, mut teams) = fetched_in(&shop.url, cache, MAX_SHOP_BYTES, |fetched| {
+        parse_shop(&read_capped(&fetched.dir, "shop.json")?)?;
+        Ok((fetched.commit.clone(), parse_index(&read_capped(&fetched.dir, "index.json")?)?))
+    })?;
+    let builtins: Vec<AgentRole> = crate::builtin::of("roles")
+        .filter_map(|(_, name, text)| crate::roles::parse_role(&name, text).ok().map(|(role, _)| role))
+        .collect();
+    with_builtin_roles(&mut teams, &builtins);
+    Ok(BrowsedShop { name: shop.name.clone(), url: shop.url.clone(), commit: Some(commit), teams, error: None })
+}
+
+/// An index has no harness or model for a member on a built-in role, so
+/// that it depends on the shop alone: the reader fills them from its own
+/// `builtins`. A member with a harness, or on a role that is not one of
+/// them, is left as the index has it.
+fn with_builtin_roles(teams: &mut [ShopTeam], builtins: &[AgentRole]) {
+    for member in teams.iter_mut().flat_map(|t| t.members.iter_mut()) {
+        if member.harness.is_some() {
+            continue;
+        }
+        if let Some(role) = builtins.iter().find(|r| r.name == member.role) {
+            member.harness = Some(crate::agents::program_of(role.harness).into());
+            member.model = role.model.clone();
+        }
+    }
+}
+
+/// One team of a fetched shop, read from its own folder and checked
+/// against the index: what an install shows and writes.
+#[derive(Debug, Clone)]
+pub struct ShopTeamFiles {
+    pub bundle: Bundle,
+    pub meta: TeamMeta,
+    /// The index's entry, which the folder was found to agree with.
+    pub entry: ShopTeam,
+}
+
+/// The team `team` of the shop fetched into `dir`: listed in its index,
+/// with a folder holding every mandatory file, a bundle of that team, and
+/// an index entry that says exactly what the folder does. The folder's
+/// files are what is installed, never the index's description of them.
+pub fn team_in(dir: &Path, team: &str) -> Result<ShopTeamFiles, String> {
+    let shop = parse_shop(&read_capped(dir, "shop.json")?)?;
+    let teams = parse_index(&read_capped(dir, "index.json")?)?;
+    let Some(entry) = teams.iter().find(|t| t.name == team).cloned() else {
+        let names: Vec<&str> = teams.iter().map(|t| t.name.as_str()).collect();
+        return Err(format!("the shop has no team `{team}`: its index lists {}", names.join(", ")));
+    };
+    let folder = &entry.path;
+    if !std::fs::symlink_metadata(dir.join(folder)).is_ok_and(|m| m.is_dir()) {
+        return Err(format!("{folder}: the index lists team `{team}`, but the shop has no such folder"));
+    }
+    let bundle_file = format!("{folder}/{team}.mirador-team.json");
+    // README.md and flow.json are only read here: flow.json's parsing
+    // comes later.
+    for file in ["README.md", "flow.json"] {
+        read_capped(dir, &format!("{folder}/{file}"))?;
+    }
+    let bundle_text = read_capped(dir, &bundle_file)?;
+    let meta_text = read_capped(dir, &format!("{folder}/team.json"))?;
+    // Slice D: until skills install with their team, a team that needs
+    // any is refused rather than installed without them.
+    if dir.join(folder).join("skills").exists() {
+        return Err(format!("{folder}/skills: this Mirador does not install a team's skills yet"));
+    }
+    let bundle = crate::team_bundle::parse(&bundle_text).map_err(|e| format!("{bundle_file}: {e}"))?;
+    if bundle.team != entry.name {
+        return Err(format!("{bundle_file}: the bundle is team `{}`, not `{}`", bundle.team, entry.name));
+    }
+    let meta = parse_team_meta(&meta_text).map_err(|e| format!("{folder}/{e}"))?;
+    if !meta.required_skills.is_empty() {
+        return Err(format!("{folder}/team.json: it requires skills, and this Mirador does not install a team's skills yet"));
+    }
+    let derived = index_entry(&bundle, &meta, &shop.license)?;
+    let as_json = |t: &ShopTeam| serde_json::to_value(t).map_err(|e| e.to_string());
+    if let Some(field) = first_difference(&as_json(&derived)?, &as_json(&entry)?, String::new()) {
+        return Err(format!("index.json: team `{team}`'s `{field}` is not what its folder says: the index is out of date"));
+    }
+    Ok(ShopTeamFiles { bundle, meta, entry })
+}
+
+/// A team's entry in the index, as the format derives it from its
+/// folder: members from the team file, in its order and named as Mirador
+/// names them; a member on a role the bundle carries with that role's
+/// harness and model, one on a built-in with neither.
+pub fn index_entry(bundle: &Bundle, meta: &TeamMeta, shop_license: &str) -> Result<ShopTeam, String> {
+    let Some(team_file) = bundle.files.iter().find(|f| f.kind == Kind::Team && f.name == bundle.team) else {
+        return Err(format!("the bundle has no team file for `{}`", bundle.team));
+    };
+    let (team, _) = crate::teams::parse_team(&team_file.name, Path::new(""), team_file.from, &team_file.text)?;
+    let roles: Vec<AgentRole> = bundle
+        .files
+        .iter()
+        .filter(|f| f.kind == Kind::Role)
+        .map(|f| crate::roles::parse_role(&f.name, &f.text).map(|(r, _)| r).map_err(|e| format!("role `{}`: {e}", f.name)))
+        .collect::<Result<_, _>>()?;
+    let mut members = Vec::new();
+    for seat in crate::teams::seats(&team) {
+        let (harness, model) = match roles.iter().find(|r| r.name == seat.role) {
+            Some(role) => (Some(crate::agents::program_of(role.harness).to_string()), role.model.clone()),
+            None if bundle.builtins.iter().any(|b| b.kind == Kind::Role && b.name == seat.role) => (None, None),
+            None => return Err(format!("the team's member role `{}` is not in the bundle", seat.role)),
+        };
+        members.push(ShopMember { name: seat.name, role: seat.role, harness, model, lead: seat.lead });
+    }
+    let distinct = |of: fn(&ShopMember) -> Option<&String>| {
+        members.iter().filter_map(of).cloned().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>()
+    };
+    Ok(ShopTeam {
+        name: bundle.team.clone(),
+        description: meta.description.clone(),
+        version: meta.version.clone(),
+        license: meta.license.clone().unwrap_or_else(|| shop_license.to_string()),
+        path: format!("teams/{}", bundle.team),
+        harnesses: distinct(|m| m.harness.as_ref()),
+        models: distinct(|m| m.model.as_ref()),
+        members,
+    })
+}
+
+/// The first place, as `members[2].harness`, where `a` and `b` differ:
+/// fields in the order they are written, so the first one the index has.
+fn first_difference(a: &serde_json::Value, b: &serde_json::Value, at: String) -> Option<String> {
+    use serde_json::Value;
+    let field = |k: &str| if at.is_empty() { k.to_string() } else { format!("{at}.{k}") };
+    match (a, b) {
+        (Value::Object(x), Value::Object(y)) => x
+            .iter()
+            .find_map(|(k, v)| first_difference(v, y.get(k).unwrap_or(&Value::Null), field(k)))
+            .or_else(|| y.keys().find(|k| !x.contains_key(*k)).map(|k| field(k))),
+        (Value::Array(x), Value::Array(y)) => (0..x.len().max(y.len())).find_map(|i| match (x.get(i), y.get(i)) {
+            (Some(v), Some(w)) => first_difference(v, w, format!("{at}[{i}]")),
+            _ => Some(format!("{at}[{i}]")),
+        }),
+        _ => (a != b).then_some(at),
+    }
+}
+
+/// A file of the fetched shop at `dir`, refused unread when over the cap.
+fn read_capped(dir: &Path, file: &str) -> Result<String, String> {
+    let path = dir.join(file);
+    let meta = std::fs::symlink_metadata(&path).map_err(|_| format!("{file}: missing from the shop"))?;
+    if !meta.is_file() {
+        return Err(format!("{file}: not a file"));
+    }
+    if meta.len() > MAX_TEXT as u64 {
+        return Err(format!("{file}: larger than {} KB", MAX_TEXT / 1024));
+    }
+    std::fs::read_to_string(&path).map_err(|e| format!("{file}: {e}"))
+}
+
+/// Where `team install` takes a team from: a listed shop by its name, or
+/// a remote by its URL, which is not added to the list. Answers the
+/// shop's name when it is listed, and the URL.
+pub fn source(shops: &[Shop], from: &str) -> Result<(Option<String>, String), String> {
+    let from = from.trim();
+    if let Some(shop) = shops.iter().find(|s| s.name == from || s.url == from) {
+        return Ok((Some(shop.name.clone()), shop.url.clone()));
+    }
+    if is_name(from) {
+        let names: Vec<&str> = shops.iter().map(|s| s.name.as_str()).collect();
+        return Err(format!("there is no shop `{from}`: the shops are {}", names.join(", ")));
+    }
+    check_url(from)?;
+    Ok((None, from.to_string()))
+}
+
+/// What a team installed from a shop was installed from: the shop's URL,
+/// the commit fetched, the team's folder there and its version. An
+/// update compares a later fetch with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pin {
+    pub url: String,
+    pub commit: String,
+    pub path: String,
+    pub version: String,
+}
+
+/// Writes `pin` beside the team file `plan` installed, as
+/// `<team>.shop.json`, the team named as installed. The catalog reads
+/// only `*.md` in a teams directory (`roles::catalog`), so no loader sees
+/// it as a team.
+pub fn write_pin(plan: &TeamImportPlan, pin: &Pin) -> Result<PathBuf, String> {
+    let Some(team_file) = plan.files.iter().find(|f| f.kind == CatalogKind::Team) else {
+        return Err(format!("the install of `{}` wrote no team file", plan.team));
+    };
+    let path = Path::new(&team_file.path).with_file_name(format!("{}.shop.json", plan.team));
+    let text = serde_json::to_string_pretty(pin).map_err(|e| e.to_string())? + "\n";
+    std::fs::write(&path, text).map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// Removes what fetching `url` left in the app's cache.
+pub fn forget(url: &str) -> Result<(), String> {
+    forget_in(url, &cache_dir())
+}
+
+fn forget_in(url: &str, cache: &Path) -> Result<(), String> {
+    let lock = key_lock(&cache_key(url));
+    let _held = held(&lock);
+    remove(&cache.join(cache_key(url)))
+}
+
+/// A fresh shallow clone into `<key>.tmp`, which then replaces `<key>`,
+/// with its key's lock held by the caller ([`fetched_in`]):
+/// nothing of an earlier fetch survives into the next, and a failed one
+/// leaves the earlier in place.
+fn fetch_into(url: &str, cache: &Path, max_bytes: u64) -> Result<Fetched, String> {
+    std::fs::create_dir_all(cache).map_err(|e| format!("could not create {}: {e}", cache.display()))?;
+    let key = cache_key(url);
+    let dir = cache.join(&key);
+    let tmp = cache.join(format!("{key}.tmp"));
+    remove(&tmp)?;
+    let ssh = ssh_command(env_var("GIT_SSH_COMMAND"), config_ssh_command(), env_var("GIT_SSH"));
+    let mut clone = crate::proc::command("git");
+    clone
+        // Quiet, so a refusal starts with git's error rather than its
+        // "Cloning into <the cache's path>"; errors still reach stderr.
+        .args(["clone", "--quiet", "--depth", "1", "--no-tags", "--single-branch"])
+        .args(["-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=30"])
+        // A link in a shop checks out as a small file holding its target,
+        // so nothing in the cache points outside it.
+        .args(["-c", "core.symlinks=false", "--"])
+        .arg(url)
+        .arg(&tmp)
+        // Never a password prompt: the fetch runs in the background and
+        // nobody is there to answer it. A refusal says how to set one up.
+        .env("GIT_TERMINAL_PROMPT", "0")
+        // An empty askpass is none, so git falls to the terminal prompt
+        // turned off above, rather than open a dialog. This is read from
+        // git's prompt.c, not checked against a host that asks.
+        .env("GIT_ASKPASS", "")
+        // A shop has no use for LFS, and a smudge would download files
+        // the size cap never sees.
+        .env("GIT_LFS_SKIP_SMUDGE", "1")
+        // git's English, which `login_hint` reads.
+        .env("LC_ALL", "C");
+    match ssh {
+        Some(command) => clone.env("GIT_SSH_COMMAND", command),
+        None => clone.env_remove("GIT_SSH_COMMAND"),
+    };
+    let clone = clone.output().map_err(|e| format!("could not run git: {e}"))?;
+    if !clone.status.success() {
+        remove(&tmp)?;
+        let stderr = String::from_utf8_lossy(&clone.stderr);
+        let words = git_words(&stderr);
+        return Err(match login_hint(&stderr) {
+            Some(hint) => format!("{words}\n{hint}"),
+            None => words,
+        });
+    }
+    let fetched = tree_bytes(&tmp, true)
+        .map_err(|e| format!("could not read the shop: {e}"))
+        .and_then(|bytes| match bytes > max_bytes {
+            true => Err(format!("the shop is larger than {} MB: refused", max_bytes / (1024 * 1024))),
+            false => head(&tmp),
+        });
+    let commit = match fetched {
+        Ok(commit) => commit,
+        Err(e) => {
+            remove(&tmp)?;
+            return Err(e);
+        }
+    };
+    remove(&dir)?;
+    std::fs::rename(&tmp, &dir).map_err(|e| format!("could not move the shop into {}: {e}", dir.display()))?;
+    Ok(Fetched { dir, commit })
+}
+
+fn env_var(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+fn config_ssh_command() -> Option<String> {
+    let out = crate::proc::command("git").args(["config", "--get", "core.sshCommand"]).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// The `GIT_SSH_COMMAND` for a fetch: the person's own ssh, as git
+/// would pick it (`GIT_SSH_COMMAND`, then `core.sshCommand`, then the
+/// program `GIT_SSH` names), made never to prompt. PuTTY's plink takes
+/// no `-o` and refuses the line, so a plink is left as the person set
+/// it; `None` leaves `GIT_SSH_COMMAND` unset, for git to run `GIT_SSH`
+/// itself. A plink is known by its file name only: one behind a wrapper
+/// named otherwise (`ssh.variant=plink` set by hand) still gets the `-o`
+/// options and fails with plink's own error. `GIT_SSH` is a path, not a
+/// command, and git hands the line to a shell, so the path goes in
+/// single quotes: `C:\Program Files\…`, a UNC `\\server\share\…` and
+/// a `$` or a backquote all reach git whole.
+fn ssh_command(env: Option<String>, config: Option<String>, git_ssh: Option<String>) -> Option<String> {
+    const NEVER_PROMPT: &str = " -o BatchMode=yes -o ConnectTimeout=15";
+    let set = |value: Option<String>| value.filter(|v| !v.trim().is_empty());
+    if let Some(command) = set(env).or(set(config)) {
+        return Some(match is_plink(first_word(&command)) {
+            true => command,
+            false => command + NEVER_PROMPT,
+        });
+    }
+    match set(git_ssh) {
+        Some(path) if is_plink(&path) => None,
+        Some(path) => Some(format!("'{}'{NEVER_PROMPT}", path.replace('\'', r"'\''"))),
+        None => Some(format!("ssh{NEVER_PROMPT}")),
+    }
+}
+
+/// A command's program: its first word, or its first quoted string.
+fn first_word(command: &str) -> &str {
+    let command = command.trim_start();
+    match command.strip_prefix('"') {
+        Some(rest) => rest.split('"').next().unwrap_or(rest),
+        None => command.split_whitespace().next().unwrap_or(command),
+    }
+}
+
+/// plink, or TortoisePlink, as git itself tells them: by the program's
+/// file name, whatever its case.
+fn is_plink(program: &str) -> bool {
+    program.rsplit(['/', '\\']).next().unwrap_or(program).to_lowercase().contains("plink")
+}
+
+/// git's stderr as shown to the person: no control character but the
+/// newline, so no escape sequence a server sent, and its last 10 lines.
+fn git_words(stderr: &str) -> String {
+    let clean: String = stderr.chars().filter(|&c| c == '\n' || !c.is_control()).collect();
+    let lines: Vec<&str> = clean.trim().lines().collect();
+    lines[lines.len().saturating_sub(10)..].join("\n")
+}
+
+fn head(repo: &Path) -> Result<String, String> {
+    let out = crate::proc::command("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(repo)
+        .output()
+        .map_err(|e| format!("could not run git: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// The bytes of the files under `dir`, the clone's `.git` aside. A link
+/// counts as itself, never what it points to.
+fn tree_bytes(dir: &Path, top: bool) -> std::io::Result<u64> {
+    let mut total = 0;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if top && entry.file_name() == ".git" {
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(entry.path())?;
+        total += if meta.is_dir() { tree_bytes(&entry.path(), false)? } else { meta.len() };
+    }
+    Ok(total)
+}
+
+fn remove(dir: &Path) -> Result<(), String> {
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("could not remove {}: {e}", dir.display())),
+        _ => Ok(()),
+    }
+}
+
+/// What to do when git's refusal means a host asked for a login.
+fn login_hint(stderr: &str) -> Option<&'static str> {
+    if stderr.contains("terminal prompts disabled") || stderr.contains("could not read Username") {
+        return Some("The host asked for a login: set up a git credential helper for it, then try again.");
+    }
+    if stderr.contains("Permission denied (publickey") || stderr.contains("Host key verification failed") {
+        return Some("The host refused ssh: add your key to it or to an ssh agent, and the host to known_hosts, then try again.");
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The forms a shop is shared in, on GitHub, GitLab and Azure DevOps.
+    #[test]
+    fn a_remote_on_any_host_is_accepted() {
+        for url in [
+            "https://github.com/SuperHomer/mirador-teams",
+            "https://github.com/SuperHomer/mirador-teams.git",
+            "https://dev.azure.com/acme/Tools/_git/teams",
+            "https://acme@dev.azure.com/acme/Tools/_git/teams",
+            "https://git.example.com:8443/teams.git",
+            "ssh://git@gitlab.com/group/shop.git",
+            "ssh://gitlab.com/group/shop.git",
+            "ssh://git@git.example.com:2222/teams.git",
+            "git@github.com:SuperHomer/mirador-teams.git",
+            "git@ssh.dev.azure.com:v3/acme/Tools/teams",
+        ] {
+            assert_eq!(check_url(url), Ok(()), "{url}");
+        }
+    }
+
+    /// Each refusal names the forms that are accepted.
+    #[test]
+    fn anything_else_is_refused() {
+        for url in [
+            "",
+            "https://github.com/a b",
+            "https://github.com/a\tb",
+            "https://github.com/a\nb",
+            "-uhttps://github.com/x",
+            "ext::sh -c touch% /tmp/pwned",
+            "ext::sh",
+            "fd::3",
+            "https::github.com/x",
+            "file:///srv/teams.git",
+            "http://github.com/x",
+            "git://github.com/x",
+            "ftp://github.com/x",
+            "https://",
+            "https:///x",
+            "https://github.com",
+            "https://github.com/",
+            "https://github.com:x/y",
+            "https://github.com:/y",
+            "https://-oProxyCommand=x/y",
+            "https://-u@github.com/y",
+            "ssh://-oProxyCommand=x/y",
+            "ssh://-l@host/y",
+            "ssh://git:secret@host/y",
+            "https://user:secret@host/y",
+            "ssh://%2DoProxyCommand=x/y",
+            "ssh://%2Dl@host/y",
+            "-oProxyCommand=x@host:y",
+            "git@-oProxyCommand=x:y",
+            "-git@host:y",
+            "@host:y",
+            "git@:y",
+            "git@host:",
+            "host:path",
+            "/srv/teams.git",
+            "./teams",
+            "../teams",
+            "teams",
+            "~/teams",
+            "C:\\teams",
+            "C:/teams",
+            "./git@host:x",
+        ] {
+            let err = check_url(url).expect_err(url);
+            assert!(err.contains(ACCEPTED), "{url}: {err}");
+        }
+    }
+
+    // The official shop's own files, as published.
+    const SHOP: &str = r#"{
+  "miradorShop": 1,
+  "name": "mirador-teams",
+  "description": "The official shop of teams for Mirador",
+  "maintainer": "SuperHomer",
+  "license": "MIT"
+}
+"#;
+    const INDEX: &str = r#"{
+  "miradorShopIndex": 1,
+  "teams": [
+    {
+      "name": "omakase-claude",
+      "description": "A planner, a worker and a Claude Code reviewer, working the Rails doctrine's way",
+      "version": "1.0.0",
+      "license": "MIT",
+      "path": "teams/omakase-claude",
+      "members": [
+        {
+          "name": "planner",
+          "role": "omakase-planner",
+          "lead": true
+        },
+        {
+          "name": "worker",
+          "role": "omakase-worker",
+          "lead": false
+        },
+        {
+          "name": "reviewer",
+          "role": "omakase-claude-reviewer",
+          "harness": "claude",
+          "model": "claude-fable-5-2",
+          "lead": false
+        }
+      ],
+      "harnesses": [
+        "claude"
+      ],
+      "models": [
+        "claude-fable-5-2"
+      ]
+    }
+  ]
+}
+"#;
+    const TEAM_META: &str = r#"{
+  "version": "1.0.0",
+  "description": "A planner, a worker and a Claude Code reviewer, working the Rails doctrine's way"
+}
+"#;
+
+    /// The official shop parses as published, a built-in role's member
+    /// with no harness or model.
+    #[test]
+    fn the_official_shops_files_parse() {
+        let shop = parse_shop(SHOP).unwrap();
+        assert_eq!((shop.name.as_str(), shop.license.as_str()), ("mirador-teams", "MIT"));
+        assert_eq!(shop.maintainer.as_deref(), Some("SuperHomer"));
+        let teams = parse_index(INDEX).unwrap();
+        assert_eq!(teams.len(), 1);
+        let team = &teams[0];
+        assert_eq!((team.name.as_str(), team.path.as_str(), team.version.as_str()), ("omakase-claude", "teams/omakase-claude", "1.0.0"));
+        let members: Vec<_> = team.members.iter().map(|m| (m.name.as_str(), m.harness.as_deref(), m.model.as_deref(), m.lead)).collect();
+        assert_eq!(
+            members,
+            [("planner", None, None, true), ("worker", None, None, false), ("reviewer", Some("claude"), Some("claude-fable-5-2"), false)]
+        );
+        assert_eq!((team.harnesses.clone(), team.models.clone()), (vec!["claude".to_string()], vec!["claude-fable-5-2".to_string()]));
+        let meta = parse_team_meta(TEAM_META).unwrap();
+        assert_eq!((meta.version.as_str(), meta.license, meta.required_skills.len()), ("1.0.0", None, 0));
+    }
+
+    /// A later minor addition does not break an older Mirador.
+    #[test]
+    fn an_unknown_field_is_ignored() {
+        let with = |text: &str, key: &str| text.replacen('{', &format!("{{ \"{key}\": [1], "), 1);
+        assert_eq!(parse_shop(&with(SHOP, "website")), parse_shop(SHOP));
+        assert_eq!(parse_index(&with(INDEX, "generatedBy")), parse_index(INDEX));
+        assert_eq!(parse_team_meta(&with(TEAM_META, "homepage")), parse_team_meta(TEAM_META));
+    }
+
+    /// Another format version, a missing one, and an oversized file are
+    /// refused, each naming its file.
+    #[test]
+    fn only_version_1_is_read() {
+        let v2 = parse_shop(&SHOP.replace("\"miradorShop\": 1", "\"miradorShop\": 2")).unwrap_err();
+        assert!(v2.starts_with("shop.json: ") && v2.contains("update Mirador"), "{v2}");
+        let v2 = parse_index(&INDEX.replace("\"miradorShopIndex\": 1", "\"miradorShopIndex\": 2")).unwrap_err();
+        assert!(v2.starts_with("index.json: ") && v2.contains("update Mirador"), "{v2}");
+        let none = parse_shop(r#"{ "name": "s", "description": "d", "license": "MIT" }"#).unwrap_err();
+        assert!(none.contains("no `miradorShop`"), "{none}");
+        let big = format!("{SHOP}{}", " ".repeat(MAX_TEXT));
+        assert!(parse_shop(&big).unwrap_err().contains("larger than"));
+    }
+
+    #[test]
+    fn a_shop_names_a_license_and_a_plain_name() {
+        let no_license = SHOP.replace(",\n  \"license\": \"MIT\"", "");
+        assert!(parse_shop(&no_license).unwrap_err().starts_with("shop.json: "), "missing license");
+        let blank = SHOP.replace("\"license\": \"MIT\"", "\"license\": \" \"");
+        assert!(parse_shop(&blank).unwrap_err().contains("no `license`"), "blank license");
+        let bad_name = SHOP.replace("\"name\": \"mirador-teams\"", "\"name\": \"../x\"");
+        assert!(parse_shop(&bad_name).unwrap_err().contains("not a shop name"), "bad name");
+        let blank = INDEX.replace("\"license\": \"MIT\"", "\"license\": \"\"");
+        assert!(parse_index(&blank).unwrap_err().starts_with("index.json: no `license`"), "blank index license");
+        let blank = TEAM_META.replacen('{', "{ \"license\": \" \",", 1);
+        assert!(parse_team_meta(&blank).unwrap_err().starts_with("team.json: no `license`"), "blank team license");
+    }
+
+    /// No string a shop gives can hold a newline or an escape sequence.
+    #[test]
+    fn a_control_character_is_refused_anywhere() {
+        let err = parse_shop(&SHOP.replace("The official", "The\\u001b[2Jofficial")).unwrap_err();
+        assert_eq!(err, "shop.json: `description` holds a control character");
+        let err = parse_index(&INDEX.replace("\"name\": \"reviewer\"", "\"name\": \"rev\\niewer\"")).unwrap_err();
+        assert_eq!(err, "index.json: `teams[0].members[2].name` holds a control character");
+        let err = parse_team_meta(&TEAM_META.replace("A planner", "A\\tplanner")).unwrap_err();
+        assert_eq!(err, "team.json: `description` holds a control character");
+    }
+
+    /// A team is at `teams/<name>`, under a plain name, listed once.
+    #[test]
+    fn an_index_lists_each_team_once_at_its_folder() {
+        let moved = INDEX.replace("\"path\": \"teams/omakase-claude\"", "\"path\": \"teams/other\"");
+        assert!(parse_index(&moved).unwrap_err().contains("not `teams/omakase-claude`"), "bad path");
+        let escaped = INDEX.replace("teams/omakase-claude", "teams/../x").replace("\"name\": \"omakase-claude\"", "\"name\": \"../x\"");
+        assert!(parse_index(&escaped).unwrap_err().contains("not a team name"), "bad name");
+        let team = &INDEX[INDEX.find("    {").unwrap()..INDEX.rfind("  ]").unwrap()];
+        let twice = INDEX.replacen(team, &format!("{},\n{team}", team.trim_end()), 1);
+        assert_eq!(parse_index(&twice).unwrap_err(), "index.json: team `omakase-claude` is listed twice");
+        let v = INDEX.replace("\"version\": \"1.0.0\"", "\"version\": \"1.0\"");
+        assert_eq!(parse_index(&v).unwrap_err(), "index.json: version `1.0` is not MAJOR.MINOR.PATCH");
+        for (from, to) in [("\"name\": \"worker\"", "\"name\": \"-w\""), ("\"role\": \"omakase-worker\"", "\"role\": \"../w\"")] {
+            let err = parse_index(&INDEX.replace(from, to)).unwrap_err();
+            assert!(err.contains("not plain names"), "{to}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_team_version_is_major_minor_patch() {
+        for bad in ["1.0", "1.0.0.0", "v1.0.0", "1.0.0-beta", "1..0", ""] {
+            let text = TEAM_META.replace("1.0.0", bad);
+            let err = parse_team_meta(&text).unwrap_err();
+            assert!(err.starts_with("team.json: version"), "{bad}: {err}");
+        }
+        assert_eq!(parse_team_meta(&TEAM_META.replace("1.0.0", "10.20.300")).unwrap().version, "10.20.300");
+        let skills = TEAM_META.replacen('{', "{ \"requiredSkills\": [\"pdf\", \"../x\"],", 1);
+        assert_eq!(parse_team_meta(&skills).unwrap_err(), "team.json: `../x` in `requiredSkills` is not a skill name");
+        let skills = TEAM_META.replacen('{', "{ \"requiredSkills\": [\"pdf\"],", 1);
+        assert_eq!(parse_team_meta(&skills).unwrap().required_skills, ["pdf"]);
+    }
+
+    /// A scratch directory of the test's own, empty.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("mira-shop-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = crate::proc::command("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// A work repository with `files` committed, and a bare one cloned
+    /// from it to fetch: what a shop's remote is.
+    fn shop_repo(root: &Path, files: &[(&str, &str)]) -> (PathBuf, PathBuf) {
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        git(&work, &["init", "-q", "-b", "main"]);
+        commit(&work, files);
+        git(root, &["clone", "-q", "--bare", "work", "origin.git"]);
+        (work, root.join("origin.git"))
+    }
+
+    fn commit(work: &Path, files: &[(&str, &str)]) {
+        for (name, text) in files {
+            let path = work.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        git(work, &["add", "-A"]);
+        git(work, &["commit", "-q", "-m", "files"]);
+    }
+
+    fn url(path: &Path) -> String {
+        path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn a_fetch_gives_the_remotes_commit_and_files() {
+        let root = scratch("fetch");
+        let (_, origin) = shop_repo(&root, &[("shop.json", "{}")]);
+        let fetched = fetch_into(&url(&origin), &root.join("cache"), MAX_SHOP_BYTES).unwrap();
+        assert_eq!(fetched.commit, git(&origin, &["rev-parse", "HEAD"]));
+        assert_eq!(fetched.dir, root.join("cache").join(cache_key(&url(&origin))));
+        assert_eq!(std::fs::read_to_string(fetched.dir.join("shop.json")).unwrap(), "{}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The next fetch is a fresh clone: the new commit, and nothing of
+    /// the old files left.
+    #[test]
+    fn a_second_fetch_replaces_the_first() {
+        let root = scratch("refetch");
+        let (work, origin) = shop_repo(&root, &[("old.json", "{}")]);
+        let cache = root.join("cache");
+        fetch_into(&url(&origin), &cache, MAX_SHOP_BYTES).unwrap();
+        std::fs::remove_file(work.join("old.json")).unwrap();
+        commit(&work, &[("new.json", "{}")]);
+        git(&work, &["push", "-q", &url(&origin), "main"]);
+        let fetched = fetch_into(&url(&origin), &cache, MAX_SHOP_BYTES).unwrap();
+        assert_eq!(fetched.commit, git(&origin, &["rev-parse", "HEAD"]));
+        assert!(fetched.dir.join("new.json").exists() && !fetched.dir.join("old.json").exists());
+        forget_in(&url(&origin), &cache).unwrap();
+        assert!(!fetched.dir.exists(), "forgotten");
+        forget_in(&url(&origin), &cache).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// git's own words, and the earlier clone kept.
+    #[test]
+    fn a_failed_fetch_keeps_the_earlier_one() {
+        let root = scratch("failed");
+        let (_, origin) = shop_repo(&root, &[("shop.json", "{}")]);
+        let cache = root.join("cache");
+        let first = fetch_into(&url(&origin), &cache, MAX_SHOP_BYTES).unwrap();
+        std::fs::rename(&origin, root.join("gone.git")).unwrap();
+        let err = fetch_into(&url(&origin), &cache, MAX_SHOP_BYTES).unwrap_err();
+        assert!(err.starts_with("fatal: "), "{err}");
+        assert!(first.dir.join("shop.json").exists(), "the earlier clone is gone");
+        assert!(!cache.join(format!("{}.tmp", cache_key(&url(&origin)))).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A refusal is git's error alone, not its "Cloning into …", which a
+    /// `file://` remote prints before failing and which names the cache.
+    #[test]
+    fn a_refusal_starts_with_gits_error() {
+        let root = scratch("quiet");
+        let path = root.join("missing.git").to_string_lossy().replace('\\', "/");
+        let remote = format!("file://{}{path}", if path.starts_with('/') { "" } else { "/" });
+        let err = fetch_into(&remote, &root.join("cache"), MAX_SHOP_BYTES).unwrap_err();
+        assert!(err.starts_with("fatal: ") && !err.contains("Cloning into"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The cap counts the files, not git's history, and a refused shop
+    /// leaves nothing in the cache.
+    #[test]
+    fn a_shop_over_the_cap_is_refused() {
+        let root = scratch("cap");
+        let (_, origin) = shop_repo(&root, &[("big.json", &"x".repeat(2000))]);
+        let cache = root.join("cache");
+        let err = fetch_into(&url(&origin), &cache, 1000).unwrap_err();
+        assert!(err.contains("larger than"), "{err}");
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0, "a clone was left");
+        assert!(fetch_into(&url(&origin), &cache, 3000).is_ok(), "history counted against the cap");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// What is read is read with the cache held: the directory and the
+    /// commit of this fetch.
+    #[test]
+    fn the_read_sees_the_fetch_it_follows() {
+        let root = scratch("fetched");
+        let (_, origin) = shop_repo(&root, &[("shop.json", "{}")]);
+        let cache = root.join("cache");
+        let (dir, commit, text) = fetched_in(&url(&origin), &cache, MAX_SHOP_BYTES, |f| {
+            Ok((f.dir.clone(), f.commit.clone(), std::fs::read_to_string(f.dir.join("shop.json")).unwrap()))
+        })
+        .unwrap();
+        assert_eq!((dir, commit, text.as_str()), (cache.join(cache_key(&url(&origin))), git(&origin, &["rev-parse", "HEAD"]), "{}"));
+        let err = fetched_in(&url(&origin), &cache, MAX_SHOP_BYTES, |_| Err::<(), _>("refused".into())).unwrap_err();
+        assert_eq!(err, "refused", "the read's error is the answer");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Each shop has its own lock: one held, by a fetch stuck on a slow
+    /// host, does not hold up another shop's fetch.
+    #[test]
+    fn a_held_shop_does_not_hold_up_another() {
+        let root = scratch("locks");
+        let (_, origin) = shop_repo(&root, &[("shop.json", "{}")]);
+        let cache = root.join("cache");
+        let stuck = key_lock(&cache_key("https://slow.example.com/teams"));
+        let _held = held(&stuck);
+        let (done, finished) = std::sync::mpsc::channel();
+        let remote = url(&origin);
+        let fetch_cache = cache.clone();
+        std::thread::spawn(move || done.send(fetched_in(&remote, &fetch_cache, MAX_SHOP_BYTES, |f| Ok(f.commit.clone()))));
+        let commit = finished.recv_timeout(std::time::Duration::from_secs(60)).expect("the fetch waited on another shop's lock");
+        assert_eq!(commit.unwrap(), git(&origin, &["rev-parse", "HEAD"]));
+        forget_in(&url(&origin), &cache).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_refused_login_says_how_to_set_one_up() {
+        let https = "fatal: could not read Username for 'https://git.example.com': terminal prompts disabled";
+        assert!(login_hint(https).unwrap().contains("credential helper"));
+        let key = "git@git.example.com: Permission denied (publickey).\nfatal: Could not read from remote repository.";
+        assert!(login_hint(key).unwrap().contains("ssh agent"));
+        assert!(login_hint("Host key verification failed.\nfatal: Could not read from remote repository.").unwrap().contains("known_hosts"));
+        assert_eq!(login_hint("fatal: repository 'https://github.com/x/y/' not found"), None);
+        assert_eq!(login_hint(""), None);
+    }
+
+    /// A cache directory keeps its name across Rust releases and runs:
+    /// FNV-1a's own test vector, and the official shop's URL.
+    #[test]
+    fn the_cache_key_is_stable() {
+        assert_eq!(cache_key("a"), "af63dc4c8601ec8c");
+        assert_eq!(cache_key("https://github.com/SuperHomer/mirador-teams"), "876a094e8713ff7d");
+    }
+
+    #[test]
+    fn the_persons_ssh_is_kept_and_made_never_to_prompt() {
+        let some = |s: &str| Some(s.to_string());
+        let tail = " -o BatchMode=yes -o ConnectTimeout=15";
+        let ssh = |env, config, git_ssh| ssh_command(env, config, git_ssh).unwrap();
+        assert_eq!(ssh(some("ssh -i ~/.ssh/work"), some("ssh -F cfg"), some("/opt/ssh")), format!("ssh -i ~/.ssh/work{tail}"));
+        assert_eq!(ssh(None, some("ssh -F cfg"), some("/opt/ssh")), format!("ssh -F cfg{tail}"));
+        assert_eq!(ssh(None, None, None), format!("ssh{tail}"));
+        assert_eq!(ssh(some(""), None, some(" ")), format!("ssh{tail}"));
+    }
+
+    /// `GIT_SSH` comes last, in single quotes since it is a path a shell
+    /// reads: a space, a UNC path's backslashes, a `$`, a backquote and a
+    /// quote of its own all reach git whole.
+    #[test]
+    fn git_ssh_is_kept_when_no_command_is_set() {
+        let some = |s: &str| Some(s.to_string());
+        let tail = " -o BatchMode=yes -o ConnectTimeout=15";
+        let windows = r"C:\Windows\System32\OpenSSH\ssh.exe";
+        assert_eq!(ssh_command(None, None, some(windows)), Some(format!("'{windows}'{tail}")));
+        let spaced = r"C:\Program Files\Git\usr\bin\ssh.exe";
+        assert_eq!(ssh_command(some(" "), None, some(spaced)), Some(format!("'{spaced}'{tail}")));
+        let unc = r"\\server\share\ssh.exe";
+        assert_eq!(ssh_command(None, None, some(unc)), Some(format!("'{unc}'{tail}")));
+        assert_eq!(ssh_command(None, None, some("/opt/$HOME`x`/o'k/ssh")), Some(format!(r"'/opt/$HOME`x`/o'\''k/ssh'{tail}")));
+    }
+
+    /// plink refuses `-o`, so it is left as set: in a command as is, and
+    /// as `GIT_SSH` for git to run itself.
+    #[test]
+    fn plink_is_left_as_the_person_set_it() {
+        let some = |s: &str| Some(s.to_string());
+        let quoted = r#""C:\Program Files\PuTTY\plink.exe" -batch"#;
+        assert_eq!(ssh_command(some(quoted), None, None), some(quoted));
+        assert_eq!(ssh_command(None, some("/usr/bin/plink -batch"), None), some("/usr/bin/plink -batch"));
+        assert_eq!(ssh_command(None, None, some(r"C:\Program Files\TortoiseGit\bin\TortoisePlink.exe")), None);
+        assert_eq!(ssh_command(None, None, some("/usr/local/bin/PLINK")), None);
+        let tail = " -o BatchMode=yes -o ConnectTimeout=15";
+        assert_eq!(ssh_command(some("ssh -o ProxyCommand=plink"), None, None), Some(format!("ssh -o ProxyCommand=plink{tail}")));
+    }
+
+    /// A link checks out as a file holding its target, never a link out
+    /// of the cache.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_a_shop_is_a_plain_file() {
+        let root = scratch("link");
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", work.join("link")).unwrap();
+        let (_, origin) = shop_repo(&root, &[("shop.json", "{}")]);
+        let fetched = fetch_into(&url(&origin), &root.join("cache"), MAX_SHOP_BYTES).unwrap();
+        let link = fetched.dir.join("link");
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_file());
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "/etc/passwd");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gits_words_lose_escapes_and_keep_the_end() {
+        assert_eq!(git_words("fatal: \u{1b}[31mno\u{1b}[0m\r\n"), "fatal: [31mno[0m");
+        let long: String = (1..=30).map(|i| format!("line {i}\n")).collect();
+        let words = git_words(&long);
+        assert_eq!(words.lines().count(), 10);
+        assert!(words.starts_with("line 21\n") && words.ends_with("line 30"), "{words}");
+    }
+
+    const TEAM_README: &str = r#"# omakase-claude
+
+A planner, a worker and a Claude Code reviewer, working the omakase way.
+
+## What it is for
+
+The planner owns the task. It splits it into small steps and hands them to
+the worker one at a time. After each step, the reviewer reads the diff and
+answers the planner with APPROVE or CHANGES. When every step is approved,
+the planner tells you what changed. Nobody pushes or merges: you do.
+
+```
+you      ──task──────────────▶ planner
+planner  ──step──────────────▶ worker     ┐
+worker   ──done──────────────▶ planner    │ until every step
+planner  ──review────────────▶ reviewer   │ is approved
+reviewer ──APPROVE / CHANGES─▶ planner    ┘
+planner  ──what changed──────▶ you
+```
+
+## How to use it
+
+```bash
+mira team import omakase-claude.mirador-team.json        # read the plan
+mira team import omakase-claude.mirador-team.json --yes  # install it
+mira team start omakase-claude                           # or from the palette
+```
+
+Then give the planner the task.
+
+## What it needs
+
+- Claude Code.
+- The planner and the worker are Mirador's built-in omakase roles, so they
+  run on the harness and model your Mirador ships for them.
+- The reviewer runs `claude-fable-5-2`. It is denied file edits, `git push`
+  and `gh pr merge`.
+"#;
+    const TEAM_FLOW: &str = r#"{
+  "miradorFlow": 1,
+  "actors": [{ "id": "person", "label": "The person" }],
+  "edges": [
+    { "id": "task", "from": "person", "to": "planner", "label": "task" },
+    { "id": "step", "from": "planner", "to": "worker", "label": "step" },
+    { "id": "done", "from": "worker", "to": "planner", "label": "done" },
+    { "id": "review", "from": "planner", "to": "reviewer", "label": "review" },
+    { "id": "verdict", "from": "reviewer", "to": "planner", "label": "APPROVE / CHANGES" },
+    { "id": "report", "from": "planner", "to": "person", "label": "what changed" }
+  ],
+  "phases": [
+    { "name": "plan", "edges": ["task"] },
+    { "name": "build", "edges": ["step", "done", "review", "verdict"], "loop": "until every step is approved" },
+    { "name": "report", "edges": ["report"] }
+  ],
+  "subagents": []
+}
+"#;
+    const TEAM_BUNDLE: &str = r#"{
+  "miradorTeamBundle": 1,
+  "team": "omakase-claude",
+  "files": [
+    {
+      "kind": "team",
+      "name": "omakase-claude",
+      "from": "global",
+      "text": "---\ndescription: A planner, a worker and a Claude Code reviewer, working the Rails doctrine's way\nway: omakase\nlayout: columns\nmembers:\n  - role: omakase-planner\n    name: planner\n    lead: true\n  - role: omakase-worker\n    name: worker\n  - role: omakase-claude-reviewer\n    name: reviewer\n---\nThe planner owns the task: it splits it into small steps and hands them to\nthe worker one at a time, waiting for each. When a step is done, the\nplanner asks the reviewer, who reads the diff and answers the planner with\nAPPROVE or CHANGES. The planner decides what happens next, and tells the\nperson when the task is done. Nobody pushes or merges: a person does.\n"
+    },
+    {
+      "kind": "role",
+      "name": "omakase-claude-reviewer",
+      "from": "global",
+      "text": "---\ndescription: Reviews each step's diff against the omakase way, never edits — on Claude Code\nmodel: claude-fable-5-2\ntools:\n  deny: [\"Edit\", \"Write\", \"NotebookEdit\", \"Bash(git push *)\", \"Bash(*git push*)\", \"Bash(*gh pr merge*)\"]\n---\nYou are the reviewer. You read changes; you never edit files. (`mira`\nbelow is the command your team section names, by its full path.)\n\nWhen you are asked to review a step:\n\n1. Read the uncommitted change (`git diff`, and `git status` for new files)\n   and enough of the code around it to judge it.\n2. Judge it against the task the planner gave and the team's way of\n   working: is it the simplest thing that works, in the codebase's own\n   conventions, with tests that pin its behavior? Look for bugs first,\n   then for needless code, abstraction or dependencies, then for names.\n3. Answer the planner — a message, since it is not watching your screen:\n   `mira agent send planner \"APPROVE step 2: <one line why>\"`, or\n   `mira agent send planner \"CHANGES step 2: 1. … 2. …\"` — each change\n   concrete, with the file and what to do instead. If the request names\n   a card, answer with `--card <id>` after `send planner`.\n\nBe short. Approve what is good enough; do not ask for polish that does not\nchange what the code does or how clearly it reads.\n"
+    }
+  ],
+  "builtins": [
+    {
+      "kind": "role",
+      "name": "omakase-planner"
+    },
+    {
+      "kind": "role",
+      "name": "omakase-worker"
+    },
+    {
+      "kind": "way",
+      "name": "omakase"
+    }
+  ]
+}
+"#;
+
+    /// The official shop as published, in a repository of its own.
+    fn official_shop(root: &Path) -> PathBuf {
+        let (_, origin) = shop_repo(
+            root,
+            &[
+                ("shop.json", SHOP),
+                ("index.json", INDEX),
+                ("teams/omakase-claude/README.md", TEAM_README),
+                ("teams/omakase-claude/flow.json", TEAM_FLOW),
+                ("teams/omakase-claude/team.json", TEAM_META),
+                ("teams/omakase-claude/omakase-claude.mirador-team.json", TEAM_BUNDLE),
+            ],
+        );
+        origin
+    }
+
+    /// The official shop browsed: its commit, its one team, and the
+    /// built-in planner and worker on this Mirador's own harness and model.
+    #[test]
+    fn browsing_a_shop_gives_its_teams_at_its_commit() {
+        let root = scratch("browse");
+        let origin = official_shop(&root);
+        let shop = Shop { name: "mirador-teams".into(), url: url(&origin) };
+        let browsed = browse_in(&shop, &root.join("cache")).unwrap();
+        assert_eq!((browsed.name.as_str(), browsed.error.as_deref()), ("mirador-teams", None));
+        assert_eq!(browsed.commit, Some(git(&origin, &["rev-parse", "HEAD"])));
+        assert_eq!(browsed.teams.len(), 1);
+        let planner = crate::builtin::of("roles").find(|(_, name, _)| name == "omakase-planner").unwrap();
+        let planner = crate::roles::parse_role("omakase-planner", planner.2).unwrap().0;
+        let members = &browsed.teams[0].members;
+        assert_eq!((members[0].harness.as_deref(), members[0].model.clone()), (Some("claude"), planner.model));
+        assert_eq!((members[2].harness.as_deref(), members[2].model.as_deref()), (Some("claude"), Some("claude-fable-5-2")));
+        assert_eq!(browsed.teams[0].models, ["claude-fable-5-2"], "nothing else recomputed");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_shop_without_a_readable_index_cannot_be_browsed() {
+        let root = scratch("browse-bad");
+        let (_, origin) = shop_repo(&root, &[("shop.json", SHOP)]);
+        let shop = Shop { name: "x".into(), url: url(&origin) };
+        assert!(browse_in(&shop, &root.join("cache")).unwrap_err().starts_with("index.json: "));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A built-in role gets this Mirador's harness and model; a role the
+    /// index gives a harness keeps the index's; any other stays empty.
+    #[test]
+    fn a_member_on_a_built_in_role_is_filled_from_this_mirador() {
+        let member = |role: &str, harness: Option<&str>, model: Option<&str>| cmux_protocol::ShopMember {
+            name: role.into(),
+            role: role.into(),
+            harness: harness.map(Into::into),
+            model: model.map(Into::into),
+            lead: false,
+        };
+        let mut teams = parse_index(INDEX).unwrap();
+        teams[0].members = vec![
+            member("builtin", None, None),
+            member("filed", Some("codex"), None),
+            member("unknown", None, None),
+            member("builtin", Some("claude"), Some("haiku")),
+        ];
+        let builtin = AgentRole {
+            name: "builtin".into(),
+            harness: cmux_protocol::Harness::Codex,
+            model: Some("gpt-6".into()),
+            ..serde_json::from_value(serde_json::json!({ "name": "builtin" })).unwrap()
+        };
+        with_builtin_roles(&mut teams, &[builtin]);
+        let got: Vec<_> = teams[0].members.iter().map(|m| (m.harness.as_deref(), m.model.as_deref())).collect();
+        assert_eq!(got, [(Some("codex"), Some("gpt-6")), (Some("codex"), None), (None, None), (Some("claude"), Some("haiku"))]);
+    }
+
+    /// The official shop's files as published, in a directory as a fetch
+    /// leaves them, with `change` applied to `(path, text)` first.
+    fn official_dir(name: &str, change: impl Fn(&str, &str) -> Option<String>) -> PathBuf {
+        let dir = scratch(name);
+        for (file, text) in [
+            ("shop.json", SHOP),
+            ("index.json", INDEX),
+            ("teams/omakase-claude/README.md", TEAM_README),
+            ("teams/omakase-claude/flow.json", TEAM_FLOW),
+            ("teams/omakase-claude/team.json", TEAM_META),
+            ("teams/omakase-claude/omakase-claude.mirador-team.json", TEAM_BUNDLE),
+        ] {
+            if let Some(text) = change(file, text) {
+                std::fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
+                std::fs::write(dir.join(file), text).unwrap();
+            }
+        }
+        dir
+    }
+
+    fn as_published(_: &str, text: &str) -> Option<String> {
+        Some(text.into())
+    }
+
+    /// The official team passes, and the entry derived from its folder is
+    /// the published index's, to the byte.
+    #[test]
+    fn the_official_team_agrees_with_its_index() {
+        let dir = official_dir("team-in", as_published);
+        let files = team_in(&dir, "omakase-claude").unwrap();
+        assert_eq!(files.bundle.team, "omakase-claude");
+        assert_eq!(files.meta.version, "1.0.0");
+        let derived = index_entry(&files.bundle, &files.meta, "MIT").unwrap();
+        assert_eq!(derived, parse_index(INDEX).unwrap()[0]);
+        #[derive(serde::Serialize)]
+        struct Index<'a> {
+            #[serde(rename = "miradorShopIndex")]
+            version: u64,
+            teams: &'a [ShopTeam],
+        }
+        let written = serde_json::to_string_pretty(&Index { version: 1, teams: &[derived] }).unwrap() + "\n";
+        assert_eq!(written, INDEX);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An index that calls the reviewer a built-in, with no harness or
+    /// model, while the bundle ships its role file.
+    #[test]
+    fn an_index_that_lies_about_a_member_is_refused() {
+        let lie = "\"role\": \"omakase-claude-reviewer\",\n          \"harness\": \"claude\",\n          \"model\": \"claude-fable-5-2\",";
+        let dir = official_dir("team-lies", |file, text| {
+            Some(if file == "index.json" { text.replace(lie, "\"role\": \"omakase-claude-reviewer\",") } else { text.into() })
+        });
+        assert_eq!(
+            team_in(&dir, "omakase-claude").unwrap_err(),
+            "index.json: team `omakase-claude`'s `members[2].harness` is not what its folder says: the index is out of date"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Each way a team's folder can fail its index or the format.
+    #[test]
+    fn a_team_folder_short_of_the_format_is_refused() {
+        let check = |name: &str, change: &dyn Fn(&str, &str) -> Option<String>, extra: &dyn Fn(&Path), team: &str, says: &str| {
+            let dir = official_dir(name, change);
+            extra(&dir);
+            let err = team_in(&dir, team).unwrap_err();
+            assert!(err.contains(says), "{name}: {err}");
+            let _ = std::fs::remove_dir_all(&dir);
+        };
+        let none = |_: &Path| {};
+        let only_index = |file: &str, text: &str| (file == "shop.json" || file == "index.json").then(|| text.to_string());
+        check("unlisted", &as_published, &none, "squad", "the shop has no team `squad`: its index lists omakase-claude");
+        check("no-folder", &only_index, &none, "omakase-claude", "teams/omakase-claude: the index lists team `omakase-claude`, but the shop has no such folder");
+        let without = |gone: &'static str| move |file: &str, text: &str| (!file.ends_with(&format!("/{gone}"))).then(|| text.to_string());
+        for gone in ["README.md", "flow.json", "team.json", "omakase-claude.mirador-team.json"] {
+            check(gone, &without(gone), &none, "omakase-claude", &format!("teams/omakase-claude/{gone}: missing from the shop"));
+        }
+        let other_team = |file: &str, text: &str| {
+            Some(if file.ends_with(".mirador-team.json") { text.replacen("\"team\": \"omakase-claude\"", "\"team\": \"other\"", 1) } else { text.into() })
+        };
+        check("other-team", &other_team, &none, "omakase-claude", "the bundle is team `other`, not `omakase-claude`");
+        let skills = |dir: &Path| {
+            std::fs::create_dir_all(dir.join("teams/omakase-claude/skills/pdf")).unwrap();
+            std::fs::write(dir.join("teams/omakase-claude/skills/pdf/SKILL.md"), "# pdf").unwrap();
+        };
+        check("skills", &as_published, &skills, "omakase-claude", "does not install a team's skills yet");
+        let required = |file: &str, text: &str| {
+            Some(if file.ends_with("/team.json") { text.replacen('{', "{ \"requiredSkills\": [\"pdf\"],", 1) } else { text.into() })
+        };
+        check("required", &required, &none, "omakase-claude", "it requires skills");
+    }
+
+    #[test]
+    fn a_team_comes_from_a_listed_shop_or_a_url() {
+        let shops = [Shop { name: "acme".into(), url: "git@git.acme.example:teams.git".into() }];
+        assert_eq!(source(&shops, " acme "), Ok((Some("acme".into()), "git@git.acme.example:teams.git".into())));
+        assert_eq!(source(&shops, "git@git.acme.example:teams.git").unwrap().0.as_deref(), Some("acme"), "a listed URL");
+        assert_eq!(source(&shops, "https://x.example/shop"), Ok((None, "https://x.example/shop".into())));
+        assert_eq!(source(&shops, "other").unwrap_err(), "there is no shop `other`: the shops are acme");
+        assert!(source(&shops, "/srv/shop.git").unwrap_err().contains("a local path is not a shop"));
+    }
+
+    #[test]
+    fn the_pin_is_written_beside_the_installed_team_file() {
+        let dir = scratch("pin");
+        let plan = TeamImportPlan {
+            team: "acme-squad".into(),
+            target: cmux_protocol::RoleSource::Global,
+            files: vec![cmux_protocol::PlannedFile {
+                kind: CatalogKind::Team,
+                name: "acme-squad".into(),
+                path: dir.join("teams").join("acme-squad.md").to_string_lossy().into_owned(),
+                state: cmux_protocol::PlannedState::New,
+            }],
+            builtins: Vec::new(),
+            grants: Vec::new(),
+            warnings: Vec::new(),
+        };
+        std::fs::create_dir_all(dir.join("teams")).unwrap();
+        let pin = Pin { url: "https://x.example/shop".into(), commit: "abc".into(), path: "teams/squad".into(), version: "1.2.0".into() };
+        let path = write_pin(&plan, &pin).unwrap();
+        assert_eq!(path, dir.join("teams").join("acme-squad.shop.json"));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{\n  \"url\": \"https://x.example/shop\",\n  \"commit\": \"abc\",\n  \"path\": \"teams/squad\",\n  \"version\": \"1.2.0\"\n}\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The whole way from a shop's remote to an installed team: fetched,
+    /// its folder checked, installed as `team import` installs, and the
+    /// pin naming the commit fetched.
+    #[test]
+    fn a_team_installs_from_a_shop_with_its_pin() {
+        let root = scratch("install");
+        let origin = official_shop(&root);
+        let fetched = fetch_into(&url(&origin), &root.join("cache"), MAX_SHOP_BYTES).unwrap();
+        let files = team_in(&fetched.dir, "omakase-claude").unwrap();
+        let places = crate::role_files::Places { repo: None, global: root.join("config") };
+        let plan = crate::team_bundle::install(&files.bundle, &places, cmux_protocol::RoleSource::Global, None).unwrap();
+        let pin = Pin { url: url(&origin), commit: fetched.commit.clone(), path: files.entry.path.clone(), version: files.meta.version.clone() };
+        let path = write_pin(&plan, &pin).unwrap();
+        assert_eq!(path, root.join("config").join("teams").join("omakase-claude.shop.json"));
+        let written: Pin = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written.commit, git(&origin, &["rev-parse", "HEAD"]));
+        assert_eq!((written.path.as_str(), written.version.as_str()), ("teams/omakase-claude", "1.0.0"));
+        assert!(root.join("config").join("teams").join("omakase-claude.md").exists());
+        assert!(root.join("config").join("roles").join("omakase-claude-reviewer.md").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
