@@ -621,18 +621,19 @@ fn base_commit(dir: &Path, name: &str) -> Result<String, String> {
 /// version went up from what it was there. A team new since, or whose
 /// team.json there does not parse, has nothing to compare.
 fn version_problem(dir: &Path, folder: &str, name: &str, commit: &str, version: &str) -> Result<(), String> {
+    let git_at = |args: &[&str]| git_at(dir, args).map_err(|e| format!("{folder}: could not compare it with {name}: {e}"));
     // `--quiet` exits 1 on a difference: no output, so `None`.
-    let changed = git_at(dir, &["diff", "--quiet", "--no-ext-diff", commit, "--", folder])?.is_none()
-        || git_at(dir, &["ls-files", "--others", "--exclude-standard", "--", folder])?.is_some_and(|out| !out.is_empty());
+    let changed = git_at(&["diff", "--quiet", "--no-ext-diff", commit, "--", folder])?.is_none()
+        || git_at(&["ls-files", "--others", "--exclude-standard", "--", folder])?.is_some_and(|out| !out.is_empty());
     if !changed {
         return Ok(());
     }
     let file = format!("{folder}/team.json");
-    if git_at(dir, &["ls-tree", "--name-only", commit, "--", &file])?.is_none_or(|listed| listed.is_empty()) {
+    if git_at(&["ls-tree", "--name-only", commit, "--", &file])?.is_none_or(|listed| listed.is_empty()) {
         return Ok(());
     }
     // `./` makes the path the work tree's, from `dir`, not the repository's root.
-    let Some(text) = git_at(dir, &["show", &format!("{commit}:./{file}")])? else {
+    let Some(text) = git_at(&["show", &format!("{commit}:./{file}")])? else {
         return Ok(());
     };
     let Ok(was) = parse_team_meta(&text) else {
@@ -1811,6 +1812,9 @@ Then give the planner the task.
         let dir = official_repo("base-refused");
         assert_eq!(based(&dir, "-x"), ["--base `-x`: a ref does not start with `-`"]);
         assert_eq!(based(&dir, "nope"), ["--base `nope`: no such commit here"]);
+        let gone = "0".repeat(40);
+        let err = version_problem(&dir, "teams/omakase-claude", "main", &gone, "1.0.0").unwrap_err();
+        assert!(err.starts_with("teams/omakase-claude: could not compare it with main: fatal: "), "{err}");
         let plain = official_dir("base-plain", as_published);
         let problems = based(&plain, "main");
         assert!(problems.len() == 1 && problems[0].starts_with("--base: fatal: not a git repository"), "{problems:?}");
