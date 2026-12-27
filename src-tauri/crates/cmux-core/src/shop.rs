@@ -253,6 +253,12 @@ pub fn parse_flow(text: &str, members: &[String]) -> Result<Flow, String> {
         if blank(&phase.name) {
             return refuse(format!("`phases[{i}].name` is empty"));
         }
+        if phase.edges.is_empty() {
+            return refuse(format!("`phases[{i}].edges` is empty: a phase draws at least one edge"));
+        }
+        if phase.repeat.as_deref().is_some_and(blank) {
+            return refuse(format!("`phases[{i}].loop` is empty: leave it out for a phase that does not repeat"));
+        }
         for id in &phase.edges {
             match edges.get_mut(id.as_str()) {
                 None => return refuse(format!("`phases[{i}].edges` names `{id}`, which is no edge")),
@@ -327,7 +333,7 @@ fn versioned(file: &str, key: &str, text: &str) -> Result<serde_json::Value, Str
     match value.get(key).and_then(|v| v.as_u64()) {
         None => Err(format!("{file}: it has no `{key}` version")),
         Some(v) if v != VERSION => {
-            Err(format!("{file}: a version {v} shop; this Mirador reads version {VERSION}: update Mirador"))
+            Err(format!("{file}: format version {v}; this Mirador reads version {VERSION}: update Mirador"))
         }
         Some(_) => Ok(value),
     }
@@ -956,9 +962,9 @@ mod tests {
         let members = ["planner".to_string(), "worker".to_string()];
         assert!(parse_flow(&base().to_string(), &members).is_ok());
         type Change = fn(&mut serde_json::Value);
-        let cases: [(&str, Change); 18] = [
+        let cases: [(&str, Change); 20] = [
             ("it has no `miradorFlow` version", |f| drop(f.as_object_mut().unwrap().remove("miradorFlow"))),
-            ("a version 2", |f| f["miradorFlow"] = 2.into()),
+            ("flow.json: format version 2; this Mirador reads version 1", |f| f["miradorFlow"] = 2.into()),
             ("missing field `actors`", |f| drop(f.as_object_mut().unwrap().remove("actors"))),
             ("missing field `edges`", |f| drop(f.as_object_mut().unwrap().remove("edges"))),
             ("missing field `phases`", |f| drop(f.as_object_mut().unwrap().remove("phases"))),
@@ -971,7 +977,9 @@ mod tests {
             ("`edges[1].from` is `stranger`, neither a member nor an actor", |f| f["edges"][1]["from"] = "stranger".into()),
             ("`edges[0].to` is `ci`, neither a member nor an actor", |f| f["edges"][0]["to"] = "ci".into()),
             ("`phases[1].edges` names `stride`, which is no edge", |f| f["phases"][1]["edges"][0] = "stride".into()),
-            ("edge `step` is in no phase", |f| f["phases"][1]["edges"] = serde_json::json!([])),
+            ("edge `step` is in no phase", |f| drop(f["phases"].as_array_mut().unwrap().pop())),
+            ("`phases[1].edges` is empty", |f| f["phases"][1]["edges"] = serde_json::json!([])),
+            ("`phases[1].loop` is empty", |f| f["phases"][1]["loop"] = "  ".into()),
             ("edge `ask` is in phase `plan` and again in `build`", |f| f["phases"][1]["edges"].as_array_mut().unwrap().push("ask".into())),
             ("`phases[0].name` is empty", |f| f["phases"][0]["name"] = "".into()),
             ("`subagents[0].member` is `reviewer`, not a member", |f| f["subagents"][0]["member"] = "reviewer".into()),
