@@ -170,6 +170,113 @@ pub fn parse_team_meta(text: &str) -> Result<TeamMeta, String> {
     Ok(meta)
 }
 
+/// A team's `flow.json`: how it works, as Mirador draws it. Members are
+/// not in it; they come from the team file.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Flow {
+    /// Outside actors: the person, GitHub, CI.
+    pub actors: Vec<FlowActor>,
+    pub edges: Vec<FlowEdge>,
+    /// In order; each edge is in exactly one.
+    pub phases: Vec<FlowPhase>,
+    pub subagents: Vec<FlowSubagent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct FlowActor {
+    pub id: String,
+    pub label: String,
+}
+
+/// Who sends to whom: `from` and `to` are a member's name or an actor's id.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct FlowEdge {
+    pub id: String,
+    pub from: String,
+    pub to: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct FlowPhase {
+    pub name: String,
+    /// Edge ids.
+    pub edges: Vec<String>,
+    /// What it repeats until, as `until approved`.
+    #[serde(default, rename = "loop")]
+    pub repeat: Option<String>,
+}
+
+/// A subagent a member is expected to spawn.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct FlowSubagent {
+    pub member: String,
+    pub description: String,
+}
+
+/// A team folder's `flow.json`, checked against the team's `members`
+/// (as [`crate::teams::seats`] names them): every name in it is a member
+/// or one of its actors, and every edge is drawn in exactly one phase.
+pub fn parse_flow(text: &str, members: &[String]) -> Result<Flow, String> {
+    let value = versioned("flow.json", "miradorFlow", text)?;
+    let flow: Flow = serde_json::from_value(value).map_err(|e| format!("flow.json: {e}"))?;
+    let refuse = |why: String| Err(format!("flow.json: {why}"));
+    let blank = |s: &str| s.trim().is_empty();
+    let is_member = |name: &str| members.iter().any(|m| m == name);
+    let mut actors = BTreeSet::new();
+    for (i, actor) in flow.actors.iter().enumerate() {
+        if blank(&actor.id) || blank(&actor.label) {
+            return refuse(format!("`actors[{i}]` has an empty `id` or `label`"));
+        }
+        if is_member(&actor.id) {
+            return refuse(format!("`actors[{i}].id` is `{}`, a member's name", actor.id));
+        }
+        if !actors.insert(actor.id.as_str()) {
+            return refuse(format!("`actors[{i}].id` `{}` is used twice", actor.id));
+        }
+    }
+    let mut edges = BTreeMap::new();
+    for (i, edge) in flow.edges.iter().enumerate() {
+        if blank(&edge.id) || blank(&edge.label) {
+            return refuse(format!("`edges[{i}]` has an empty `id` or `label`"));
+        }
+        for (field, end) in [("from", &edge.from), ("to", &edge.to)] {
+            if !is_member(end) && !actors.contains(end.as_str()) {
+                return refuse(format!("`edges[{i}].{field}` is `{end}`, neither a member nor an actor"));
+            }
+        }
+        if edges.insert(edge.id.as_str(), None::<&str>).is_some() {
+            return refuse(format!("`edges[{i}].id` `{}` is used twice", edge.id));
+        }
+    }
+    for (i, phase) in flow.phases.iter().enumerate() {
+        if blank(&phase.name) {
+            return refuse(format!("`phases[{i}].name` is empty"));
+        }
+        for id in &phase.edges {
+            match edges.get_mut(id.as_str()) {
+                None => return refuse(format!("`phases[{i}].edges` names `{id}`, which is no edge")),
+                Some(Some(first)) => {
+                    return refuse(format!("edge `{id}` is in phase `{first}` and again in `{}`", phase.name));
+                }
+                Some(in_phase) => *in_phase = Some(phase.name.as_str()),
+            }
+        }
+    }
+    if let Some(edge) = flow.edges.iter().find(|e| edges[e.id.as_str()].is_none()) {
+        return refuse(format!("edge `{}` is in no phase", edge.id));
+    }
+    for (i, subagent) in flow.subagents.iter().enumerate() {
+        if !is_member(&subagent.member) {
+            return refuse(format!("`subagents[{i}].member` is `{}`, not a member", subagent.member));
+        }
+        if blank(&subagent.description) {
+            return refuse(format!("`subagents[{i}].description` is empty"));
+        }
+    }
+    Ok(flow)
+}
+
 /// A team's version is MAJOR.MINOR.PATCH, digits only: what Mirador
 /// compares and shows.
 fn version(file: &str, version: &str) -> Result<(), String> {
@@ -343,11 +450,9 @@ pub fn team_in(dir: &Path, team: &str) -> Result<ShopTeamFiles, String> {
         return Err(format!("{folder}: the index lists team `{team}`, but the shop has no such folder"));
     }
     let bundle_file = format!("{folder}/{team}.mirador-team.json");
-    // README.md and flow.json are only read here: flow.json's parsing
-    // comes later.
-    for file in ["README.md", "flow.json"] {
-        read_capped(dir, &format!("{folder}/{file}"))?;
-    }
+    // README.md is only read here, for the cap: it is shown as text.
+    read_capped(dir, &format!("{folder}/README.md"))?;
+    let flow_text = read_capped(dir, &format!("{folder}/flow.json"))?;
     let bundle_text = read_capped(dir, &bundle_file)?;
     let meta_text = read_capped(dir, &format!("{folder}/team.json"))?;
     // Slice D: until skills install with their team, a team that needs
@@ -368,6 +473,8 @@ pub fn team_in(dir: &Path, team: &str) -> Result<ShopTeamFiles, String> {
     if let Some(field) = first_difference(&as_json(&derived)?, &as_json(&entry)?, String::new()) {
         return Err(format!("index.json: team `{team}`'s `{field}` is not what its folder says: the index is out of date"));
     }
+    let members: Vec<String> = derived.members.iter().map(|m| m.name.clone()).collect();
+    parse_flow(&flow_text, &members).map_err(|e| format!("{folder}/{e}"))?;
     Ok(ShopTeamFiles { bundle, meta, entry })
 }
 
@@ -810,6 +917,77 @@ mod tests {
         assert_eq!((team.harnesses.clone(), team.models.clone()), (vec!["claude".to_string()], vec!["claude-fable-5-2".to_string()]));
         let meta = parse_team_meta(TEAM_META).unwrap();
         assert_eq!((meta.version.as_str(), meta.license, meta.required_skills.len()), ("1.0.0", None, 0));
+    }
+
+    fn omakase() -> Vec<String> {
+        ["planner", "worker", "reviewer"].map(String::from).to_vec()
+    }
+
+    #[test]
+    fn the_official_flow_parses_against_its_members() {
+        let flow = parse_flow(TEAM_FLOW, &omakase()).unwrap();
+        assert_eq!(flow.actors, [FlowActor { id: "person".into(), label: "The person".into() }]);
+        let edges: Vec<_> = flow.edges.iter().map(|e| (e.from.as_str(), e.to.as_str())).collect();
+        assert_eq!(edges[0], ("person", "planner"));
+        assert_eq!(edges.len(), 6);
+        let phases: Vec<_> = flow.phases.iter().map(|p| (p.name.as_str(), p.edges.len(), p.repeat.as_deref())).collect();
+        assert_eq!(phases, [("plan", 1, None), ("build", 4, Some("until every step is approved")), ("report", 1, None)]);
+        assert!(flow.subagents.is_empty());
+        let err = parse_flow(TEAM_FLOW, &["planner".to_string(), "worker".to_string()]).unwrap_err();
+        assert_eq!(err, "flow.json: `edges[3].to` is `reviewer`, neither a member nor an actor");
+    }
+
+    /// Each way a flow can fail the format, by the field it names.
+    #[test]
+    fn a_flow_short_of_the_format_is_refused() {
+        let base = || {
+            serde_json::json!({
+                "miradorFlow": 1,
+                "actors": [{ "id": "person", "label": "The person" }],
+                "edges": [
+                    { "id": "ask", "from": "person", "to": "planner", "label": "task" },
+                    { "id": "step", "from": "planner", "to": "worker", "label": "step" }
+                ],
+                "phases": [{ "name": "plan", "edges": ["ask"] }, { "name": "build", "edges": ["step"], "loop": "until approved" }],
+                "subagents": [{ "member": "worker", "description": "Explores the code" }],
+                "later": "ignored"
+            })
+        };
+        let members = ["planner".to_string(), "worker".to_string()];
+        assert!(parse_flow(&base().to_string(), &members).is_ok());
+        type Change = fn(&mut serde_json::Value);
+        let cases: [(&str, Change); 18] = [
+            ("it has no `miradorFlow` version", |f| drop(f.as_object_mut().unwrap().remove("miradorFlow"))),
+            ("a version 2", |f| f["miradorFlow"] = 2.into()),
+            ("missing field `actors`", |f| drop(f.as_object_mut().unwrap().remove("actors"))),
+            ("missing field `edges`", |f| drop(f.as_object_mut().unwrap().remove("edges"))),
+            ("missing field `phases`", |f| drop(f.as_object_mut().unwrap().remove("phases"))),
+            ("missing field `subagents`", |f| drop(f.as_object_mut().unwrap().remove("subagents"))),
+            ("`actors[1].id` `person` is used twice", |f| { let actor = f["actors"][0].clone(); f["actors"].as_array_mut().unwrap().push(actor) }),
+            ("`actors[0].id` is `worker`, a member's name", |f| f["actors"][0]["id"] = "worker".into()),
+            ("`actors[0]` has an empty `id` or `label`", |f| f["actors"][0]["label"] = " ".into()),
+            ("`edges[1].id` `ask` is used twice", |f| f["edges"][1]["id"] = "ask".into()),
+            ("`edges[0]` has an empty `id` or `label`", |f| f["edges"][0]["id"] = "".into()),
+            ("`edges[1].from` is `stranger`, neither a member nor an actor", |f| f["edges"][1]["from"] = "stranger".into()),
+            ("`edges[0].to` is `ci`, neither a member nor an actor", |f| f["edges"][0]["to"] = "ci".into()),
+            ("`phases[1].edges` names `stride`, which is no edge", |f| f["phases"][1]["edges"][0] = "stride".into()),
+            ("edge `step` is in no phase", |f| f["phases"][1]["edges"] = serde_json::json!([])),
+            ("edge `ask` is in phase `plan` and again in `build`", |f| f["phases"][1]["edges"].as_array_mut().unwrap().push("ask".into())),
+            ("`phases[0].name` is empty", |f| f["phases"][0]["name"] = "".into()),
+            ("`subagents[0].member` is `reviewer`, not a member", |f| f["subagents"][0]["member"] = "reviewer".into()),
+        ];
+        for (says, change) in cases {
+            let mut flow = base();
+            change(&mut flow);
+            let err = parse_flow(&flow.to_string(), &members).unwrap_err();
+            assert!(err.starts_with("flow.json: ") && err.contains(says), "{says}: {err}");
+        }
+        let mut flow = base();
+        flow["subagents"][0]["description"] = "".into();
+        assert!(parse_flow(&flow.to_string(), &members).unwrap_err().contains("`subagents[0].description` is empty"));
+        let mut flow = base();
+        flow["actors"][0]["label"] = "\u{1b}[2J".into();
+        assert!(parse_flow(&flow.to_string(), &members).unwrap_err().contains("holds a control character"));
     }
 
     /// A later minor addition does not break an older Mirador.
@@ -1386,6 +1564,10 @@ Then give the planner the task.
             Some(if file.ends_with("/team.json") { text.replacen('{', "{ \"requiredSkills\": [\"pdf\"],", 1) } else { text.into() })
         };
         check("required", &required, &none, "omakase-claude", "it requires skills");
+        let stranger = |file: &str, text: &str| {
+            Some(if file.ends_with("/flow.json") { text.replacen("\"to\": \"reviewer\"", "\"to\": \"stranger\"", 1) } else { text.into() })
+        };
+        check("stranger", &stranger, &none, "omakase-claude", "teams/omakase-claude/flow.json: `edges[3].to` is `stranger`, neither a member nor an actor");
     }
 
     #[test]
