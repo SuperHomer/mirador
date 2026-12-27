@@ -715,9 +715,6 @@ pub struct Published {
     pub version: String,
     /// Paths in the shop, in the order written.
     pub written: Vec<String>,
-    /// What `shop check` finds in the shop afterwards, all of it in
-    /// other teams: this one was checked before it was written.
-    pub problems: Vec<String>,
 }
 
 /// Writes `bundle`, as `team export` gives it, into the shop whose
@@ -754,12 +751,21 @@ pub fn publish_team(dir: &Path, bundle: &Bundle, bump: Bump, description: Option
     for file in [&bundle_file, &meta_file, &flow_file, &readme_file] {
         real(dir, file, false)?;
     }
+    // A shop that fails its check would not take the team's index entry
+    // (--write leaves the index alone then), and its pull request could
+    // never pass: the shop is fixed first. Only its index may be out of
+    // date, since publish writes it.
+    let before = check_shop(dir, false, None);
+    if !before.problems.is_empty() {
+        return Err(format!("the shop fails its check already: fix the shop first\n{}", before.problems.join("\n")));
+    }
     let bundle_text = bundle.to_text();
     let mut files = vec![(bundle_file.clone(), bundle_text.clone())];
     let (old_version, flow) = if std::fs::symlink_metadata(dir.join(&folder)).is_ok() {
         let meta_text = read_capped(dir, &meta_file)?;
         let meta = parse_team_meta(&meta_text).map_err(|e| format!("{folder}/{e}"))?;
-        let same_bundle = std::fs::read_to_string(dir.join(&bundle_file)).is_ok_and(|t| t == bundle_text);
+        // As committed: Git on Windows checks the file out with CRLF.
+        let same_bundle = std::fs::read_to_string(dir.join(&bundle_file)).is_ok_and(|t| t.replace("\r\n", "\n") == bundle_text);
         if same_bundle && description.is_none_or(|d| d == meta.description) {
             return Err(format!("nothing to publish: {folder} is already this export"));
         }
@@ -805,10 +811,16 @@ pub fn publish_team(dir: &Path, bundle: &Bundle, bump: Bump, description: Option
         written.push(file);
     }
     let check = check_shop(dir, true, None);
+    if !check.problems.is_empty() || check.index_stale {
+        return Err(format!(
+            "{folder} is written, but index.json could not be: {}",
+            check.problems.first().map_or("it is not what the team folders give", String::as_str)
+        ));
+    }
     if std::fs::read(dir.join("index.json")).ok() != index_before {
         written.push("index.json".into());
     }
-    Ok(Published { folder, old_version, version: meta.version, written, problems: check.problems })
+    Ok(Published { folder, old_version, version: meta.version, written })
 }
 
 /// Refuses `path` of the shop at `dir` when it is there as anything but
@@ -904,7 +916,9 @@ pub fn publish_branch(dir: &Path, bundle: &Bundle, bump: Bump, description: Opti
     };
     git_must(dir, &["switch", "-q", "-c", &branch]).map_err(|e| left(e, &before, false, false))?;
     let on = format!("branch {branch}");
-    git_must(dir, &["add", "--", &folder, "index.json"]).map_err(|e| left(e, &on, false, true))?;
+    let mut add = vec!["add", "--"];
+    add.extend([folder.as_str(), "index.json"].into_iter().filter(|p| dir.join(p).exists()));
+    git_must(dir, &add).map_err(|e| left(e, &on, false, true))?;
     let commit = ["commit", "-q", "-m", &subject, "-m", "Published with mira team publish."];
     git_must(dir, &commit).map_err(|e| left(e, &on, true, true))?;
     let commit = git_must(dir, &["rev-parse", "HEAD"])?;
@@ -939,6 +953,11 @@ pub fn push(dir: &Path, branch: &str) -> Result<(), String> {
         true => Ok(()),
         false => Err(format!("git push -u origin {branch} failed")),
     }
+}
+
+/// Whether the shop clone at `dir` has a remote `name`.
+pub fn has_remote(dir: &Path, name: &str) -> bool {
+    matches!(git_at(dir, &["remote", "get-url", name]), Ok(Some(_)))
 }
 
 /// The host of the shop clone's `origin`, to pick the tool that opens a
@@ -1738,11 +1757,18 @@ mod tests {
     /// git as a test runs it: never with the person's own config or
     /// identity, which would make a test pass or fail by their computer.
     pub(super) fn without_the_persons_config(git: &mut std::process::Command) {
-        // One file for every run, left empty: nothing writes to it.
-        let empty = std::env::temp_dir().join("mira-shop-tests-gitconfig");
-        if !empty.exists() {
-            std::fs::write(&empty, "").unwrap();
-        }
+        // In a folder this process made, which create_dir refuses to take
+        // over: a file at a known path in a shared temp dir could have been
+        // left there by anyone, with a core.fsmonitor to run.
+        static EMPTY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        let empty = EMPTY.get_or_init(|| {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let folder = std::env::temp_dir().join(format!("mira-shop-gitconfig-{}-{nanos}", std::process::id()));
+            std::fs::create_dir(&folder).unwrap();
+            let file = folder.join("gitconfig");
+            std::fs::File::create_new(&file).unwrap();
+            file
+        });
         git.env("GIT_CONFIG_GLOBAL", empty).env("GIT_CONFIG_NOSYSTEM", "1");
         for var in ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"] {
             git.env_remove(var);
@@ -2581,7 +2607,7 @@ Then give the planner the task.
         let dir = shop_for("publish-new");
         let bundle = pair(&[("boss", true), ("helper", false), ("tester", false)], "");
         let done = publish_team(&dir, &bundle, Bump::Patch, Some("A boss and two hands")).unwrap();
-        assert_eq!((done.old_version, done.version.as_str(), done.problems.clone()), (None, "1.0.0", vec![]));
+        assert_eq!((done.old_version, done.version.as_str()), (None, "1.0.0"));
         assert_eq!(
             done.written,
             ["teams/pair/pair.mirador-team.json", "teams/pair/team.json", "teams/pair/flow.json", "teams/pair/README.md", "index.json"]
@@ -2601,6 +2627,10 @@ Then give the planner the task.
 
         let again = publish_team(&dir, &bundle, Bump::Patch, None).unwrap_err();
         assert_eq!(again, "nothing to publish: teams/pair is already this export");
+        let file = dir.join("teams/pair/pair.mirador-team.json");
+        std::fs::write(&file, bundle.to_text().replace('\n', "\r\n")).unwrap();
+        let again = publish_team(&dir, &bundle, Bump::Patch, None).unwrap_err();
+        assert_eq!(again, "nothing to publish: teams/pair is already this export", "as Git on Windows checks it out");
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
@@ -2615,7 +2645,7 @@ Then give the planner the task.
         let flow = std::fs::read_to_string(dir.join("teams/pair/flow.json")).unwrap();
         let changed = pair(&[("boss", true), ("helper", false)], "model: claude-haiku-5-5\n");
         let done = publish_team(&dir, &changed, Bump::Minor, None).unwrap();
-        assert_eq!((done.old_version.as_deref(), done.version.as_str(), done.problems.clone()), (Some("1.0.0"), "1.1.0", vec![]));
+        assert_eq!((done.old_version.as_deref(), done.version.as_str()), (Some("1.0.0"), "1.1.0"));
         assert_eq!(done.written, ["teams/pair/pair.mirador-team.json", "teams/pair/team.json", "index.json"]);
         assert_eq!(std::fs::read_to_string(&readme).unwrap(), "# pair\n\nMine.\n");
         assert_eq!(std::fs::read_to_string(dir.join("teams/pair/flow.json")).unwrap(), flow);
@@ -2699,6 +2729,10 @@ Then give the planner the task.
         assert!(e.contains("control character"), "{e}");
         let e = publish_team(&dir, &Bundle { team: "../x".into(), ..pair(&[("boss", true)], "") }, Bump::Patch, Some("x")).unwrap_err();
         assert!(e.contains("not a team name"), "{e}");
+        std::fs::create_dir(dir.join("teams/other")).unwrap();
+        let e = unwritten(publish_team(&dir, &pair(&[("boss", true)], ""), Bump::Patch, Some("A pair")).unwrap_err());
+        assert!(e.starts_with("the shop fails its check already: fix the shop first\nteams/other/README.md: missing"), "{e}");
+        std::fs::remove_dir(dir.join("teams/other")).unwrap();
         std::fs::write(dir.join("shop.json"), "{}").unwrap();
         let e = unwritten(publish_team(&dir, &pair(&[("boss", true)], ""), Bump::Patch, Some("A pair")).unwrap_err());
         assert!(e.starts_with("shop.json:"), "{e}");
@@ -2746,6 +2780,20 @@ Then give the planner the task.
         push(&dir, &update.branch).unwrap();
         assert_eq!(git(&origin, &["rev-parse", "refs/heads/publish/pair-1.1.0"]), update.commit);
         assert_eq!(git(&dir, &["rev-parse", "--abbrev-ref", "@{upstream}"]), "origin/publish/pair-1.1.0");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// A shop with no index.json yet gets one, in the commit.
+    #[test]
+    fn publishing_writes_and_commits_a_missing_index() {
+        let (dir, _) = clone_for("branch-no-index");
+        git(&dir, &["rm", "-q", "index.json"]);
+        git(&dir, &["commit", "-q", "-m", "No index"]);
+        let done = publish_branch(&dir, &pair(&[("boss", true)], ""), Bump::Patch, Some("A pair")).unwrap();
+        assert_eq!(done.published.written.last().map(String::as_str), Some("index.json"));
+        assert!(git(&dir, &["show", "--name-only", "--format=", "HEAD"]).lines().any(|f| f == "index.json"));
+        let check = check_shop(&dir, false, None);
+        assert_eq!((check.problems, check.index_stale), (vec![], false));
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 

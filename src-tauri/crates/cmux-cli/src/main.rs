@@ -3316,17 +3316,15 @@ fn team_publish(
         println!("  {file}");
     }
     println!("Committed {} on branch {}", &done.commit[..done.commit.len().min(12)], done.branch);
-    println!("The clone is now on {}. Before the next publish, go back and pull:", done.branch);
-    match &done.was_on {
-        Some(branch) => println!("  cd {} && git switch {branch} && git pull", cd_word(dir)),
-        None => println!("  cd {} && git switch <the shop's default branch> && git pull", cd_word(dir)),
+    // origin is the author's fork, and a merged pull request lands in the
+    // shop itself: a pull from origin would not bring the team back.
+    let back = done.was_on.as_deref().unwrap_or("<the shop's default branch>");
+    println!("The clone is now on {}. Before the next publish, bring {back} up to date with the shop itself:", done.branch);
+    if !cmux_core::shop::has_remote(dir, "upstream") {
+        println!("  cd {} && git remote add upstream <the shop's URL>", cd_word(dir));
     }
-    if !done.published.problems.is_empty() {
-        println!("The shop's check finds problems in other teams; a pull request's check will too:");
-        for problem in &done.published.problems {
-            println!("  {problem}");
-        }
-    }
+    println!("  cd {} && git switch {back} && git pull upstream {back}", cd_word(dir));
+    println!("  (on GitHub, gh repo sync updates your fork from the shop; then git pull)");
     if no_push {
         println!("Next: cd {} && git push -u origin {}", cd_word(dir), done.branch);
         return Ok(());
