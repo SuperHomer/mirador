@@ -1081,9 +1081,14 @@ origin is on github.com and `gh` is installed, with `glab` when its host
 is a GitLab one, otherwise it prints the branch to open one from.
 `--no-push` stops after the commit and prints the push. The push and
 the pull request run in your terminal, and may ask for your
-credentials. It branches from wherever the clone is, so switch it to
-the shop's default branch and pull first; and after a publish the clone
-is left on the publish branch, which the command reminds you of.
+credentials. It branches from wherever the clone is, and after a
+publish the clone is left on the publish branch. So before the next
+one, switch back to the default branch and bring it up to date from
+the shop itself, not from `origin`: origin is your fork, and a merged
+pull request lands in the shop, so a pull from origin leaves the team
+out and the next publish takes it for new. With the shop as a remote
+named `upstream`, `git pull upstream <branch>`; on GitHub, `gh repo
+sync` updates the fork, then `git pull`. The command prints this.
 
 ### Handoffs
 
