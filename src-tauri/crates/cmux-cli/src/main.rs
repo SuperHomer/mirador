@@ -3198,6 +3198,17 @@ fn render_runs(data: &serde_json::Value) {
 }
 
 /// A shop a line: name and URL, the official one marked.
+fn shop_lines(shops: &[cmux_protocol::Shop]) -> Vec<String> {
+    shops
+        .iter()
+        .map(|s| match s.name == cmux_core::shop::OFFICIAL_NAME && s.url == cmux_core::shop::OFFICIAL_URL {
+            true => format!("{}\t{}\t(official)", s.name, s.url),
+            false => format!("{}\t{}", s.name, s.url),
+        })
+        .collect()
+}
+
+/// `mira shop check`, run here with no Mirador: a shop's CI has none.
 fn shop_check(dir: &std::path::Path, write: bool) -> Result<(), String> {
     let check = cmux_core::shop::check_shop(dir, write);
     let lines = shop_check_lines(&check, write);
@@ -3225,16 +3236,6 @@ fn shop_check_lines(check: &cmux_core::shop::ShopCheck, write: bool) -> Vec<Stri
         lines.push(format!("ok: shop `{name}`, {teams}"));
     }
     lines
-}
-
-fn shop_lines(shops: &[cmux_protocol::Shop]) -> Vec<String> {
-    shops
-        .iter()
-        .map(|s| match s.name == cmux_core::shop::OFFICIAL_NAME && s.url == cmux_core::shop::OFFICIAL_URL {
-            true => format!("{}\t{}\t(official)", s.name, s.url),
-            false => format!("{}\t{}", s.name, s.url),
-        })
-        .collect()
 }
 
 /// What `shop add` added, as its shop.json says.

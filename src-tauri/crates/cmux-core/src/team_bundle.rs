@@ -328,7 +328,7 @@ fn prepare(
     Ok((plan, texts))
 }
 
-fn word(kind: Kind) -> &'static str {
+pub(crate) fn word(kind: Kind) -> &'static str {
     match kind {
         Kind::Role => "role",
         Kind::Way => "way of working",

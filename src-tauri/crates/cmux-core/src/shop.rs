@@ -550,6 +550,11 @@ pub fn check_shop(dir: &Path, write: bool) -> ShopCheck {
         Ok(entries) => {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
+                // A dot-entry is the computer's, not the shop's: a
+                // Finder `.DS_Store`, which git ignores too.
+                if name.starts_with('.') {
+                    continue;
+                }
                 match entry.file_type().is_ok_and(|t| t.is_dir()) && is_name(&name) {
                     true => folders.push(name),
                     false => problems.push(format!("teams/{name}: not a team folder")),
@@ -588,7 +593,7 @@ pub fn check_shop(dir: &Path, write: bool) -> ShopCheck {
 
 /// What a team import would refuse in `bundle`, the skills its roles
 /// name that neither come with it nor are required, a skill it carries
-/// that no role names, and a path of one computer in a role.
+/// that no role names, and a path of one computer in any of its files.
 fn bundle_problems(dir: &Path, folder: &str, bundle: &Bundle, meta: &TeamMeta) -> Vec<String> {
     let mut problems = Vec::new();
     let bundle_file = format!("{folder}/{}.mirador-team.json", bundle.team);
@@ -599,18 +604,24 @@ fn bundle_problems(dir: &Path, folder: &str, bundle: &Bundle, meta: &TeamMeta) -
         problems.push(format!("{bundle_file}: {e}"));
     }
     let mut named = BTreeSet::new();
-    for file in bundle.files.iter().filter(|f| f.kind == Kind::Role) {
-        if let Ok((role, _)) = crate::roles::parse_role(&file.name, &file.text) {
-            named.extend(role.skills.unwrap_or_default());
+    for file in &bundle.files {
+        if file.kind == Kind::Role {
+            if let Ok((role, _)) = crate::roles::parse_role(&file.name, &file.text) {
+                named.extend(role.skills.unwrap_or_default());
+            }
         }
         if let Some(path) = machine_path(&file.text) {
-            problems.push(format!("{bundle_file}: role `{}` holds `{path}`, a path of one computer", file.name));
+            let kind = crate::team_bundle::word(file.kind);
+            problems.push(format!("{bundle_file}: {kind} `{}` holds `{path}`, a path of one computer", file.name));
         }
     }
     let mut carried = BTreeSet::new();
     if let Ok(skills) = std::fs::read_dir(dir.join(folder).join("skills")) {
         for skill in skills.flatten() {
             let name = skill.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
             let at = format!("{folder}/skills/{name}");
             if !std::fs::symlink_metadata(skill.path().join("SKILL.md")).is_ok_and(|m| m.is_file()) {
                 problems.push(format!("{at}: no SKILL.md in it"));
@@ -1699,6 +1710,12 @@ Then give the planner the task.
         assert_eq!(unlicensed.index, None, "an index without the shop's license");
         let stray = |dir: &Path| std::fs::write(dir.join("teams/notes.txt"), "x").unwrap();
         check("stray", &as_published, &stray, "teams/notes.txt: not a team folder");
+        let dir = official_dir("finder", as_published);
+        std::fs::write(dir.join("teams/.DS_Store"), "x").unwrap();
+        std::fs::create_dir_all(dir.join("teams/omakase-claude/skills")).unwrap();
+        std::fs::write(dir.join("teams/omakase-claude/skills/.DS_Store"), "x").unwrap();
+        assert_eq!(check_shop(&dir, false).problems, Vec::<String>::new(), "a Finder file is a problem");
+        let _ = std::fs::remove_dir_all(&dir);
         let without_flow = |file: &str, text: &str| (!file.ends_with("/flow.json")).then(|| text.to_string());
         check("no-flow", &without_flow, &none, "teams/omakase-claude/flow.json: missing from the shop");
         let other = in_file(".mirador-team.json", r#""team": "omakase-claude""#, r#""team": "other""#);
@@ -1710,6 +1727,8 @@ Then give the planner the task.
         check("flow", &stranger, &none, "teams/omakase-claude/flow.json: `edges[3].to` is `stranger`");
         let home = in_file(".mirador-team.json", "You are the reviewer.", "You are the reviewer (see /Users/someone/notes.md).");
         check("home", &home, &none, "role `omakase-claude-reviewer` holds `/Users/someone/notes.md`, a path of one computer");
+        let charter = in_file(".mirador-team.json", "The planner owns the task", "The planner reads /home/someone/plan.md and owns the task");
+        check("charter", &charter, &none, "team `omakase-claude` holds `/home/someone/plan.md`, a path of one computer");
 
         let wants_pdf = in_file(".mirador-team.json", REVIEWER_FRONT, r"---\nskills: [pdf]\ndescription: Reviews each step");
         check("unshipped-skill", &wants_pdf, &none, "a role names skill `pdf`, which is neither in skills/pdf/SKILL.md nor in team.json's `requiredSkills`");
