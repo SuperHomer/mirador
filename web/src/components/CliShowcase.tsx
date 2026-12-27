@@ -17,6 +17,7 @@ const COMMANDS = [
   'mira team install mirador-teams/omakase-claude',
   'mira shop new acme-teams',
   'mira shop check --base origin/main',
+  'mira team publish squad ../acme-teams',
   'mira usage',
   'mira gpu',
   'mira agent board',
@@ -93,6 +94,7 @@ export default function CliShowcase() {
           <div><span style={{ color: "var(--muted)" }}>$</span> mira team install <span style={{ color: "var(--mauve)" }}>mirador-teams/omakase-claude</span><span style={{ color: "var(--muted)" }}> # its plan, at the shop's commit</span></div>
           <div><span style={{ color: "var(--muted)" }}>$</span> mira shop new <span style={{ color: "var(--mauve)" }}>acme-teams</span><span style={{ color: "var(--muted)" }}>     # a shop of your own, with its CI</span></div>
           <div><span style={{ color: "var(--muted)" }}>$</span> mira shop check --base <span style={{ color: "var(--sapphire)" }}>origin/main</span><span style={{ color: "var(--muted)" }}> # each team by the format, versions raised</span></div>
+          <div><span style={{ color: "var(--muted)" }}>$</span> mira team publish <span style={{ color: "var(--mauve)" }}>squad</span> <span style={{ color: "var(--green)" }}>../acme-teams</span><span style={{ color: "var(--muted)" }}> # your team, as a pull request to a shop</span></div>
           <div><span style={{ color: "var(--muted)" }}>$</span> mira usage<span style={{ color: "var(--muted)" }}>                 # your plans, limits and tokens</span></div>
           <div><span style={{ color: "var(--muted)" }}>$</span> mira gpu<span style={{ color: "var(--muted)" }}>                   # this computer's GPUs</span></div>
           <div><span style={{ color: "var(--muted)" }}>$</span> mira agent board<span style={{ color: "var(--muted)" }}>           # who is doing what</span></div>

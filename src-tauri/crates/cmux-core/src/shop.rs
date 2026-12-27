@@ -483,17 +483,35 @@ fn read_folder(dir: &Path, folder: &str, team: &str, shop_license: &str) -> Resu
     if let Err(e) = read_capped(dir, &format!("{folder}/README.md")) {
         problems.push(e);
     }
+    let read = |file: &str| read_capped(dir, &format!("{folder}/{file}"));
+    let texts = Texts { bundle: read(&format!("{team}.mirador-team.json")), meta: read("team.json"), flow: read("flow.json") };
+    match folder_of(folder, team, shop_license, texts) {
+        Ok(read) if problems.is_empty() => Ok(read),
+        Ok(_) => Err(problems),
+        Err(found) => Err(problems.into_iter().chain(found).collect()),
+    }
+}
+
+/// A team folder's files, as read or as about to be written.
+struct Texts {
+    bundle: Result<String, String>,
+    meta: Result<String, String>,
+    flow: Result<String, String>,
+}
+
+/// What [`read_folder`] makes of the files of `folder`, from their texts.
+fn folder_of(folder: &str, team: &str, shop_license: &str, texts: Texts) -> Result<(Bundle, TeamMeta, ShopTeam), Vec<String>> {
+    let mut problems = Vec::new();
     let bundle_file = format!("{folder}/{team}.mirador-team.json");
-    let bundle = read_capped(dir, &bundle_file).and_then(|text| {
+    let bundle = texts.bundle.and_then(|text| {
         let bundle = crate::team_bundle::parse(&text).map_err(|e| format!("{bundle_file}: {e}"))?;
         match bundle.team == team {
             true => Ok(bundle),
             false => Err(format!("{bundle_file}: the bundle is team `{}`, not `{team}`", bundle.team)),
         }
     });
-    let meta = read_capped(dir, &format!("{folder}/team.json"))
-        .and_then(|text| parse_team_meta(&text).map_err(|e| format!("{folder}/{e}")));
-    let flow = read_capped(dir, &format!("{folder}/flow.json"));
+    let meta = texts.meta.and_then(|text| parse_team_meta(&text).map_err(|e| format!("{folder}/{e}")));
+    let flow = texts.flow;
     let derived = match (&bundle, &meta) {
         (Ok(bundle), Ok(meta)) => Some(index_entry(bundle, meta, shop_license).map_err(|e| format!("{bundle_file}: {e}"))),
         _ => None,
@@ -596,9 +614,9 @@ pub fn check_shop(dir: &Path, write: bool, base: Option<&str>) -> ShopCheck {
     let on_disk = std::fs::read_to_string(dir.join("index.json")).ok().map(|text| text.replace("\r\n", "\n"));
     check.index_stale = on_disk.as_ref() != Some(&index);
     if write && check.index_stale && check.problems.is_empty() {
-        match std::fs::write(dir.join("index.json"), &index) {
+        match real(dir, "index.json", false).and_then(|()| std::fs::write(dir.join("index.json"), &index).map_err(|e| format!("index.json: {e}"))) {
             Ok(()) => check.index_stale = false,
-            Err(e) => check.problems.push(format!("index.json: {e}")),
+            Err(e) => check.problems.push(e),
         }
     }
     check.index = Some(index);
@@ -678,6 +696,336 @@ pub fn new_shop(dir: &Path, new: &NewShop) -> Result<(ShopInfo, Vec<&'static str
     Ok((info, written))
 }
 
+/// Which part of a team's version an update raises.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Bump {
+    Major,
+    Minor,
+    #[default]
+    Patch,
+}
+
+/// What `mira team publish` did to a shop's working copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Published {
+    /// `teams/<team>`.
+    pub folder: String,
+    /// The version it had; `None` for a team new to the shop.
+    pub old_version: Option<String>,
+    pub version: String,
+    /// Paths in the shop, in the order written.
+    pub written: Vec<String>,
+}
+
+/// Writes `bundle`, as `team export` gives it, into the shop whose
+/// working copy is at `dir`. A team new to the shop gets version 1.0.0,
+/// `description` (which it needs), a flow from the person to its lead
+/// and from the lead to each other member, and a README from its
+/// members; one already there gets the bundle and its version raised by
+/// `bump`, and keeps its README and flow. The team is checked as `shop
+/// check` checks it before anything is written, and refused with every
+/// problem; then the index is written as `shop check --write` writes it.
+/// Nothing touches git.
+pub fn publish_team(dir: &Path, bundle: &Bundle, bump: Bump, description: Option<&str>) -> Result<Published, String> {
+    let shop = parse_shop(&read_capped(dir, "shop.json")?)?;
+    if !is_name(&bundle.team) {
+        return Err(format!("`{}` is not a team name", bundle.team));
+    }
+    // Slice D: a shop's skills are not installed with their team yet.
+    for file in bundle.files.iter().filter(|f| f.kind == Kind::Role) {
+        if let Ok((role, _)) = crate::roles::parse_role(&file.name, &file.text) {
+            if role.skills.is_some_and(|s| !s.is_empty()) {
+                return Err(format!("role `{}` names skills: publishing a team's skills comes with a later Mirador", file.name));
+            }
+        }
+    }
+    let folder = format!("teams/{}", bundle.team);
+    // A cloned shop can carry a link where a file is written, and writing
+    // through it would change whatever it points at.
+    let bundle_file = format!("{folder}/{}.mirador-team.json", bundle.team);
+    let meta_file = format!("{folder}/team.json");
+    let flow_file = format!("{folder}/flow.json");
+    let readme_file = format!("{folder}/README.md");
+    real(dir, "teams", true)?;
+    real(dir, &folder, true)?;
+    for file in [&bundle_file, &meta_file, &flow_file, &readme_file] {
+        real(dir, file, false)?;
+    }
+    // A shop that fails its check would not take the team's index entry
+    // (--write leaves the index alone then), and its pull request could
+    // never pass: the shop is fixed first. Only its index may be out of
+    // date, since publish writes it.
+    let before = check_shop(dir, false, None);
+    if !before.problems.is_empty() {
+        return Err(format!("the shop fails its check already: fix the shop first\n{}", before.problems.join("\n")));
+    }
+    let bundle_text = bundle.to_text();
+    let mut files = vec![(bundle_file.clone(), bundle_text.clone())];
+    let (old_version, flow) = if std::fs::symlink_metadata(dir.join(&folder)).is_ok() {
+        let meta_text = read_capped(dir, &meta_file)?;
+        let meta = parse_team_meta(&meta_text).map_err(|e| format!("{folder}/{e}"))?;
+        // As committed: Git on Windows checks the file out with CRLF.
+        let same_bundle = std::fs::read_to_string(dir.join(&bundle_file)).is_ok_and(|t| t.replace("\r\n", "\n") == bundle_text);
+        if same_bundle && description.is_none_or(|d| d == meta.description) {
+            return Err(format!("nothing to publish: {folder} is already this export"));
+        }
+        let version = bumped(&meta.version, bump).map_err(|e| format!("{meta_file}: {e}"))?;
+        let mut value: serde_json::Value = serde_json::from_str(&meta_text).map_err(|e| format!("{meta_file}: {e}"))?;
+        value["version"] = version.into();
+        if let Some(d) = description {
+            value["description"] = d.into();
+        }
+        files.push((meta_file, serde_json::to_string_pretty(&value).expect("team.json serializes") + "\n"));
+        (Some(meta.version), read_capped(dir, &flow_file))
+    } else {
+        let Some(description) = description else {
+            return Err(format!("{folder} is new to the shop: give it a description"));
+        };
+        let meta = TeamMeta { version: "1.0.0".into(), description: description.into(), license: None, required_skills: vec![] };
+        let entry = index_entry(bundle, &meta, &shop.license).map_err(|e| format!("{bundle_file}: {e}"))?;
+        let meta_text = serde_json::to_string_pretty(&serde_json::json!({ "version": meta.version, "description": description }))
+            .expect("team.json serializes")
+            + "\n";
+        let flow = first_flow(&entry.members);
+        files.push((meta_file, meta_text));
+        files.push((flow_file, flow.clone()));
+        files.push((readme_file, first_readme(&shop.name, &entry)));
+        (None, Ok(flow))
+    };
+    // The team as `shop check` will read it, checked before anything is
+    // written: a refused publish leaves the shop as it was.
+    let texts = Texts { bundle: Ok(bundle_text), meta: Ok(files[1].1.clone()), flow };
+    let (bundle, meta, _) = folder_of(&folder, &bundle.team, &shop.license, texts).map_err(|p| p.join("\n"))?;
+    let problems = bundle_problems(dir, &folder, &bundle, &meta);
+    if !problems.is_empty() {
+        return Err(problems.join("\n"));
+    }
+    let index_before = std::fs::read(dir.join("index.json")).ok();
+    let mut written = Vec::new();
+    for (file, text) in files {
+        let path = dir.join(&file);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+        }
+        std::fs::write(&path, text).map_err(|e| format!("could not write {}: {e}", path.display()))?;
+        written.push(file);
+    }
+    let check = check_shop(dir, true, None);
+    if !check.problems.is_empty() || check.index_stale {
+        return Err(format!(
+            "{folder} is written, but index.json could not be: {}",
+            check.problems.first().map_or("it is not what the team folders give", String::as_str)
+        ));
+    }
+    if std::fs::read(dir.join("index.json")).ok() != index_before {
+        written.push("index.json".into());
+    }
+    Ok(Published { folder, old_version, version: meta.version, written })
+}
+
+/// Refuses `path` of the shop at `dir` when it is there as anything but
+/// a real folder (`folder`) or file: a link most of all.
+fn real(dir: &Path, path: &str, folder: bool) -> Result<(), String> {
+    let Ok(meta) = std::fs::symlink_metadata(dir.join(path)) else {
+        return Ok(());
+    };
+    let what = if folder { "folder" } else { "file" };
+    match (meta.file_type().is_symlink(), if folder { meta.is_dir() } else { meta.is_file() }) {
+        (true, _) => Err(format!("{path}: a link, not a {what}")),
+        (false, false) => Err(format!("{path}: not a {what}")),
+        (false, true) => Ok(()),
+    }
+}
+
+/// `version`, a MAJOR.MINOR.PATCH team.json has passed, raised by `bump`.
+fn bumped(version: &str, bump: Bump) -> Result<String, String> {
+    let too_large = || format!("version `{version}` is too large to raise");
+    let n: Vec<u64> = version.split('.').map(|p| p.parse().map_err(|_| too_large())).collect::<Result<_, _>>()?;
+    let up = |part: u64| part.checked_add(1).ok_or_else(too_large);
+    let (major, minor, patch) = (n[0], n[1], n[2]);
+    Ok(match bump {
+        Bump::Major => format!("{}.0.0", up(major)?),
+        Bump::Minor => format!("{major}.{}.0", up(minor)?),
+        Bump::Patch => format!("{major}.{minor}.{}", up(patch)?),
+    })
+}
+
+/// What `mira team publish` leaves in a shop's working copy: the team
+/// written, then committed on a branch of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishedBranch {
+    pub published: Published,
+    /// `publish/<team>-<version>`.
+    pub branch: String,
+    pub commit: String,
+    /// The branch the clone was on before, to go back to; `None` when it
+    /// was on no branch.
+    pub was_on: Option<String>,
+}
+
+/// [`publish_team`] into the shop's git work tree at `dir`, a clone of
+/// the author's fork, then a branch `publish/<team>-<version>` with that
+/// commit on it, for a pull request. Refused with nothing written when
+/// the tree has changes of its own, which the commit would mix in, or
+/// when that branch is already there. The commit is the person's, by
+/// their git identity; nothing is pushed.
+pub fn publish_branch(dir: &Path, bundle: &Bundle, bump: Bump, description: Option<&str>) -> Result<PublishedBranch, String> {
+    if git_at(dir, &["rev-parse", "--is-inside-work-tree"]).ok().flatten().as_deref() != Some("true") {
+        return Err(format!("{} is not a git work tree: publish into a clone of your fork of the shop", dir.display()));
+    }
+    let status = git_at(dir, &["status", "--porcelain"])?.unwrap_or_default();
+    if let Some(first) = status.lines().next() {
+        // `XY path`, its leading space trimmed away with the output's.
+        let path = first.trim_start_matches(|c| c != ' ').trim_start();
+        return Err(format!("{}: `{path}` is not committed: commit or stash it first", dir.display()));
+    }
+    let version = next_version(dir, &bundle.team, bump)?;
+    let branch = format!("publish/{}-{version}", bundle.team);
+    // A team name may hold `..`, which no branch name may.
+    if !matches!(git_at(dir, &["check-ref-format", "--branch", &branch]), Ok(Some(_))) {
+        return Err(format!("`{branch}` is not a name git takes for a branch: publish the team under another name"));
+    }
+    if git_at(dir, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")])?.is_some() {
+        return Err(format!("branch `{branch}` is already there: this version was published; remove the branch or raise --bump"));
+    }
+    // Else the commit fails after the files are written.
+    if !matches!(git_at(dir, &["var", "GIT_COMMITTER_IDENT"]), Ok(Some(_))) {
+        return Err("git has no name or email for your commits: set them with git config user.name and user.email".into());
+    }
+    let was_on = git_must(dir, &["branch", "--show-current"])?;
+    let was_on = (!was_on.is_empty()).then_some(was_on);
+    let start = git_must(dir, &["rev-parse", "HEAD"])?;
+    let published = publish_team(dir, bundle, bump, description)?;
+    let folder = published.folder.clone();
+    let subject = match published.old_version {
+        None => format!("Add {} {version}", bundle.team),
+        Some(_) => format!("Update {} to {version}", bundle.team),
+    };
+    let before = was_on.as_deref().map_or("the commit it was on".to_string(), |b| format!("branch {b}"));
+    let back = match &was_on {
+        Some(b) => format!("git switch {b}"),
+        None => format!("git switch --detach {start}"),
+    };
+    let left = |e: String, on: &str, staged: bool, switched: bool| {
+        let staged = if staged { " and staged" } else { "" };
+        let off = if switched { format!(", then {back} && git branch -D {branch}") } else { String::new() };
+        format!(
+            "{e}\n{folder} and index.json are written{staged}, not committed, on {on}: commit them with git commit, \
+             or put the clone back with git restore --staged --worktree . and git clean -fd -- {folder}{off}"
+        )
+    };
+    git_must(dir, &["switch", "-q", "-c", &branch]).map_err(|e| left(e, &before, false, false))?;
+    let on = format!("branch {branch}");
+    let mut add = vec!["add", "--"];
+    add.extend([folder.as_str(), "index.json"].into_iter().filter(|p| dir.join(p).exists()));
+    git_must(dir, &add).map_err(|e| left(e, &on, false, true))?;
+    let commit = ["commit", "-q", "-m", &subject, "-m", "Published with mira team publish."];
+    git_must(dir, &commit).map_err(|e| left(e, &on, true, true))?;
+    let commit = git_must(dir, &["rev-parse", "HEAD"])?;
+    Ok(PublishedBranch { published, branch, commit, was_on })
+}
+
+/// The version publishing `team` with `bump` gives it: 1.0.0 for a
+/// team new to the shop at `dir`.
+fn next_version(dir: &Path, team: &str, bump: Bump) -> Result<String, String> {
+    if !is_name(team) {
+        return Err(format!("`{team}` is not a team name"));
+    }
+    let folder = format!("teams/{team}");
+    if std::fs::symlink_metadata(dir.join(&folder)).is_err() {
+        return Ok("1.0.0".into());
+    }
+    let meta = parse_team_meta(&read_capped(dir, &format!("{folder}/team.json"))?).map_err(|e| format!("{folder}/{e}"))?;
+    bumped(&meta.version, bump).map_err(|e| format!("{folder}/team.json: {e}"))
+}
+
+/// `git push -u origin <branch>` from `dir`, in the person's terminal:
+/// it may ask for their credentials, so nothing turns prompts off and
+/// its output is theirs to read.
+pub fn push(dir: &Path, branch: &str) -> Result<(), String> {
+    // Not proc::command: on Windows that hides the console a prompt needs.
+    let mut git = std::process::Command::new("git");
+    git.args(["push", "-u", "origin", branch]).current_dir(dir);
+    #[cfg(test)]
+    tests::without_the_persons_config(&mut git);
+    let status = git.status().map_err(|e| format!("could not run git: {e}"))?;
+    match status.success() {
+        true => Ok(()),
+        false => Err(format!("git push -u origin {branch} failed")),
+    }
+}
+
+/// Whether the shop clone at `dir` has a remote `name`.
+pub fn has_remote(dir: &Path, name: &str) -> bool {
+    matches!(git_at(dir, &["remote", "get-url", name]), Ok(Some(_)))
+}
+
+/// The host of the shop clone's `origin`, to pick the tool that opens a
+/// pull request there.
+pub fn origin_host(dir: &Path) -> Option<String> {
+    let url = git_at(dir, &["remote", "get-url", "origin"]).ok()??;
+    host_of(&url).map(String::from)
+}
+
+/// The host of a git remote: `https://host/…`, `ssh://user@host:22/…`,
+/// `user@host:path`. `None` for a path with no host.
+fn host_of(url: &str) -> Option<&str> {
+    let authority = match url.split_once("://") {
+        Some((_, rest)) => rest.split('/').next()?,
+        None => url.split_once(':').filter(|(left, _)| !left.contains('/'))?.0,
+    };
+    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let host = host.split(':').next()?;
+    (!host.is_empty()).then_some(host)
+}
+
+/// git, run as [`git_at`] runs it, where any exit but 0 is a failure.
+fn git_must(dir: &Path, args: &[&str]) -> Result<String, String> {
+    git_at(dir, args)?.ok_or_else(|| format!("git {} failed", args[0]))
+}
+
+/// A new team's flow.json: the person gives the lead the task, and the
+/// lead gives each other member work, all in one phase.
+fn first_flow(members: &[ShopMember]) -> String {
+    let lead = members.iter().find(|m| m.lead).map_or("", |m| m.name.as_str());
+    let mut edges = vec![serde_json::json!({ "id": "task", "from": "person", "to": lead, "label": "task" })];
+    for m in members.iter().filter(|m| !m.lead) {
+        edges.push(serde_json::json!({ "id": format!("to-{}", m.name), "from": lead, "to": m.name, "label": "work" }));
+    }
+    let ids: Vec<&serde_json::Value> = edges.iter().map(|e| &e["id"]).collect();
+    let flow = serde_json::json!({
+        "miradorFlow": 1,
+        "actors": [{ "id": "person", "label": "The person" }],
+        "edges": edges,
+        "phases": [{ "name": "work", "edges": ids }],
+        "subagents": [],
+    });
+    serde_json::to_string_pretty(&flow).expect("a flow serializes") + "\n"
+}
+
+/// A new team's README.md, from what the shop knows of it, for its
+/// author to write on.
+fn first_readme(shop: &str, entry: &ShopTeam) -> String {
+    let mut members = String::new();
+    for m in &entry.members {
+        let lead = if m.lead { ", the lead" } else { "" };
+        members.push_str(&format!("- **{}**, on role `{}`{lead}\n", m.name, m.role));
+    }
+    let lead = entry.members.iter().find(|m| m.lead).map_or("the lead", |m| m.name.as_str());
+    let others: Vec<String> = entry.members.iter().filter(|m| !m.lead).map(|m| format!("**{}**", m.name)).collect();
+    let work = match others.as_slice() {
+        [] => format!("**{lead}** takes the task and does it."),
+        [one] => format!("**{lead}** takes the task and hands the work to {one}."),
+        [rest @ .., last] => format!("**{lead}** takes the task and hands the work to {} and {last}.", rest.join(", ")),
+    };
+    let team = &entry.name;
+    format!(
+        "# {team}\n\n{}\n\n## Members\n\n{members}\n## What it is for\n\n{work}\n\n## How to use it\n\n\
+         ```bash\nmira team install {shop}/{team}\nmira team start {team}\n```\n\nThen give {lead} the task.\n",
+        entry.description
+    )
+}
+
 /// The commit `name` names in the git work tree at `dir`.
 fn base_commit(dir: &Path, name: &str) -> Result<String, String> {
     if name.starts_with('-') {
@@ -728,13 +1076,11 @@ fn version_problem(dir: &Path, folder: &str, name: &str, commit: &str, version: 
 /// English. Its output trimmed when it succeeds, `None` when it exits 1
 /// (no such object, or a difference), and git's words on any other exit.
 fn git_at(dir: &Path, args: &[&str]) -> Result<Option<String>, String> {
-    let out = crate::proc::command("git")
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("LC_ALL", "C")
-        .output()
-        .map_err(|e| format!("could not run git: {e}"))?;
+    let mut git = crate::proc::command("git");
+    git.args(args).current_dir(dir).env("GIT_TERMINAL_PROMPT", "0").env("LC_ALL", "C");
+    #[cfg(test)]
+    tests::without_the_persons_config(&mut git);
+    let out = git.output().map_err(|e| format!("could not run git: {e}"))?;
     match out.status.code() {
         Some(0) => Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_string())),
         Some(1) => Ok(None),
@@ -1408,13 +1754,32 @@ mod tests {
         dir
     }
 
+    /// git as a test runs it: never with the person's own config or
+    /// identity, which would make a test pass or fail by their computer.
+    pub(super) fn without_the_persons_config(git: &mut std::process::Command) {
+        // In a folder this process made, which create_dir refuses to take
+        // over: a file at a known path in a shared temp dir could have been
+        // left there by anyone, with a core.fsmonitor to run.
+        static EMPTY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        let empty = EMPTY.get_or_init(|| {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let folder = std::env::temp_dir().join(format!("mira-shop-gitconfig-{}-{nanos}", std::process::id()));
+            std::fs::create_dir(&folder).unwrap();
+            let file = folder.join("gitconfig");
+            std::fs::File::create_new(&file).unwrap();
+            file
+        });
+        git.env("GIT_CONFIG_GLOBAL", empty).env("GIT_CONFIG_NOSYSTEM", "1");
+        for var in ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"] {
+            git.env_remove(var);
+        }
+    }
+
     fn git(dir: &Path, args: &[&str]) -> String {
-        let out = crate::proc::command("git")
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
-            .args(args)
-            .current_dir(dir)
-            .output()
-            .unwrap();
+        let mut git = crate::proc::command("git");
+        git.args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]).args(args).current_dir(dir);
+        without_the_persons_config(&mut git);
+        let out = git.output().unwrap();
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
@@ -2211,5 +2576,271 @@ Then give the planner the task.
         assert!(root.join("config").join("teams").join("omakase-claude.md").exists());
         assert!(root.join("config").join("roles").join("omakase-claude-reviewer.md").exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A bundle of team `pair` with these members (role, lead), each on a
+    /// role it carries, whose frontmatter is `extra`.
+    fn pair(members: &[(&str, bool)], extra: &str) -> Bundle {
+        use crate::team_bundle::BundleFile;
+        let mut team = String::from("---\nmembers:\n");
+        for (role, lead) in members {
+            team.push_str(&format!("  - role: {role}\n{}", if *lead { "    lead: true\n" } else { "" }));
+        }
+        team.push_str("---\nThey work together.\n");
+        let file = |kind, name: &str, text: String| BundleFile { kind, name: name.into(), from: RoleSource::Global, text };
+        let mut files = vec![file(Kind::Team, "pair", team)];
+        let roles: BTreeSet<&str> = members.iter().map(|(r, _)| *r).collect();
+        files.extend(roles.into_iter().map(|r| file(Kind::Role, r, format!("---\n{extra}---\nYou are {r}.\n"))));
+        Bundle { mirador_team_bundle: 1, team: "pair".into(), files, builtins: vec![] }
+    }
+
+    fn shop_for(name: &str) -> PathBuf {
+        let dir = scratch(name).join("acme-teams");
+        new_shop(&dir, &NewShop::default()).unwrap();
+        dir
+    }
+
+    /// A new team gets every file a shop needs, and the shop passes its
+    /// check with it; the same export again is nothing to publish.
+    #[test]
+    fn publishing_a_new_team_makes_a_shop_that_passes() {
+        let dir = shop_for("publish-new");
+        let bundle = pair(&[("boss", true), ("helper", false), ("tester", false)], "");
+        let done = publish_team(&dir, &bundle, Bump::Patch, Some("A boss and two hands")).unwrap();
+        assert_eq!((done.old_version, done.version.as_str()), (None, "1.0.0"));
+        assert_eq!(
+            done.written,
+            ["teams/pair/pair.mirador-team.json", "teams/pair/team.json", "teams/pair/flow.json", "teams/pair/README.md", "index.json"]
+        );
+        let check = check_shop(&dir, false, None);
+        assert_eq!((check.problems, check.index_stale, check.teams), (vec![], false, 1));
+        assert_eq!(std::fs::read_to_string(dir.join("teams/pair/pair.mirador-team.json")).unwrap(), bundle.to_text(), "as export writes it");
+        let members = ["boss", "helper", "tester"].map(String::from);
+        let flow = parse_flow(&std::fs::read_to_string(dir.join("teams/pair/flow.json")).unwrap(), &members).unwrap();
+        let edges: Vec<(&str, &str, &str)> = flow.edges.iter().map(|e| (e.from.as_str(), e.to.as_str(), e.label.as_str())).collect();
+        assert_eq!(edges, [("person", "boss", "task"), ("boss", "helper", "work"), ("boss", "tester", "work")]);
+        let readme = std::fs::read_to_string(dir.join("teams/pair/README.md")).unwrap();
+        for line in ["# pair", "A boss and two hands", "- **boss**, on role `boss`, the lead", "mira team install acme-teams/pair"] {
+            assert!(readme.contains(line), "{line} not in:\n{readme}");
+        }
+        assert!(!readme.contains("TODO"));
+
+        let again = publish_team(&dir, &bundle, Bump::Patch, None).unwrap_err();
+        assert_eq!(again, "nothing to publish: teams/pair is already this export");
+        let file = dir.join("teams/pair/pair.mirador-team.json");
+        std::fs::write(&file, bundle.to_text().replace('\n', "\r\n")).unwrap();
+        let again = publish_team(&dir, &bundle, Bump::Patch, None).unwrap_err();
+        assert_eq!(again, "nothing to publish: teams/pair is already this export", "as Git on Windows checks it out");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// An update raises the version by its bump and keeps what the
+    /// author wrote: the README, the flow, team.json's other fields.
+    #[test]
+    fn an_update_raises_the_version_and_keeps_the_authors_files() {
+        let dir = shop_for("publish-update");
+        publish_team(&dir, &pair(&[("boss", true), ("helper", false)], ""), Bump::Patch, Some("A pair")).unwrap();
+        let readme = dir.join("teams/pair/README.md");
+        std::fs::write(&readme, "# pair\n\nMine.\n").unwrap();
+        let flow = std::fs::read_to_string(dir.join("teams/pair/flow.json")).unwrap();
+        let changed = pair(&[("boss", true), ("helper", false)], "model: claude-haiku-5-5\n");
+        let done = publish_team(&dir, &changed, Bump::Minor, None).unwrap();
+        assert_eq!((done.old_version.as_deref(), done.version.as_str()), (Some("1.0.0"), "1.1.0"));
+        assert_eq!(done.written, ["teams/pair/pair.mirador-team.json", "teams/pair/team.json", "index.json"]);
+        assert_eq!(std::fs::read_to_string(&readme).unwrap(), "# pair\n\nMine.\n");
+        assert_eq!(std::fs::read_to_string(dir.join("teams/pair/flow.json")).unwrap(), flow);
+        assert!(std::fs::read_to_string(dir.join("index.json")).unwrap().contains("claude-haiku-5-5"));
+
+        let done = publish_team(&dir, &changed, Bump::Major, Some("A better pair")).unwrap();
+        assert_eq!(done.version, "2.0.0", "a description alone is something to publish");
+        let meta = std::fs::read_to_string(dir.join("teams/pair/team.json")).unwrap();
+        assert_eq!(meta, "{\n  \"version\": \"2.0.0\",\n  \"description\": \"A better pair\"\n}\n");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// An update that drops a member the flow names is refused, and the
+    /// team's files stay as they were.
+    #[test]
+    fn an_update_that_no_longer_fits_the_flow_is_refused() {
+        let dir = shop_for("publish-flow");
+        publish_team(&dir, &pair(&[("boss", true), ("helper", false)], ""), Bump::Patch, Some("A pair")).unwrap();
+        let before: Vec<String> =
+            ["pair.mirador-team.json", "team.json", "flow.json"].iter().map(|f| std::fs::read_to_string(dir.join("teams/pair").join(f)).unwrap()).collect();
+        let e = publish_team(&dir, &pair(&[("boss", true)], ""), Bump::Patch, None).unwrap_err();
+        assert_eq!(e, "teams/pair/flow.json: `edges[1].to` is `helper`, neither a member nor an actor");
+        let after: Vec<String> =
+            ["pair.mirador-team.json", "team.json", "flow.json"].iter().map(|f| std::fs::read_to_string(dir.join("teams/pair").join(f)).unwrap()).collect();
+        assert_eq!(before, after);
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn a_version_too_large_to_raise_is_refused() {
+        assert_eq!(bumped("1.2.3", Bump::Major).unwrap(), "2.0.0");
+        assert_eq!(bumped(&format!("1.{}.3", u64::MAX), Bump::Minor).unwrap_err(), format!("version `1.{}.3` is too large to raise", u64::MAX));
+        assert!(bumped("1.2.99999999999999999999", Bump::Major).is_err(), "past u64");
+    }
+
+    /// A link in a cloned shop is never written through, by publish nor by
+    /// `shop check --write`.
+    #[cfg(unix)]
+    #[test]
+    fn publishing_never_writes_through_a_link() {
+        let dir = shop_for("publish-link");
+        let outside = dir.parent().unwrap().join("outside.txt");
+        std::fs::write(&outside, "mine").unwrap();
+        std::fs::create_dir_all(dir.join("teams/pair")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("teams/pair/pair.mirador-team.json")).unwrap();
+        std::fs::write(dir.join("teams/pair/team.json"), TEAM_META).unwrap();
+        let e = publish_team(&dir, &pair(&[("boss", true)], ""), Bump::Patch, None).unwrap_err();
+        assert!(e.contains("teams/pair/pair.mirador-team.json: a link, not a file"), "{e}");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "mine");
+
+        std::fs::remove_dir_all(dir.join("teams/pair")).unwrap();
+        std::os::unix::fs::symlink(dir.parent().unwrap(), dir.join("teams/pair")).unwrap();
+        let e = publish_team(&dir, &pair(&[("boss", true)], ""), Bump::Patch, Some("A pair")).unwrap_err();
+        assert_eq!(e, "teams/pair: a link, not a folder");
+        std::fs::remove_file(dir.join("teams/pair")).unwrap();
+
+        std::fs::remove_file(dir.join("index.json")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("index.json")).unwrap();
+        let check = check_shop(&dir, true, None);
+        assert_eq!(check.problems, ["index.json: a link, not a file"]);
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "mine");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn publishing_refuses_before_writing_anything() {
+        let dir = shop_for("publish-refused");
+        let unwritten = |e: String| {
+            assert!(!dir.join("teams/pair").exists(), "written: {e}");
+            e
+        };
+        let skills = pair(&[("boss", true)], "skills: [review]\n");
+        let e = unwritten(publish_team(&dir, &skills, Bump::Patch, Some("A pair")).unwrap_err());
+        assert!(e.contains("role `boss` names skills") && e.contains("later Mirador"), "{e}");
+        let e = unwritten(publish_team(&dir, &pair(&[("boss", true)], ""), Bump::Patch, None).unwrap_err());
+        assert_eq!(e, "teams/pair is new to the shop: give it a description");
+        let mine = pair(&[("boss", true)], "description: reads /Users/me/notes.md\n");
+        let e = unwritten(publish_team(&dir, &mine, Bump::Patch, Some("A pair")).unwrap_err());
+        assert!(e.contains("`/Users/me/notes.md`, a path of one computer"), "{e}");
+        let e = unwritten(publish_team(&dir, &pair(&[("boss", true)], ""), Bump::Patch, Some("two\nlines")).unwrap_err());
+        assert!(e.contains("control character"), "{e}");
+        let e = publish_team(&dir, &Bundle { team: "../x".into(), ..pair(&[("boss", true)], "") }, Bump::Patch, Some("x")).unwrap_err();
+        assert!(e.contains("not a team name"), "{e}");
+        std::fs::create_dir(dir.join("teams/other")).unwrap();
+        let e = unwritten(publish_team(&dir, &pair(&[("boss", true)], ""), Bump::Patch, Some("A pair")).unwrap_err());
+        assert!(e.starts_with("the shop fails its check already: fix the shop first\nteams/other/README.md: missing"), "{e}");
+        std::fs::remove_dir(dir.join("teams/other")).unwrap();
+        std::fs::write(dir.join("shop.json"), "{}").unwrap();
+        let e = unwritten(publish_team(&dir, &pair(&[("boss", true)], ""), Bump::Patch, Some("A pair")).unwrap_err());
+        assert!(e.starts_with("shop.json:"), "{e}");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// A shop from new_shop as an author's clone: committed, with the
+    /// test's own identity in its config, and a bare repository as origin.
+    fn clone_for(name: &str) -> (PathBuf, PathBuf) {
+        let dir = shop_for(name);
+        let origin = dir.parent().unwrap().join("origin.git");
+        git(&dir, &["init", "-q", "-b", "main"]);
+        for (key, value) in [("user.name", "t"), ("user.email", "t@example.com"), ("commit.gpgsign", "false")] {
+            git(&dir, &["config", key, value]);
+        }
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "Start the shop"]);
+        git(&dir, &["init", "-q", "--bare", origin.to_str().unwrap()]);
+        git(&dir, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        (dir, origin)
+    }
+
+    /// Publish commits the team alone on a branch of its own, and an
+    /// update on top raises the version as a pull request's check wants.
+    #[test]
+    fn publishing_commits_the_team_on_its_own_branch() {
+        let (dir, origin) = clone_for("branch");
+        let first = publish_branch(&dir, &pair(&[("boss", true), ("helper", false)], ""), Bump::Patch, Some("A pair")).unwrap();
+        assert_eq!((first.branch.as_str(), first.was_on.as_deref()), ("publish/pair-1.0.0", Some("main")));
+        assert_eq!(git(&dir, &["branch", "--show-current"]), first.branch);
+        assert_eq!(git(&dir, &["rev-list", "--count", "main..HEAD"]), "1");
+        assert_eq!(git(&dir, &["log", "-1", "--format=%s%n%an"]), "Add pair 1.0.0\nt");
+        let files = git(&dir, &["diff", "--name-only", "main", "HEAD"]);
+        assert_eq!(files, "index.json\nteams/pair/README.md\nteams/pair/flow.json\nteams/pair/pair.mirador-team.json\nteams/pair/team.json");
+        assert_eq!(git(&dir, &["status", "--porcelain"]), "");
+        assert!(check_shop(&dir, false, None).problems.is_empty());
+
+        let changed = pair(&[("boss", true), ("helper", false)], "model: claude-haiku-5-5\n");
+        let update = publish_branch(&dir, &changed, Bump::Minor, None).unwrap();
+        assert_eq!((update.branch.as_str(), update.published.version.as_str()), ("publish/pair-1.1.0", "1.1.0"));
+        assert_eq!(git(&dir, &["log", "-1", "--format=%s"]), "Update pair to 1.1.0");
+        let check = check_shop(&dir, false, Some(&first.commit));
+        assert_eq!((check.problems, check.index_stale), (vec![], false), "the version went up since the first publish");
+
+        push(&dir, &update.branch).unwrap();
+        assert_eq!(git(&origin, &["rev-parse", "refs/heads/publish/pair-1.1.0"]), update.commit);
+        assert_eq!(git(&dir, &["rev-parse", "--abbrev-ref", "@{upstream}"]), "origin/publish/pair-1.1.0");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// A shop with no index.json yet gets one, in the commit.
+    #[test]
+    fn publishing_writes_and_commits_a_missing_index() {
+        let (dir, _) = clone_for("branch-no-index");
+        git(&dir, &["rm", "-q", "index.json"]);
+        git(&dir, &["commit", "-q", "-m", "No index"]);
+        let done = publish_branch(&dir, &pair(&[("boss", true)], ""), Bump::Patch, Some("A pair")).unwrap();
+        assert_eq!(done.published.written.last().map(String::as_str), Some("index.json"));
+        assert!(git(&dir, &["show", "--name-only", "--format=", "HEAD"]).lines().any(|f| f == "index.json"));
+        let check = check_shop(&dir, false, None);
+        assert_eq!((check.problems, check.index_stale), (vec![], false));
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn publishing_refuses_a_dirty_tree_and_a_branch_already_there() {
+        let (dir, _) = clone_for("branch-refused");
+        let bundle = pair(&[("boss", true)], "");
+        std::fs::write(dir.join("notes.md"), "mine").unwrap();
+        let e = publish_branch(&dir, &bundle, Bump::Patch, Some("A pair")).unwrap_err();
+        assert!(e.ends_with("`notes.md` is not committed: commit or stash it first"), "{e}");
+        std::fs::write(dir.join("README.md"), "changed").unwrap();
+        std::fs::remove_file(dir.join("notes.md")).unwrap();
+        let e = publish_branch(&dir, &bundle, Bump::Patch, Some("A pair")).unwrap_err();
+        assert!(e.contains("`README.md` is not committed"), "a modified file, its status starting with a space: {e}");
+        assert!(!dir.join("teams/pair").exists());
+        git(&dir, &["checkout", "-q", "--", "README.md"]);
+
+        git(&dir, &["branch", "publish/pair-1.0.0"]);
+        let e = publish_branch(&dir, &bundle, Bump::Patch, Some("A pair")).unwrap_err();
+        assert!(e.starts_with("branch `publish/pair-1.0.0` is already there"), "{e}");
+        assert!(!dir.join("teams/pair").exists());
+        assert_eq!(git(&dir, &["branch", "--show-current"]), "main");
+
+        git(&dir, &["branch", "-D", "publish/pair-1.0.0"]);
+        let dotted = Bundle { team: "a..b".into(), ..bundle.clone() };
+        let e = publish_branch(&dir, &dotted, Bump::Patch, Some("A pair")).unwrap_err();
+        assert_eq!(e, "`publish/a..b-1.0.0` is not a name git takes for a branch: publish the team under another name");
+        assert!(!dir.join("teams/a..b").exists());
+        git(&dir, &["config", "user.name", ""]);
+        let e = publish_branch(&dir, &bundle, Bump::Patch, Some("A pair")).unwrap_err();
+        assert!(e.starts_with("git has no name or email for your commits"), "{e}");
+        assert!(!dir.join("teams/pair").exists());
+        assert_eq!((git(&dir, &["branch", "--show-current"]), git(&dir, &["status", "--porcelain"])), ("main".into(), String::new()));
+
+        let plain = scratch("branch-plain");
+        new_shop(&plain.join("s"), &NewShop::default()).unwrap();
+        let e = publish_branch(&plain.join("s"), &bundle, Bump::Patch, Some("A pair")).unwrap_err();
+        assert!(e.ends_with("is not a git work tree: publish into a clone of your fork of the shop"), "{e}");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+        let _ = std::fs::remove_dir_all(&plain);
+    }
+
+    #[test]
+    fn a_remotes_host_is_found_in_each_form() {
+        assert_eq!(host_of("https://github.com/acme/teams"), Some("github.com"));
+        assert_eq!(host_of("ssh://git@gitlab.acme.example:2222/teams.git"), Some("gitlab.acme.example"));
+        assert_eq!(host_of("git@github.com:acme/teams.git"), Some("github.com"));
+        assert_eq!(host_of("/srv/teams.git"), None);
     }
 }

@@ -552,6 +552,23 @@ enum TeamAction {
     /// fetched now: per team its version, license, description and
     /// members.
     Browse { shop: Option<String> },
+    /// Publish a team this directory sees into SHOP_DIR, your clone of a
+    /// fork of a shop: its files written as `shop check` wants them, on a
+    /// branch publish/<TEAM>-<VERSION>, committed. Then the branch is
+    /// pushed and a pull request opened (gh on GitHub, glab on GitLab).
+    Publish {
+        team: String,
+        shop_dir: std::path::PathBuf,
+        /// What an update raises of the team's version.
+        #[arg(long, default_value = "patch", value_parser = ["major", "minor", "patch"])]
+        bump: String,
+        /// What the team is for, as the shop lists it: needed the first time.
+        #[arg(long)]
+        description: Option<String>,
+        /// Commit only: print the push to run.
+        #[arg(long)]
+        no_push: bool,
+    },
     /// Install a team from a file `team export` wrote, into your config
     /// directory: first what it would write, and what each of its roles
     /// may use; with --yes, the files. Nothing already there is
@@ -1541,6 +1558,20 @@ fn run(cli: Cli) -> Result<(), String> {
                 };
                 println!("Wrote team `{team}` to {path}");
                 return Ok(());
+            }
+            TeamAction::Publish { team, shop_dir, bump, description, no_push } => {
+                let resp = send_request(Request::TeamExport { team: team.clone(), pane_id: own_pane() })?;
+                if !resp.ok {
+                    return render(resp, cli.json, false, None);
+                }
+                let text = resp.data.as_ref().and_then(|d| d["bundle"].as_str()).ok_or("the app sent no bundle")?;
+                let bundle = cmux_core::team_bundle::parse(text)?;
+                let bump = match bump.as_str() {
+                    "major" => cmux_core::shop::Bump::Major,
+                    "minor" => cmux_core::shop::Bump::Minor,
+                    _ => cmux_core::shop::Bump::Patch,
+                };
+                return team_publish(&shop_dir, &bundle, bump, description.as_deref(), no_push);
             }
             TeamAction::Browse { shop } => {
                 let resp = send_request(Request::TeamBrowse { shop })?;
@@ -3266,6 +3297,69 @@ fn shop_new(dir: &std::path::Path, new: &cmux_core::shop::NewShop) -> Result<(),
     Ok(())
 }
 
+/// `mira team publish`: the commit, then unless `no_push` the push and the
+/// pull request, each in the person's terminal.
+fn team_publish(
+    dir: &std::path::Path,
+    bundle: &cmux_core::team_bundle::Bundle,
+    bump: cmux_core::shop::Bump,
+    description: Option<&str>,
+    no_push: bool,
+) -> Result<(), String> {
+    let done = cmux_core::shop::publish_branch(dir, bundle, bump, description)?;
+    let from = match &done.published.old_version {
+        None => "new to the shop".to_string(),
+        Some(old) => format!("from {old}"),
+    };
+    println!("Published `{}` {} ({from}) in {}:", bundle.team, done.published.version, dir.display());
+    for file in &done.published.written {
+        println!("  {file}");
+    }
+    println!("Committed {} on branch {}", &done.commit[..done.commit.len().min(12)], done.branch);
+    // origin is the author's fork, and a merged pull request lands in the
+    // shop itself: a pull from origin would not bring the team back.
+    let back = done.was_on.as_deref().unwrap_or("<the shop's default branch>");
+    println!("The clone is now on {}. Before the next publish, bring {back} up to date with the shop itself:", done.branch);
+    if !cmux_core::shop::has_remote(dir, "upstream") {
+        println!("  cd {} && git remote add upstream <the shop's URL>", cd_word(dir));
+    }
+    println!("  cd {} && git switch {back} && git pull upstream {back}", cd_word(dir));
+    println!("  (on GitHub, gh repo sync updates your fork from the shop; then git pull)");
+    if no_push {
+        println!("Next: cd {} && git push -u origin {}", cd_word(dir), done.branch);
+        return Ok(());
+    }
+    cmux_core::shop::push(dir, &done.branch)?;
+    let host = cmux_core::shop::origin_host(dir).unwrap_or_default();
+    let on_path = |program: &str| {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        cmux_core::external_editor::find_on_path(program, &path, &["", ".exe", ".cmd"]).is_some()
+    };
+    let tool: Option<(&str, Vec<&str>)> = if host == "github.com" && on_path("gh") {
+        // No --head: with it gh looks for the branch in the shop itself,
+        // not in the fork the push just set as its upstream.
+        Some(("gh", vec!["pr", "create", "--fill"]))
+    } else if host.contains("gitlab") && on_path("glab") {
+        Some(("glab", vec!["mr", "create", "--fill"]))
+    } else {
+        None
+    };
+    let Some((program, args)) = tool else {
+        println!("Pushed {}: open a pull request from it on {}", done.branch, if host.is_empty() { "your shop's host" } else { &host });
+        return Ok(());
+    };
+    // In the person's terminal: it may ask where the pull request goes.
+    let status = std::process::Command::new(program)
+        .args(&args)
+        .current_dir(dir)
+        .status()
+        .map_err(|e| format!("could not run {program}: {e}"))?;
+    match status.success() {
+        true => Ok(()),
+        false => Err(format!("{program} could not open the pull request: open one from branch {}", done.branch)),
+    }
+}
+
 /// `dir` as `cd` takes it in the person's shell: as it is when it is
 /// plain, quoted when it holds a space or anything else a shell reads.
 fn cd_word(dir: &std::path::Path) -> String {
@@ -4532,6 +4626,25 @@ mod tests {
         let spaced = std::path::Path::new("/srv/acme teams");
         assert_eq!(cd_word(spaced), cmux_core::pty::shell::quote_arg("/srv/acme teams"));
         assert_ne!(cd_word(spaced), "/srv/acme teams");
+    }
+
+    #[test]
+    fn a_team_is_published_into_a_shop_folder() {
+        let Command::Team { action: TeamAction::Publish { team, shop_dir, bump, description, no_push } } =
+            parse(&["team", "publish", "pair", "../acme-teams"])
+        else {
+            panic!()
+        };
+        assert_eq!((team.as_str(), shop_dir, bump.as_str()), ("pair", std::path::PathBuf::from("../acme-teams"), "patch"));
+        assert_eq!((description, no_push), (None, false));
+        let Command::Team { action: TeamAction::Publish { bump, description, no_push, .. } } =
+            parse(&["team", "publish", "pair", "s", "--bump", "minor", "--description", "A pair", "--no-push"])
+        else {
+            panic!()
+        };
+        assert_eq!((bump.as_str(), description.as_deref(), no_push), ("minor", Some("A pair"), true));
+        assert!(Cli::try_parse_from(["mira", "team", "publish", "pair", "s", "--bump", "huge"]).is_err());
+        assert!(Cli::try_parse_from(["mira", "team", "publish", "pair"]).is_err(), "a shop folder is needed");
     }
 
     #[test]
