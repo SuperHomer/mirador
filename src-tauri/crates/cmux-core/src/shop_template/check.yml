@@ -1,0 +1,39 @@
+name: Check the shop
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # actions/checkout fetches the pull request's commit alone, so
+      # origin/<base> is not there to compare the teams' versions with
+      # until it is fetched.
+      - name: Fetch the base branch
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.base_ref }}
+        run: git fetch --depth=1 origin "+refs/heads/$BASE:refs/remotes/origin/$BASE"
+
+      - name: Download mira
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/mira" https://github.com/SuperHomer/mirador/releases/latest/download/mira-linux-x86_64
+          chmod +x "$RUNNER_TEMP/mira"
+
+      - name: Check the shop
+        env:
+          BASE: ${{ github.base_ref }}
+        run: |
+          if [ -n "$BASE" ]; then
+            "$RUNNER_TEMP/mira" shop check --base "origin/$BASE"
+          else
+            "$RUNNER_TEMP/mira" shop check
+          fi

@@ -958,6 +958,9 @@ mira shop remove platform-teams
 mira team browse                                 # every shop's teams; or one: mira team browse mirador-teams
 mira team install mirador-teams/omakase-claude   # the plan; --yes installs it
 mira team install https://git.example.com/me/teams squad   # from a shop not added
+mira shop new acme-teams                         # a new shop, with its CI; --name --description --license --maintainer
+mira shop check                                  # this folder's shop by the format; --write writes index.json
+mira shop check --base origin/main               # and every team changed since main raised its version
 ```
 
 A shop is a git repository of teams, on any host, laid out as the
@@ -1010,6 +1013,50 @@ prompt, so a host that asks for one is refused, with git's error and a
 hint saying which to set up. Over the socket: `{"cmd":"shop_list"}`,
 `{"cmd":"shop_add","url":"…"}` (answers `shop`, `url` and `teams`) and
 `{"cmd":"shop_remove","name":"…"}`.
+
+Keeping a shop takes two commands, which run in the CLI alone, with no
+Mirador and no socket, so a shop's CI can run them on Linux.
+
+`shop check [<dir>]` (`.` by default) reads a shop's working copy by the
+format and prints every problem it finds, each on its own line, then
+exits 1; or one line, ``ok: shop `acme-teams`, 2 teams``. It checks that
+`shop.json` parses; that everything under `teams/` but a dot-entry is a
+team folder with its `README.md`, bundle, `team.json` and `flow.json`;
+that the bundle is the folder's team and passes what `team import`
+checks, without writing anything; that `team.json` parses and
+`flow.json` holds together against the team's members; that each skill
+a role names is in `skills/<skill>/SKILL.md` or the team's
+`requiredSkills`, and each skill shipped is named; and that no file of
+the team carries a path of one computer (`/Users/…`, `/home/…`,
+`C:\Users\…`, inside an `.app`). And that `index.json` is what the team
+folders give, to the byte: `--write` writes it when it is the only
+problem, and leaves it as it is when anything else is wrong.
+
+With `--base <ref>`, a team folder that differs from the ref, a file not
+yet added counted, must have raised its `version` from what it was
+there, compared as numbers (`1.0.10` is above `1.0.9`). A team not at
+the ref is new and passes. The ref must name a commit, in a git work
+tree. It is compared at its tip, not where the branch left it: on a
+branch behind main, a team that main has raised since can read as
+lowered here. Merging main clears it, and the workflow below never
+sees it, since a pull request's checkout is its merge with the base.
+
+`shop new <dir>` writes a new shop that passes `shop check` as written,
+into a folder that does not exist or is empty: `shop.json` (the name is
+the folder's unless `--name`, the license MIT unless `--license`, and
+`--description` and `--maintainer`), an `index.json` with no teams,
+`teams/` with a `.gitkeep`, a `.gitignore`, a README on installing from
+the shop and adding a team, and `.github/workflows/check.yml`. Then it
+prints what is left: `git init`, a LICENSE file for the license it
+names, a push, `mira shop add`.
+
+That workflow runs `mira shop check` on each push to main and each pull
+request, with `--base origin/<base>` on a pull request. actions/checkout
+fetches the pull request's commit alone, so there is no `origin/<base>`
+until it is fetched, which the workflow does first. It downloads the
+latest release's `mira` for Linux, unpinned: the job holds a read-only
+token and no secret, so a bad binary could change only the check's
+verdict. That is the trust you give Mirador when you install it.
 
 ### Handoffs
 
