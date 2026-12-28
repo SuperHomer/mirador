@@ -1098,10 +1098,21 @@ needs `--description`, and gets version 1.0.0, a `flow.json` from you to
 its lead and from the lead to each other member, and a README from its
 members, both for you to write on. A team already there gets its bundle
 and its version raised (`--bump`, patch by default) and keeps its
-README and flow; `--description` replaces its description. A team
-whose roles use skills is refused for now: publish does not copy a
-team's skills into the shop yet. The team is checked as `shop check` checks it before anything is
-written, and the index is written after.
+README and flow; `--description` replaces its description. The skills
+its roles name go with it. A plugin's (`plugin:skill`) and Mirador's own
+(`mira`, `mira-diff`) are added to team.json's `requiredSkills`, never
+shipped. Each other one is copied into `teams/<team>/skills/<skill>/`
+from the first place that has it: the installed team's own copy
+(`<teams dir>/<team>/skills/`, where a shop's install put it), this
+project's `.claude/skills/` (the repository root of the folder you run
+publish in, else that folder), then each Claude Code account's
+`skills/`. Publish says where each came from. A skill folder may be a
+link; inside it, files must be plain files with plain names, hidden ones
+are left out, and the shop's size caps apply. A skill found nowhere is
+refused, with the places looked. `teams/<team>/skills/` then holds
+exactly the skills shipped: one no role names any more is removed (it
+stays in git's history). The team is checked as `shop check` checks it
+before anything is written, and the index is written after.
 
 The clone must be a git work tree with nothing uncommitted. Publish
 commits the team and the index on a new branch,

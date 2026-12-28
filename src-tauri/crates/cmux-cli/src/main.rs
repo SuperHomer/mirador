@@ -3324,7 +3324,15 @@ fn team_publish(
     description: Option<&str>,
     no_push: bool,
 ) -> Result<(), String> {
-    let done = cmux_core::shop::publish_branch(dir, bundle, bump, description)?;
+    // Skills are looked for here, where the person runs publish: the
+    // installed team's copy as this folder's catalog has it, this project's,
+    // then each Claude Code account's. The app exported the bundle from
+    // this pane's directory too.
+    let cwd = std::env::current_dir().map_err(|e| format!("could not read this folder: {e}"))?;
+    let catalog = cmux_core::roles::catalog(Some(&cwd));
+    let sources = cmux_core::shop::SkillSources::here(&catalog, &bundle.team, &cwd);
+    let skills = cmux_core::shop::skills_to_publish(bundle, &sources)?;
+    let done = cmux_core::shop::publish_branch(dir, bundle, &skills, bump, description)?;
     let from = match &done.published.old_version {
         None => "new to the shop".to_string(),
         Some(old) => format!("from {old}"),
@@ -3332,6 +3340,15 @@ fn team_publish(
     println!("Published `{}` {} ({from}) in {}:", bundle.team, done.published.version, dir.display());
     for file in &done.published.written {
         println!("  {file}");
+    }
+    for file in &done.published.removed {
+        println!("  {file} (removed: no role names its skill now)");
+    }
+    for (skill, from) in &skills.from {
+        println!("Skill {skill} from {}", from.display());
+    }
+    if !skills.required.is_empty() {
+        println!("Required, not shipped: {}", skills.required.join(", "));
     }
     println!("Committed {} on branch {}", &done.commit[..done.commit.len().min(12)], done.branch);
     // origin is the author's fork, and a merged pull request lands in the

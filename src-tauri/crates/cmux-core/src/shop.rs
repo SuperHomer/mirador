@@ -497,35 +497,7 @@ pub(crate) fn skill_files(dir: &Path, folder: &str) -> Result<Vec<SkillFile>, Ve
             problems.push(e);
             continue;
         }
-        if !std::fs::symlink_metadata(dir.join(&at).join("SKILL.md")).is_ok_and(|m| m.is_file()) {
-            problems.push(format!("{at}: no SKILL.md in it"));
-        }
-        let mut pending = vec![String::new()];
-        while let Some(sub) = pending.pop() {
-            let here = if sub.is_empty() { at.clone() } else { format!("{at}/{sub}") };
-            for name in sorted_names(dir, &here, &mut problems) {
-                let path = format!("{here}/{name}");
-                let file = if sub.is_empty() { name.clone() } else { format!("{sub}/{name}") };
-                let Ok(meta) = std::fs::symlink_metadata(dir.join(&path)) else { continue };
-                if !is_name(&name) {
-                    problems.push(format!("{path}: a name is letters, digits, `-`, `_` and `.`"));
-                } else if meta.file_type().is_symlink() {
-                    problems.push(format!("{path}: a link, which a skill cannot carry"));
-                } else if meta.is_dir() {
-                    pending.push(file);
-                } else if !meta.is_file() {
-                    problems.push(format!("{path}: not a file"));
-                } else if meta.len() > MAX_TEXT as u64 {
-                    problems.push(format!("{path}: larger than {} KB", MAX_TEXT / 1024));
-                } else {
-                    total += meta.len();
-                    match std::fs::read(dir.join(&path)) {
-                        Ok(bytes) => files.push(SkillFile { skill: skill.clone(), file, bytes }),
-                        Err(e) => problems.push(format!("{path}: {e}")),
-                    }
-                }
-            }
-        }
+        total += walk_skill(dir, &at, &skill, &mut files, &mut problems);
     }
     if total > MAX_SHOP_BYTES {
         problems.push(format!("{skills}: larger than {} MB in all", MAX_SHOP_BYTES / 1024 / 1024));
@@ -536,6 +508,43 @@ pub(crate) fn skill_files(dir: &Path, folder: &str) -> Result<Vec<SkillFile>, Ve
     } else {
         Err(problems)
     }
+}
+
+/// Every file of skill `skill`, the folder `at` in `dir`, into `files`,
+/// as [`skill_files`] takes them, and what is wrong into `problems`:
+/// their bytes in all. `at` itself is read as it is, a link or not.
+fn walk_skill(dir: &Path, at: &str, skill: &str, files: &mut Vec<SkillFile>, problems: &mut Vec<String>) -> u64 {
+    let mut total = 0;
+    if !std::fs::symlink_metadata(dir.join(at).join("SKILL.md")).is_ok_and(|m| m.is_file()) {
+        problems.push(format!("{at}: no SKILL.md in it"));
+    }
+    let mut pending = vec![String::new()];
+    while let Some(sub) = pending.pop() {
+        let here = if sub.is_empty() { at.to_string() } else { format!("{at}/{sub}") };
+        for name in sorted_names(dir, &here, problems) {
+            let path = format!("{here}/{name}");
+            let file = if sub.is_empty() { name.clone() } else { format!("{sub}/{name}") };
+            let Ok(meta) = std::fs::symlink_metadata(dir.join(&path)) else { continue };
+            if !is_name(&name) {
+                problems.push(format!("{path}: a name is letters, digits, `-`, `_` and `.`"));
+            } else if meta.file_type().is_symlink() {
+                problems.push(format!("{path}: a link, which a skill cannot carry"));
+            } else if meta.is_dir() {
+                pending.push(file);
+            } else if !meta.is_file() {
+                problems.push(format!("{path}: not a file"));
+            } else if meta.len() > MAX_TEXT as u64 {
+                problems.push(format!("{path}: larger than {} KB", MAX_TEXT / 1024));
+            } else {
+                total += meta.len();
+                match std::fs::read(dir.join(&path)) {
+                    Ok(bytes) => files.push(SkillFile { skill: skill.into(), file, bytes }),
+                    Err(e) => problems.push(format!("{path}: {e}")),
+                }
+            }
+        }
+    }
+    total
 }
 
 /// The names in the folder `path` of the shop at `dir`, sorted, hidden
@@ -685,7 +694,11 @@ pub fn check_shop(dir: &Path, write: bool, base: Option<&str>) -> ShopCheck {
         match read_folder(dir, &folder, team, &license) {
             Err(found) => problems.extend(found),
             Ok((bundle, meta, entry)) => {
-                problems.extend(bundle_problems(dir, &folder, &bundle, &meta));
+                let skills = skill_files(dir, &folder).unwrap_or_else(|found| {
+                    problems.extend(found);
+                    Vec::new()
+                });
+                problems.extend(bundle_problems(dir, &folder, &bundle, &meta, &skills));
                 if let Some((name, commit)) = &base {
                     problems.extend(version_problem(dir, &folder, name, commit, &meta.version).err());
                 }
@@ -804,6 +817,103 @@ pub struct Published {
     pub version: String,
     /// Paths in the shop, in the order written.
     pub written: Vec<String>,
+    /// Skill files no longer shipped, removed.
+    pub removed: Vec<String>,
+}
+
+/// The skills a published team's roles name, as `mira team publish`
+/// found them: the files to ship, where each skill came from, and what
+/// the team requires instead of shipping.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShippedSkills {
+    pub files: Vec<SkillFile>,
+    /// Each skill shipped and the folder it was read from.
+    pub from: Vec<(String, PathBuf)>,
+    /// A plugin's (`plugin:skill`), and Mirador's own: every Mirador
+    /// has those.
+    pub required: Vec<String>,
+}
+
+/// Where `mira team publish` looks for a skill a role names, in order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SkillSources {
+    /// The installed team's folder, `<teams dir>/<team>`, whose
+    /// `skills/` a shop's install wrote.
+    pub team: Option<PathBuf>,
+    /// The repository root of where publish runs, else that folder: its
+    /// `.claude/skills/`.
+    pub project: Option<PathBuf>,
+    /// Each Claude Code account's directory: its `skills/`.
+    pub accounts: Vec<PathBuf>,
+}
+
+impl SkillSources {
+    /// Where team `team` of `catalog` finds its skills from `cwd`.
+    pub fn here(catalog: &cmux_protocol::RoleCatalog, team: &str, cwd: &Path) -> Self {
+        let team = catalog
+            .teams
+            .iter()
+            .find(|t| t.name == team)
+            .filter(|t| t.source != RoleSource::Builtin && Path::new(&t.path).is_absolute())
+            .and_then(|t| Some(Path::new(&t.path).parent()?.join(&t.name)));
+        let project = cwd.to_str().and_then(crate::git::find_repo_root).unwrap_or_else(|| cwd.to_path_buf());
+        SkillSources { team, project: Some(project), accounts: crate::claude_integration::accounts() }
+    }
+
+    fn places(&self, skill: &str) -> Vec<PathBuf> {
+        let team = self.team.iter().map(|t| t.join("skills").join(skill));
+        let project = self.project.iter().map(|p| p.join(".claude").join("skills").join(skill));
+        let accounts = self.accounts.iter().map(|a| a.join("skills").join(skill));
+        team.chain(project).chain(accounts).collect()
+    }
+}
+
+/// The skills `bundle`'s roles name: a plugin's and Mirador's own
+/// required, each other read from the first of `sources` that has it. A
+/// person's own files, so a skill folder may be a link (people link
+/// skills in); inside it, as a shop's: regular files with plain names,
+/// none hidden, each and all within the shop's caps, and a SKILL.md.
+/// Refused when a skill is nowhere, with where it was looked for.
+pub fn skills_to_publish(bundle: &Bundle, sources: &SkillSources) -> Result<ShippedSkills, String> {
+    let mut named = BTreeSet::new();
+    for file in bundle.files.iter().filter(|f| f.kind == Kind::Role) {
+        if let Ok((role, _)) = crate::roles::parse_role(&file.name, &file.text) {
+            named.extend(role.skills.unwrap_or_default());
+        }
+    }
+    let mut shipped = ShippedSkills::default();
+    let mut problems = Vec::new();
+    let mut total = 0;
+    for skill in named {
+        let plugins = skill.split_once(':').is_some_and(|(plugin, name)| is_name(plugin) && is_name(name));
+        if plugins || crate::claude_integration::mirador_skill(&skill) {
+            shipped.required.push(skill);
+            continue;
+        }
+        if !is_name(&skill) {
+            problems.push(format!("a role names `{skill}`, which is neither a skill name nor `plugin:skill`"));
+            continue;
+        }
+        let places = sources.places(&skill);
+        let Some(found) = places.iter().find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_dir())) else {
+            let looked: Vec<String> = places.iter().map(|p| p.display().to_string()).collect();
+            problems.push(format!(
+                "skill `{skill}` is in none of {}: if a plugin brings it, name it `<plugin>:{skill}` in the role",
+                looked.join(", ")
+            ));
+            continue;
+        };
+        total += walk_skill(Path::new(""), &found.to_string_lossy(), &skill, &mut shipped.files, &mut problems);
+        shipped.from.push((skill, found.clone()));
+    }
+    if total > MAX_SHOP_BYTES {
+        problems.push(format!("the skills are larger than {} MB in all", MAX_SHOP_BYTES / 1024 / 1024));
+    }
+    shipped.files.sort_by(|a, b| (&a.skill, &a.file).cmp(&(&b.skill, &b.file)));
+    match problems.is_empty() {
+        true => Ok(shipped),
+        false => Err(problems.join("\n")),
+    }
 }
 
 /// Writes `bundle`, as `team export` gives it, into the shop whose
@@ -811,22 +921,22 @@ pub struct Published {
 /// `description` (which it needs), a flow from the person to its lead
 /// and from the lead to each other member, and a README from its
 /// members; one already there gets the bundle and its version raised by
-/// `bump`, and keeps its README and flow. The team is checked as `shop
+/// `bump`, and keeps its README and flow. Its `skills/` becomes exactly
+/// `skills.files`, and team.json's `requiredSkills` takes in
+/// `skills.required`. The team is checked as `shop
 /// check` checks it before anything is written, and refused with every
 /// problem; then the index is written as `shop check --write` writes it.
 /// Nothing touches git.
-pub fn publish_team(dir: &Path, bundle: &Bundle, bump: Bump, description: Option<&str>) -> Result<Published, String> {
+pub fn publish_team(
+    dir: &Path,
+    bundle: &Bundle,
+    skills: &ShippedSkills,
+    bump: Bump,
+    description: Option<&str>,
+) -> Result<Published, String> {
     let shop = parse_shop(&read_capped(dir, "shop.json")?)?;
     if !is_name(&bundle.team) {
         return Err(format!("`{}` is not a team name", bundle.team));
-    }
-    // Slice D: a shop's skills are not installed with their team yet.
-    for file in bundle.files.iter().filter(|f| f.kind == Kind::Role) {
-        if let Ok((role, _)) = crate::roles::parse_role(&file.name, &file.text) {
-            if role.skills.is_some_and(|s| !s.is_empty()) {
-                return Err(format!("role `{}` names skills: publishing a team's skills comes with a later Mirador", file.name));
-            }
-        }
     }
     let folder = format!("teams/{}", bundle.team);
     // A cloned shop can carry a link where a file is written, and writing
@@ -839,6 +949,17 @@ pub fn publish_team(dir: &Path, bundle: &Bundle, bump: Bump, description: Option
     real(dir, &folder, true)?;
     for file in [&bundle_file, &meta_file, &flow_file, &readme_file] {
         real(dir, file, false)?;
+    }
+    let skills_dir = format!("{folder}/skills");
+    real(dir, &skills_dir, true)?;
+    for f in &skills.files {
+        let mut at = format!("{skills_dir}/{}", f.skill);
+        real(dir, &at, true)?;
+        let parts: Vec<&str> = f.file.split('/').collect();
+        for (i, part) in parts.iter().enumerate() {
+            at = format!("{at}/{part}");
+            real(dir, &at, i < parts.len() - 1)?;
+        }
     }
     // A shop that fails its check would not take the team's index entry
     // (--write leaves the index alone then), and its pull request could
@@ -855,7 +976,9 @@ pub fn publish_team(dir: &Path, bundle: &Bundle, bump: Bump, description: Option
         let meta = parse_team_meta(&meta_text).map_err(|e| format!("{folder}/{e}"))?;
         // As committed: Git on Windows checks the file out with CRLF.
         let same_bundle = std::fs::read_to_string(dir.join(&bundle_file)).is_ok_and(|t| t.replace("\r\n", "\n") == bundle_text);
-        if same_bundle && description.is_none_or(|d| d == meta.description) {
+        let required = merged(&meta.required_skills, &skills.required);
+        let same_skills = required == meta.required_skills && skill_files(dir, &folder).is_ok_and(|on_disk| on_disk == skills.files);
+        if same_bundle && same_skills && description.is_none_or(|d| d == meta.description) {
             return Err(format!("nothing to publish: {folder} is already this export"));
         }
         let version = bumped(&meta.version, bump).map_err(|e| format!("{meta_file}: {e}"))?;
@@ -864,17 +987,23 @@ pub fn publish_team(dir: &Path, bundle: &Bundle, bump: Bump, description: Option
         if let Some(d) = description {
             value["description"] = d.into();
         }
+        if !required.is_empty() {
+            value["requiredSkills"] = required.into();
+        }
         files.push((meta_file, serde_json::to_string_pretty(&value).expect("team.json serializes") + "\n"));
         (Some(meta.version), read_capped(dir, &flow_file))
     } else {
         let Some(description) = description else {
             return Err(format!("{folder} is new to the shop: give it a description"));
         };
-        let meta = TeamMeta { version: "1.0.0".into(), description: description.into(), license: None, required_skills: vec![] };
+        let required = merged(&[], &skills.required);
+        let meta = TeamMeta { version: "1.0.0".into(), description: description.into(), license: None, required_skills: required.clone() };
         let entry = index_entry(bundle, &meta, &shop.license).map_err(|e| format!("{bundle_file}: {e}"))?;
-        let meta_text = serde_json::to_string_pretty(&serde_json::json!({ "version": meta.version, "description": description }))
-            .expect("team.json serializes")
-            + "\n";
+        let mut value = serde_json::json!({ "version": meta.version, "description": description });
+        if !required.is_empty() {
+            value["requiredSkills"] = required.into();
+        }
+        let meta_text = serde_json::to_string_pretty(&value).expect("team.json serializes") + "\n";
         let flow = first_flow(&entry.members);
         files.push((meta_file, meta_text));
         files.push((flow_file, flow.clone()));
@@ -885,7 +1014,7 @@ pub fn publish_team(dir: &Path, bundle: &Bundle, bump: Bump, description: Option
     // written: a refused publish leaves the shop as it was.
     let texts = Texts { bundle: Ok(bundle_text), meta: Ok(files[1].1.clone()), flow };
     let (bundle, meta, _) = folder_of(&folder, &bundle.team, &shop.license, texts).map_err(|p| p.join("\n"))?;
-    let problems = bundle_problems(dir, &folder, &bundle, &meta);
+    let problems = bundle_problems(dir, &folder, &bundle, &meta, &skills.files);
     if !problems.is_empty() {
         return Err(problems.join("\n"));
     }
@@ -899,6 +1028,7 @@ pub fn publish_team(dir: &Path, bundle: &Bundle, bump: Bump, description: Option
         std::fs::write(&path, text).map_err(|e| format!("could not write {}: {e}", path.display()))?;
         written.push(file);
     }
+    let removed = ship_skills(dir, &skills_dir, &skills.files, &mut written)?;
     let check = check_shop(dir, true, None);
     if !check.problems.is_empty() || check.index_stale {
         return Err(format!(
@@ -909,7 +1039,64 @@ pub fn publish_team(dir: &Path, bundle: &Bundle, bump: Bump, description: Option
     if std::fs::read(dir.join("index.json")).ok() != index_before {
         written.push("index.json".into());
     }
-    Ok(Published { folder, old_version, version: meta.version, written })
+    Ok(Published { folder, old_version, version: meta.version, written, removed })
+}
+
+/// `old` and `new` together, sorted, each once.
+fn merged(old: &[String], new: &[String]) -> Vec<String> {
+    old.iter().chain(new).cloned().collect::<BTreeSet<_>>().into_iter().collect()
+}
+
+/// Makes `skills_dir` of the shop at `dir` hold exactly `files`: what is
+/// there and not among them removed, its emptied folders too, and each
+/// missing or different one written, into `written`. Answers what was
+/// removed. The way to each was checked to hold no link; a link found
+/// inside is removed as itself, never followed. Only inside
+/// `skills_dir`, in a git work tree: what is removed is in its history.
+fn ship_skills(dir: &Path, skills_dir: &str, files: &[SkillFile], written: &mut Vec<String>) -> Result<Vec<String>, String> {
+    let wanted: BTreeMap<String, &[u8]> =
+        files.iter().map(|f| (format!("{skills_dir}/{}/{}", f.skill, f.file), f.bytes.as_slice())).collect();
+    let mut removed = Vec::new();
+    let mut folders = Vec::new();
+    let mut pending = vec![skills_dir.to_string()];
+    while let Some(folder) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(dir.join(&folder)) else { continue };
+        folders.push(folder.clone());
+        for entry in entries.flatten() {
+            let path = format!("{folder}/{}", entry.file_name().to_string_lossy());
+            let is_folder = std::fs::symlink_metadata(entry.path()).is_ok_and(|m| m.is_dir());
+            if is_folder {
+                pending.push(path);
+            } else if !wanted.contains_key(&path) {
+                std::fs::remove_file(entry.path()).map_err(|e| format!("could not remove {path}: {e}"))?;
+                removed.push(path);
+            }
+        }
+    }
+    // Deepest first; a folder still holding something stays.
+    for folder in folders.iter().rev() {
+        let _ = std::fs::remove_dir(dir.join(folder));
+    }
+    for (file, bytes) in wanted {
+        let path = dir.join(&file);
+        if std::fs::read(&path).is_ok_and(|there| there == bytes) {
+            continue;
+        }
+        let parent = path.parent().expect("a file in a folder");
+        std::fs::create_dir_all(parent).map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+        if std::fs::symlink_metadata(&path).is_ok() {
+            std::fs::remove_file(&path).map_err(|e| format!("could not replace {file}: {e}"))?;
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, bytes))
+            .map_err(|e| format!("could not write {file}: {e}"))?;
+        written.push(file);
+    }
+    removed.sort();
+    Ok(removed)
 }
 
 /// Refuses `path` of the shop at `dir` when it is there as anything but
@@ -958,7 +1145,13 @@ pub struct PublishedBranch {
 /// the tree has changes of its own, which the commit would mix in, or
 /// when that branch is already there. The commit is the person's, by
 /// their git identity; nothing is pushed.
-pub fn publish_branch(dir: &Path, bundle: &Bundle, bump: Bump, description: Option<&str>) -> Result<PublishedBranch, String> {
+pub fn publish_branch(
+    dir: &Path,
+    bundle: &Bundle,
+    skills: &ShippedSkills,
+    bump: Bump,
+    description: Option<&str>,
+) -> Result<PublishedBranch, String> {
     if git_at(dir, &["rev-parse", "--is-inside-work-tree"]).ok().flatten().as_deref() != Some("true") {
         return Err(format!("{} is not a git work tree: publish into a clone of your fork of the shop", dir.display()));
     }
@@ -984,7 +1177,7 @@ pub fn publish_branch(dir: &Path, bundle: &Bundle, bump: Bump, description: Opti
     let was_on = git_must(dir, &["branch", "--show-current"])?;
     let was_on = (!was_on.is_empty()).then_some(was_on);
     let start = git_must(dir, &["rev-parse", "HEAD"])?;
-    let published = publish_team(dir, bundle, bump, description)?;
+    let published = publish_team(dir, bundle, skills, bump, description)?;
     let folder = published.folder.clone();
     let subject = match published.old_version {
         None => format!("Add {} {version}", bundle.team),
@@ -1180,17 +1373,13 @@ fn git_at(dir: &Path, args: &[&str]) -> Result<Option<String>, String> {
 /// What a team import would refuse in `bundle`, the skills its roles
 /// name that neither come with it nor are required, a skill it carries
 /// that no role names, and a path of one computer in any of its files.
-fn bundle_problems(dir: &Path, folder: &str, bundle: &Bundle, meta: &TeamMeta) -> Vec<String> {
+fn bundle_problems(dir: &Path, folder: &str, bundle: &Bundle, meta: &TeamMeta, skills: &[SkillFile]) -> Vec<String> {
     let mut problems = Vec::new();
     let bundle_file = format!("{folder}/{}.mirador-team.json", bundle.team);
     // Into the person's own place, as `mira team install` does by default.
     // Nothing is written: the place is only read, to see what is there.
     let nowhere = Places { repo: None, global: dir.join(folder).join(".no-place") };
-    let skills = skill_files(dir, folder).unwrap_or_else(|found| {
-        problems.extend(found);
-        Vec::new()
-    });
-    if let Err(e) = crate::team_bundle::plan(bundle, &skills, &nowhere, RoleSource::Global, None) {
+    if let Err(e) = crate::team_bundle::plan(bundle, skills, &nowhere, RoleSource::Global, None) {
         problems.push(format!("{bundle_file}: {e}"));
     }
     let mut named = BTreeSet::new();
@@ -2801,7 +2990,7 @@ Then give the planner the task.
     fn publishing_a_new_team_makes_a_shop_that_passes() {
         let dir = shop_for("publish-new");
         let bundle = pair(&[("boss", true), ("helper", false), ("tester", false)], "");
-        let done = publish_team(&dir, &bundle, Bump::Patch, Some("A boss and two hands")).unwrap();
+        let done = publish_team(&dir, &bundle, &ShippedSkills::default(), Bump::Patch, Some("A boss and two hands")).unwrap();
         assert_eq!((done.old_version, done.version.as_str()), (None, "1.0.0"));
         assert_eq!(
             done.written,
@@ -2820,11 +3009,11 @@ Then give the planner the task.
         }
         assert!(!readme.contains("TODO"));
 
-        let again = publish_team(&dir, &bundle, Bump::Patch, None).unwrap_err();
+        let again = publish_team(&dir, &bundle, &ShippedSkills::default(), Bump::Patch, None).unwrap_err();
         assert_eq!(again, "nothing to publish: teams/pair is already this export");
         let file = dir.join("teams/pair/pair.mirador-team.json");
         std::fs::write(&file, bundle.to_text().replace('\n', "\r\n")).unwrap();
-        let again = publish_team(&dir, &bundle, Bump::Patch, None).unwrap_err();
+        let again = publish_team(&dir, &bundle, &ShippedSkills::default(), Bump::Patch, None).unwrap_err();
         assert_eq!(again, "nothing to publish: teams/pair is already this export", "as Git on Windows checks it out");
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
@@ -2834,19 +3023,19 @@ Then give the planner the task.
     #[test]
     fn an_update_raises_the_version_and_keeps_the_authors_files() {
         let dir = shop_for("publish-update");
-        publish_team(&dir, &pair(&[("boss", true), ("helper", false)], ""), Bump::Patch, Some("A pair")).unwrap();
+        publish_team(&dir, &pair(&[("boss", true), ("helper", false)], ""), &ShippedSkills::default(), Bump::Patch, Some("A pair")).unwrap();
         let readme = dir.join("teams/pair/README.md");
         std::fs::write(&readme, "# pair\n\nMine.\n").unwrap();
         let flow = std::fs::read_to_string(dir.join("teams/pair/flow.json")).unwrap();
         let changed = pair(&[("boss", true), ("helper", false)], "model: claude-haiku-5-5\n");
-        let done = publish_team(&dir, &changed, Bump::Minor, None).unwrap();
+        let done = publish_team(&dir, &changed, &ShippedSkills::default(), Bump::Minor, None).unwrap();
         assert_eq!((done.old_version.as_deref(), done.version.as_str()), (Some("1.0.0"), "1.1.0"));
         assert_eq!(done.written, ["teams/pair/pair.mirador-team.json", "teams/pair/team.json", "index.json"]);
         assert_eq!(std::fs::read_to_string(&readme).unwrap(), "# pair\n\nMine.\n");
         assert_eq!(std::fs::read_to_string(dir.join("teams/pair/flow.json")).unwrap(), flow);
         assert!(std::fs::read_to_string(dir.join("index.json")).unwrap().contains("claude-haiku-5-5"));
 
-        let done = publish_team(&dir, &changed, Bump::Major, Some("A better pair")).unwrap();
+        let done = publish_team(&dir, &changed, &ShippedSkills::default(), Bump::Major, Some("A better pair")).unwrap();
         assert_eq!(done.version, "2.0.0", "a description alone is something to publish");
         let meta = std::fs::read_to_string(dir.join("teams/pair/team.json")).unwrap();
         assert_eq!(meta, "{\n  \"version\": \"2.0.0\",\n  \"description\": \"A better pair\"\n}\n");
@@ -2858,10 +3047,10 @@ Then give the planner the task.
     #[test]
     fn an_update_that_no_longer_fits_the_flow_is_refused() {
         let dir = shop_for("publish-flow");
-        publish_team(&dir, &pair(&[("boss", true), ("helper", false)], ""), Bump::Patch, Some("A pair")).unwrap();
+        publish_team(&dir, &pair(&[("boss", true), ("helper", false)], ""), &ShippedSkills::default(), Bump::Patch, Some("A pair")).unwrap();
         let before: Vec<String> =
             ["pair.mirador-team.json", "team.json", "flow.json"].iter().map(|f| std::fs::read_to_string(dir.join("teams/pair").join(f)).unwrap()).collect();
-        let e = publish_team(&dir, &pair(&[("boss", true)], ""), Bump::Patch, None).unwrap_err();
+        let e = publish_team(&dir, &pair(&[("boss", true)], ""), &ShippedSkills::default(), Bump::Patch, None).unwrap_err();
         assert_eq!(e, "teams/pair/flow.json: `edges[1].to` is `helper`, neither a member nor an actor");
         let after: Vec<String> =
             ["pair.mirador-team.json", "team.json", "flow.json"].iter().map(|f| std::fs::read_to_string(dir.join("teams/pair").join(f)).unwrap()).collect();
@@ -2887,13 +3076,13 @@ Then give the planner the task.
         std::fs::create_dir_all(dir.join("teams/pair")).unwrap();
         std::os::unix::fs::symlink(&outside, dir.join("teams/pair/pair.mirador-team.json")).unwrap();
         std::fs::write(dir.join("teams/pair/team.json"), TEAM_META).unwrap();
-        let e = publish_team(&dir, &pair(&[("boss", true)], ""), Bump::Patch, None).unwrap_err();
+        let e = publish_team(&dir, &pair(&[("boss", true)], ""), &ShippedSkills::default(), Bump::Patch, None).unwrap_err();
         assert!(e.contains("teams/pair/pair.mirador-team.json: a link, not a file"), "{e}");
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "mine");
 
         std::fs::remove_dir_all(dir.join("teams/pair")).unwrap();
         std::os::unix::fs::symlink(dir.parent().unwrap(), dir.join("teams/pair")).unwrap();
-        let e = publish_team(&dir, &pair(&[("boss", true)], ""), Bump::Patch, Some("A pair")).unwrap_err();
+        let e = publish_team(&dir, &pair(&[("boss", true)], ""), &ShippedSkills::default(), Bump::Patch, Some("A pair")).unwrap_err();
         assert_eq!(e, "teams/pair: a link, not a folder");
         std::fs::remove_file(dir.join("teams/pair")).unwrap();
 
@@ -2905,6 +3094,79 @@ Then give the planner the task.
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
+    /// A role's skill ships from the first place that has it: the
+    /// installed team's copy, the project's, an account's; a plugin's and
+    /// Mirador's own are required; the shop's `skills/` is then exactly
+    /// what ships.
+    #[test]
+    fn publishing_ships_the_skills_its_roles_name() {
+        let dir = shop_for("publish-skills");
+        let root = dir.parent().unwrap().to_path_buf();
+        let (account, project, installed) = (root.join("account"), root.join("project"), root.join("config/teams/pair"));
+        let skill = |base: &Path, name: &str, text: &str| {
+            std::fs::create_dir_all(base.join(name)).unwrap();
+            std::fs::write(base.join(name).join("SKILL.md"), text).unwrap();
+        };
+        let sources = SkillSources { team: Some(installed.clone()), project: Some(project.clone()), accounts: vec![account.clone()] };
+        let text = |path: &str| std::fs::read_to_string(dir.join(path)).unwrap();
+        let passes = |dir: &Path| {
+            let check = check_shop(dir, false, None);
+            assert_eq!((check.problems, check.index_stale), (Vec::<String>::new(), false));
+        };
+
+        skill(&account.join("skills"), "pdf", "# pdf, the account's\n");
+        let bundle = pair(&[("boss", true)], "skills: [pdf, anthropic-skills:xlsx, mira]\n");
+        let shipped = skills_to_publish(&bundle, &sources).unwrap();
+        assert_eq!(shipped.required, ["anthropic-skills:xlsx", "mira"]);
+        assert_eq!(shipped.from, [("pdf".to_string(), account.join("skills").join("pdf"))]);
+        let done = publish_team(&dir, &bundle, &shipped, Bump::Patch, Some("A pair")).unwrap();
+        assert!(done.written.contains(&"teams/pair/skills/pdf/SKILL.md".to_string()), "{:?}", done.written);
+        assert_eq!(text("teams/pair/skills/pdf/SKILL.md"), "# pdf, the account's\n");
+        assert_eq!(parse_team_meta(&text("teams/pair/team.json")).unwrap().required_skills, ["anthropic-skills:xlsx", "mira"]);
+        passes(&dir);
+
+        // The installed team's copy comes first; its hidden file is left behind.
+        skill(&project.join(".claude/skills"), "pdf", "# pdf, the project's\n");
+        skill(&installed.join("skills"), "pdf", "# pdf, the team's\n");
+        std::fs::write(installed.join("skills/pdf/.DS_Store"), "finder").unwrap();
+        let shipped = skills_to_publish(&bundle, &sources).unwrap();
+        assert_eq!(shipped.from[0].1, installed.join("skills").join("pdf"));
+        assert_eq!(shipped.files.iter().map(|f| f.file.as_str()).collect::<Vec<_>>(), ["SKILL.md"]);
+        std::fs::remove_dir_all(&installed).unwrap();
+        assert_eq!(skills_to_publish(&bundle, &sources).unwrap().from[0].1, project.join(".claude/skills/pdf"));
+
+        // An update that no longer names pdf removes it from the shop.
+        let dropped = pair(&[("boss", true)], "skills: [mira]\n");
+        let shipped = skills_to_publish(&dropped, &sources).unwrap();
+        let done = publish_team(&dir, &dropped, &shipped, Bump::Minor, None).unwrap();
+        assert_eq!(done.removed, ["teams/pair/skills/pdf/SKILL.md"]);
+        assert!(!dir.join("teams/pair/skills").exists(), "its emptied folders go too");
+        passes(&dir);
+
+        // Found nowhere: refused, with where it was looked for.
+        let lost = pair(&[("boss", true)], "skills: [charts]\n");
+        let e = skills_to_publish(&lost, &sources).unwrap_err();
+        assert!(e.contains("skill `charts` is in none of") && e.contains(&*account.join("skills").join("charts").to_string_lossy()), "{e}");
+        assert!(e.contains("`<plugin>:charts`"), "{e}");
+        // Too large to ship.
+        skill(&account.join("skills"), "big", &"x".repeat(MAX_TEXT + 1));
+        let e = skills_to_publish(&pair(&[("boss", true)], "skills: [big]\n"), &sources).unwrap_err();
+        assert!(e.contains("big/SKILL.md: larger than"), "{e}");
+
+        #[cfg(unix)]
+        {
+            // A skill linked in is read; a link inside one is not.
+            skill(&root.join("elsewhere"), "linked", "# linked\n");
+            std::os::unix::fs::symlink(root.join("elsewhere/linked"), account.join("skills/linked")).unwrap();
+            let shipped = skills_to_publish(&pair(&[("boss", true)], "skills: [linked]\n"), &sources).unwrap();
+            assert_eq!(shipped.files[0].bytes, b"# linked\n");
+            std::os::unix::fs::symlink("/etc/hosts", root.join("elsewhere/linked/hosts")).unwrap();
+            let e = skills_to_publish(&pair(&[("boss", true)], "skills: [linked]\n"), &sources).unwrap_err();
+            assert!(e.contains("hosts: a link"), "{e}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn publishing_refuses_before_writing_anything() {
         let dir = shop_for("publish-refused");
@@ -2913,23 +3175,24 @@ Then give the planner the task.
             e
         };
         let skills = pair(&[("boss", true)], "skills: [review]\n");
-        let e = unwritten(publish_team(&dir, &skills, Bump::Patch, Some("A pair")).unwrap_err());
-        assert!(e.contains("role `boss` names skills") && e.contains("later Mirador"), "{e}");
-        let e = unwritten(publish_team(&dir, &pair(&[("boss", true)], ""), Bump::Patch, None).unwrap_err());
+        let e = unwritten(publish_team(&dir, &skills, &ShippedSkills::default(), Bump::Patch, Some("A pair")).unwrap_err());
+        // Skills not looked for (none given) are neither shipped nor required.
+        assert!(e.contains("a role names skill `review`, which is neither in skills/review/SKILL.md"), "{e}");
+        let e = unwritten(publish_team(&dir, &pair(&[("boss", true)], ""), &ShippedSkills::default(), Bump::Patch, None).unwrap_err());
         assert_eq!(e, "teams/pair is new to the shop: give it a description");
         let mine = pair(&[("boss", true)], "description: reads /Users/me/notes.md\n");
-        let e = unwritten(publish_team(&dir, &mine, Bump::Patch, Some("A pair")).unwrap_err());
+        let e = unwritten(publish_team(&dir, &mine, &ShippedSkills::default(), Bump::Patch, Some("A pair")).unwrap_err());
         assert!(e.contains("`/Users/me/notes.md`, a path of one computer"), "{e}");
-        let e = unwritten(publish_team(&dir, &pair(&[("boss", true)], ""), Bump::Patch, Some("two\nlines")).unwrap_err());
+        let e = unwritten(publish_team(&dir, &pair(&[("boss", true)], ""), &ShippedSkills::default(), Bump::Patch, Some("two\nlines")).unwrap_err());
         assert!(e.contains("control character"), "{e}");
-        let e = publish_team(&dir, &Bundle { team: "../x".into(), ..pair(&[("boss", true)], "") }, Bump::Patch, Some("x")).unwrap_err();
+        let e = publish_team(&dir, &Bundle { team: "../x".into(), ..pair(&[("boss", true)], "") }, &ShippedSkills::default(), Bump::Patch, Some("x")).unwrap_err();
         assert!(e.contains("not a team name"), "{e}");
         std::fs::create_dir(dir.join("teams/other")).unwrap();
-        let e = unwritten(publish_team(&dir, &pair(&[("boss", true)], ""), Bump::Patch, Some("A pair")).unwrap_err());
+        let e = unwritten(publish_team(&dir, &pair(&[("boss", true)], ""), &ShippedSkills::default(), Bump::Patch, Some("A pair")).unwrap_err());
         assert!(e.starts_with("the shop fails its check already: fix the shop first\nteams/other/README.md: missing"), "{e}");
         std::fs::remove_dir(dir.join("teams/other")).unwrap();
         std::fs::write(dir.join("shop.json"), "{}").unwrap();
-        let e = unwritten(publish_team(&dir, &pair(&[("boss", true)], ""), Bump::Patch, Some("A pair")).unwrap_err());
+        let e = unwritten(publish_team(&dir, &pair(&[("boss", true)], ""), &ShippedSkills::default(), Bump::Patch, Some("A pair")).unwrap_err());
         assert!(e.starts_with("shop.json:"), "{e}");
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
@@ -2955,7 +3218,7 @@ Then give the planner the task.
     #[test]
     fn publishing_commits_the_team_on_its_own_branch() {
         let (dir, origin) = clone_for("branch");
-        let first = publish_branch(&dir, &pair(&[("boss", true), ("helper", false)], ""), Bump::Patch, Some("A pair")).unwrap();
+        let first = publish_branch(&dir, &pair(&[("boss", true), ("helper", false)], ""), &ShippedSkills::default(), Bump::Patch, Some("A pair")).unwrap();
         assert_eq!((first.branch.as_str(), first.was_on.as_deref()), ("publish/pair-1.0.0", Some("main")));
         assert_eq!(git(&dir, &["branch", "--show-current"]), first.branch);
         assert_eq!(git(&dir, &["rev-list", "--count", "main..HEAD"]), "1");
@@ -2966,7 +3229,7 @@ Then give the planner the task.
         assert!(check_shop(&dir, false, None).problems.is_empty());
 
         let changed = pair(&[("boss", true), ("helper", false)], "model: claude-haiku-5-5\n");
-        let update = publish_branch(&dir, &changed, Bump::Minor, None).unwrap();
+        let update = publish_branch(&dir, &changed, &ShippedSkills::default(), Bump::Minor, None).unwrap();
         assert_eq!((update.branch.as_str(), update.published.version.as_str()), ("publish/pair-1.1.0", "1.1.0"));
         assert_eq!(git(&dir, &["log", "-1", "--format=%s"]), "Update pair to 1.1.0");
         let check = check_shop(&dir, false, Some(&first.commit));
@@ -2984,7 +3247,7 @@ Then give the planner the task.
         let (dir, _) = clone_for("branch-no-index");
         git(&dir, &["rm", "-q", "index.json"]);
         git(&dir, &["commit", "-q", "-m", "No index"]);
-        let done = publish_branch(&dir, &pair(&[("boss", true)], ""), Bump::Patch, Some("A pair")).unwrap();
+        let done = publish_branch(&dir, &pair(&[("boss", true)], ""), &ShippedSkills::default(), Bump::Patch, Some("A pair")).unwrap();
         assert_eq!(done.published.written.last().map(String::as_str), Some("index.json"));
         assert!(git(&dir, &["show", "--name-only", "--format=", "HEAD"]).lines().any(|f| f == "index.json"));
         let check = check_shop(&dir, false, None);
@@ -2997,35 +3260,35 @@ Then give the planner the task.
         let (dir, _) = clone_for("branch-refused");
         let bundle = pair(&[("boss", true)], "");
         std::fs::write(dir.join("notes.md"), "mine").unwrap();
-        let e = publish_branch(&dir, &bundle, Bump::Patch, Some("A pair")).unwrap_err();
+        let e = publish_branch(&dir, &bundle, &ShippedSkills::default(), Bump::Patch, Some("A pair")).unwrap_err();
         assert!(e.ends_with("`notes.md` is not committed: commit or stash it first"), "{e}");
         std::fs::write(dir.join("README.md"), "changed").unwrap();
         std::fs::remove_file(dir.join("notes.md")).unwrap();
-        let e = publish_branch(&dir, &bundle, Bump::Patch, Some("A pair")).unwrap_err();
+        let e = publish_branch(&dir, &bundle, &ShippedSkills::default(), Bump::Patch, Some("A pair")).unwrap_err();
         assert!(e.contains("`README.md` is not committed"), "a modified file, its status starting with a space: {e}");
         assert!(!dir.join("teams/pair").exists());
         git(&dir, &["checkout", "-q", "--", "README.md"]);
 
         git(&dir, &["branch", "publish/pair-1.0.0"]);
-        let e = publish_branch(&dir, &bundle, Bump::Patch, Some("A pair")).unwrap_err();
+        let e = publish_branch(&dir, &bundle, &ShippedSkills::default(), Bump::Patch, Some("A pair")).unwrap_err();
         assert!(e.starts_with("branch `publish/pair-1.0.0` is already there"), "{e}");
         assert!(!dir.join("teams/pair").exists());
         assert_eq!(git(&dir, &["branch", "--show-current"]), "main");
 
         git(&dir, &["branch", "-D", "publish/pair-1.0.0"]);
         let dotted = Bundle { team: "a..b".into(), ..bundle.clone() };
-        let e = publish_branch(&dir, &dotted, Bump::Patch, Some("A pair")).unwrap_err();
+        let e = publish_branch(&dir, &dotted, &ShippedSkills::default(), Bump::Patch, Some("A pair")).unwrap_err();
         assert_eq!(e, "`publish/a..b-1.0.0` is not a name git takes for a branch: publish the team under another name");
         assert!(!dir.join("teams/a..b").exists());
         git(&dir, &["config", "user.name", ""]);
-        let e = publish_branch(&dir, &bundle, Bump::Patch, Some("A pair")).unwrap_err();
+        let e = publish_branch(&dir, &bundle, &ShippedSkills::default(), Bump::Patch, Some("A pair")).unwrap_err();
         assert!(e.starts_with("git has no name or email for your commits"), "{e}");
         assert!(!dir.join("teams/pair").exists());
         assert_eq!((git(&dir, &["branch", "--show-current"]), git(&dir, &["status", "--porcelain"])), ("main".into(), String::new()));
 
         let plain = scratch("branch-plain");
         new_shop(&plain.join("s"), &NewShop::default()).unwrap();
-        let e = publish_branch(&plain.join("s"), &bundle, Bump::Patch, Some("A pair")).unwrap_err();
+        let e = publish_branch(&plain.join("s"), &bundle, &ShippedSkills::default(), Bump::Patch, Some("A pair")).unwrap_err();
         assert!(e.ends_with("is not a git work tree: publish into a clone of your fork of the shop"), "{e}");
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
         let _ = std::fs::remove_dir_all(&plain);
