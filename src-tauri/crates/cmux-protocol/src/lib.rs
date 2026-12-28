@@ -2275,6 +2275,11 @@ pub struct TeamImportPlan {
     /// Where it installs: the repository's or yours.
     pub target: RoleSource,
     pub files: Vec<PlannedFile>,
+    /// The files of the skills a shop's team brings, each a script the
+    /// person runs as much as a text: none for a bundle, which carries
+    /// no skills.
+    #[serde(default)]
+    pub skills: Vec<PlannedSkillFile>,
     /// What it uses that ships with Mirador, and so is not written.
     pub builtins: Vec<CatalogRef>,
     /// What each role it writes may do, for the person to read before
@@ -2290,6 +2295,17 @@ pub struct PlannedFile {
     pub kind: CatalogKind,
     /// As installed: with the import's prefix, if it has one.
     pub name: String,
+    pub path: String,
+    pub state: PlannedState,
+}
+
+/// One file of a skill an install writes, beside its team's file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlannedSkillFile {
+    pub skill: String,
+    /// Within the skill's folder, `/` between its parts: `SKILL.md`.
+    pub file: String,
     pub path: String,
     pub state: PlannedState,
 }

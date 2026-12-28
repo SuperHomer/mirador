@@ -2660,8 +2660,9 @@ fn browse_lines(browsed: &[cmux_protocol::BrowsedShop]) -> Vec<String> {
     out
 }
 
-/// What `team import` writes, a file per line with what it finds there;
-/// the built-ins it relies on; what each role it brings may use, only
+/// What `team import` writes, a file per line with what it finds there,
+/// every file of each skill a shop's team brings too, since a skill's
+/// scripts are run as they are; the built-ins it relies on; what each role it brings may use, only
 /// what the role sets; then what to know before saying yes.
 fn import_plan_lines(plan: &cmux_protocol::TeamImportPlan) -> Vec<String> {
     use cmux_protocol::{CatalogKind, PlannedState};
@@ -2671,14 +2672,21 @@ fn import_plan_lines(plan: &cmux_protocol::TeamImportPlan) -> Vec<String> {
         CatalogKind::Team => "team",
     };
     let place = if plan.target == cmux_protocol::RoleSource::Repo { "this repository" } else { "your config directory" };
+    let state = |s: PlannedState| match s {
+        PlannedState::New => "new",
+        PlannedState::Same => "same",
+        PlannedState::Conflict => "conflict",
+    };
     let mut out = vec![format!("Team `{}`, into {place}:", plan.team)];
     for f in &plan.files {
-        let state = match f.state {
-            PlannedState::New => "new",
-            PlannedState::Same => "same",
-            PlannedState::Conflict => "conflict",
-        };
-        out.push(format!("  {state:<8}  {:<4}  {:<20}  {}", kind(f.kind), f.name, f.path));
+        out.push(format!("  {:<8}  {:<5}  {:<20}  {}", state(f.state), kind(f.kind), f.name, f.path));
+    }
+    for f in &plan.skills {
+        let name = format!("{}/{}", f.skill, f.file);
+        out.push(format!("  {:<8}  {:<5}  {name:<20}  {}", state(f.state), "skill", f.path));
+    }
+    if !plan.skills.is_empty() {
+        out.push("Skills are files Claude Code reads and scripts it runs: read every one above before --yes.".into());
     }
     if !plan.builtins.is_empty() {
         let names: Vec<String> = plan.builtins.iter().map(|b| format!("{} {}", kind(b.kind), b.name)).collect();
@@ -4207,7 +4215,8 @@ mod tests {
     }
 
     /// A role's line says only what its file sets, so an unlimited role
-    /// does not read as limited to nothing.
+    /// does not read as limited to nothing; every file of a skill is a
+    /// line of its own.
     #[test]
     fn an_import_plan_shows_what_each_role_sets() {
         use cmux_protocol::*;
@@ -4233,6 +4242,14 @@ mod tests {
                 path: "/c/teams/squad.md".into(),
                 state: PlannedState::Conflict,
             }],
+            skills: ["SKILL.md", "scripts/fill.py"]
+                .map(|file| PlannedSkillFile {
+                    skill: "pdf".into(),
+                    file: file.into(),
+                    path: format!("/c/teams/squad/skills/pdf/{file}"),
+                    state: PlannedState::New,
+                })
+                .into(),
             builtins: vec![CatalogRef { kind: CatalogKind::Role, name: "omakase-worker".into() }],
             grants: vec![
                 grant("plain"),
@@ -4248,10 +4265,13 @@ mod tests {
         let lines = import_plan_lines(&plan);
         assert_eq!(lines[0], "Team `squad`, into your config directory:");
         assert!(lines[1].contains("conflict") && lines[1].ends_with("/c/teams/squad.md"), "{}", lines[1]);
-        assert_eq!(lines[2], "Ships with Mirador: role omakase-worker");
-        assert_eq!(lines[3], "Role plain: Claude Code");
-        assert_eq!(lines[4], "Role dev: Claude Code; model haiku; allows Bash(npm test); skills only: none");
-        assert_eq!(lines[5], "Warning: careful");
+        assert_eq!(lines[2], "  new       skill  pdf/SKILL.md          /c/teams/squad/skills/pdf/SKILL.md");
+        assert_eq!(lines[3], "  new       skill  pdf/scripts/fill.py   /c/teams/squad/skills/pdf/scripts/fill.py");
+        assert!(lines[4].starts_with("Skills are files Claude Code reads and scripts it runs"), "{}", lines[4]);
+        assert_eq!(lines[5], "Ships with Mirador: role omakase-worker");
+        assert_eq!(lines[6], "Role plain: Claude Code");
+        assert_eq!(lines[7], "Role dev: Claude Code; model haiku; allows Bash(npm test); skills only: none");
+        assert_eq!(lines[8], "Warning: careful");
     }
 
     fn parse(args: &[&str]) -> Command {

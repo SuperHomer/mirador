@@ -1515,6 +1515,8 @@ export interface TeamImportPlan {
   team: string;
   target: RoleSource;
   files: PlannedFile[];
+  /** The files of the skills a shop's team brings; none for a bundle. */
+  skills: PlannedSkillFile[];
   /** What it uses that ships with Mirador, and so is not written. */
   builtins: { kind: CatalogKind; name: string }[];
   grants: RoleGrant[];
@@ -1525,6 +1527,13 @@ export interface PlannedFile {
   name: string;
   path: string;
   /** Nothing there; the same text; a different text, which refuses it. */
+  state: "new" | "same" | "conflict";
+}
+export interface PlannedSkillFile {
+  skill: string;
+  /** Within the skill's folder: `SKILL.md`, `scripts/fill.py`. */
+  file: string;
+  path: string;
   state: "new" | "same" | "conflict";
 }
 /** What an imported role starts and may use, as its file says. */

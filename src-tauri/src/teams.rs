@@ -222,13 +222,15 @@ pub fn team_import(
     yes: bool,
     pane_id: Option<String>,
 ) -> Result<(cmux_protocol::TeamImportPlan, Option<String>), String> {
-    import_bundle(state, &cmux_core::team_bundle::parse(text)?, repo, rename, yes, pane_id)
+    import_bundle(state, &cmux_core::team_bundle::parse(text)?, &[], repo, rename, yes, pane_id)
 }
 
-/// [`team_import`] of a bundle already parsed: a shop's team comes this way.
+/// [`team_import`] of a bundle already parsed, with the skills a shop's
+/// team brings: a shop's team comes this way.
 pub fn import_bundle(
     state: &AppState,
     bundle: &cmux_core::team_bundle::Bundle,
+    skills: &[cmux_core::team_bundle::SkillFile],
     repo: bool,
     rename: Option<&str>,
     yes: bool,
@@ -237,9 +239,9 @@ pub fn import_bundle(
     let places = places_of(state, pane_id.as_deref());
     let target = if repo { RoleSource::Repo } else { RoleSource::Global };
     if !yes {
-        return Ok((cmux_core::team_bundle::plan(bundle, &places, target, rename)?, None));
+        return Ok((cmux_core::team_bundle::plan(bundle, skills, &places, target, rename)?, None));
     }
-    install_team(state, bundle, &places, cwd_of(state, pane_id.as_deref()).as_deref(), target, rename)
+    install_team(state, bundle, skills, &places, cwd_of(state, pane_id.as_deref()).as_deref(), target, rename)
 }
 
 /// `team install`: the team `team` of the shop `from` (a listed shop's
@@ -260,7 +262,7 @@ pub fn team_install(
     // The folder is read while the cache is held, so the pin's commit is
     // the one these files came from.
     let (commit, files) = cmux_core::shop::fetched(&url, |f| Ok((f.commit.clone(), cmux_core::shop::team_in(&f.dir, team)?)))?;
-    let (plan, problem) = import_bundle(state, &files.bundle, repo, rename, yes, pane_id)?;
+    let (plan, problem) = import_bundle(state, &files.bundle, &files.skills, repo, rename, yes, pane_id)?;
     if yes {
         let pin = cmux_core::shop::Pin {
             url: url.clone(),
@@ -288,12 +290,13 @@ pub fn team_install(
 pub fn install_team(
     state: &AppState,
     bundle: &cmux_core::team_bundle::Bundle,
+    skills: &[cmux_core::team_bundle::SkillFile],
     places: &cmux_core::role_files::Places,
     cwd: Option<&str>,
     target: RoleSource,
     rename: Option<&str>,
 ) -> Result<(cmux_protocol::TeamImportPlan, Option<String>), String> {
-    let plan = cmux_core::team_bundle::install(bundle, places, target, rename)?;
+    let plan = cmux_core::team_bundle::install(bundle, skills, places, target, rename)?;
     let catalog = cmux_core::roles::catalog(cwd.map(std::path::Path::new));
     let problem = match catalog.teams.iter().find(|t| t.name == plan.team) {
         None => Some(format!("this directory does not see team `{}`", plan.team)),

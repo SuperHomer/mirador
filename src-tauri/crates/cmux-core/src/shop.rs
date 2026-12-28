@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::role_files::{Kind, Places};
 use crate::roles::is_name;
-use crate::team_bundle::{Bundle, MAX_TEXT};
+use crate::team_bundle::{Bundle, SkillFile, MAX_TEXT};
 
 /// The official shop, always listed first.
 pub const OFFICIAL_NAME: &str = "mirador-teams";
@@ -164,8 +164,11 @@ pub fn parse_team_meta(text: &str) -> Result<TeamMeta, String> {
     if let Some(l) = &meta.license {
         license("team.json", l)?;
     }
-    if let Some(skill) = meta.required_skills.iter().find(|s| !is_name(s)) {
-        return Err(format!("team.json: `{skill}` in `requiredSkills` is not a skill name"));
+    // A plugin's skill is `plugin:skill`: the person has that plugin, or
+    // the team cannot start; Mirador never sets one up.
+    let skill_name = |s: &str| is_name(s) || s.split_once(':').is_some_and(|(plugin, skill)| is_name(plugin) && is_name(skill));
+    if let Some(skill) = meta.required_skills.iter().find(|s| !skill_name(s)) {
+        return Err(format!("team.json: `{skill}` in `requiredSkills` is neither a skill name nor `plugin:skill`"));
     }
     Ok(meta)
 }
@@ -438,6 +441,8 @@ pub struct ShopTeamFiles {
     pub meta: TeamMeta,
     /// The index's entry, which the folder was found to agree with.
     pub entry: ShopTeam,
+    /// Every file of its `skills/` folder.
+    pub skills: Vec<SkillFile>,
 }
 
 /// The team `team` of the shop fetched into `dir`: listed in its index,
@@ -455,20 +460,104 @@ pub fn team_in(dir: &Path, team: &str) -> Result<ShopTeamFiles, String> {
     if !std::fs::symlink_metadata(dir.join(folder)).is_ok_and(|m| m.is_dir()) {
         return Err(format!("{folder}: the index lists team `{team}`, but the shop has no such folder"));
     }
-    // Slice D: until skills install with their team, a team that needs
-    // any is refused rather than installed without them.
-    if dir.join(folder).join("skills").exists() {
-        return Err(format!("{folder}/skills: this Mirador does not install a team's skills yet"));
-    }
     let (bundle, meta, derived) = read_folder(dir, folder, team, &shop.license).map_err(|problems| problems.join("\n"))?;
-    if !meta.required_skills.is_empty() {
-        return Err(format!("{folder}/team.json: it requires skills, and this Mirador does not install a team's skills yet"));
-    }
+    let skills = skill_files(dir, folder).map_err(|problems| problems.join("\n"))?;
     let as_json = |t: &ShopTeam| serde_json::to_value(t).map_err(|e| e.to_string());
     if let Some(field) = first_difference(&as_json(&derived)?, &as_json(&entry)?, String::new()) {
         return Err(format!("index.json: team `{team}`'s `{field}` is not what its folder says: the index is out of date"));
     }
-    Ok(ShopTeamFiles { bundle, meta, entry })
+    Ok(ShopTeamFiles { bundle, meta, entry, skills })
+}
+
+/// Every file of the skills in `folder/skills` of the shop at `dir`, a
+/// skill a folder with a SKILL.md, in name order. Hidden files (`.`),
+/// which Finder and editors leave, are not part of a skill. Refused:
+/// anything but a folder or a file, a link most of all, since an install
+/// would copy what it points at; a name that is not one, which a plugin's
+/// `plugin:skill` never is, since a shop never ships a plugin's skill; a
+/// file over [`MAX_TEXT`], and skills over [`MAX_SHOP_BYTES`] in all.
+fn skill_files(dir: &Path, folder: &str) -> Result<Vec<SkillFile>, Vec<String>> {
+    let skills = format!("{folder}/skills");
+    if std::fs::symlink_metadata(dir.join(&skills)).is_err() {
+        return Ok(Vec::new());
+    }
+    let mut problems = Vec::new();
+    let mut files = Vec::new();
+    let mut total = 0;
+    if let Err(e) = real(dir, &skills, true) {
+        return Err(vec![e]);
+    }
+    for skill in sorted_names(dir, &skills, &mut problems) {
+        let at = format!("{skills}/{skill}");
+        if !is_name(&skill) {
+            problems.push(format!("{at}: not a skill name; a plugin's skill is only required, in team.json's `requiredSkills`"));
+            continue;
+        }
+        if let Err(e) = real(dir, &at, true) {
+            problems.push(e);
+            continue;
+        }
+        if !std::fs::symlink_metadata(dir.join(&at).join("SKILL.md")).is_ok_and(|m| m.is_file()) {
+            problems.push(format!("{at}: no SKILL.md in it"));
+        }
+        let mut pending = vec![String::new()];
+        while let Some(sub) = pending.pop() {
+            let here = if sub.is_empty() { at.clone() } else { format!("{at}/{sub}") };
+            for name in sorted_names(dir, &here, &mut problems) {
+                let path = format!("{here}/{name}");
+                let file = if sub.is_empty() { name.clone() } else { format!("{sub}/{name}") };
+                let Ok(meta) = std::fs::symlink_metadata(dir.join(&path)) else { continue };
+                if !is_name(&name) {
+                    problems.push(format!("{path}: a name is letters, digits, `-`, `_` and `.`"));
+                } else if meta.file_type().is_symlink() {
+                    problems.push(format!("{path}: a link, which a skill cannot carry"));
+                } else if meta.is_dir() {
+                    pending.push(file);
+                } else if !meta.is_file() {
+                    problems.push(format!("{path}: not a file"));
+                } else if meta.len() > MAX_TEXT as u64 {
+                    problems.push(format!("{path}: larger than {} KB", MAX_TEXT / 1024));
+                } else {
+                    total += meta.len();
+                    match std::fs::read(dir.join(&path)) {
+                        Ok(bytes) => files.push(SkillFile { skill: skill.clone(), file, bytes }),
+                        Err(e) => problems.push(format!("{path}: {e}")),
+                    }
+                }
+            }
+        }
+    }
+    if total > MAX_SHOP_BYTES {
+        problems.push(format!("{skills}: larger than {} MB in all", MAX_SHOP_BYTES / 1024 / 1024));
+    }
+    files.sort_by(|a, b| (&a.skill, &a.file).cmp(&(&b.skill, &b.file)));
+    if problems.is_empty() {
+        Ok(files)
+    } else {
+        Err(problems)
+    }
+}
+
+/// The names in the folder `path` of the shop at `dir`, sorted, hidden
+/// ones left out.
+fn sorted_names(dir: &Path, path: &str, problems: &mut Vec<String>) -> Vec<String> {
+    let entries = match std::fs::read_dir(dir.join(path)) {
+        Ok(entries) => entries,
+        Err(e) => {
+            problems.push(format!("{path}: {e}"));
+            return Vec::new();
+        }
+    };
+    let mut names = Vec::new();
+    for entry in entries.flatten() {
+        match entry.file_name().into_string() {
+            Ok(name) if name.starts_with('.') => {}
+            Ok(name) => names.push(name),
+            Err(name) => problems.push(format!("{path}/{}: not a name", name.to_string_lossy())),
+        }
+    }
+    names.sort();
+    names
 }
 
 /// The team folder `folder` (`teams/<team>`) of the shop at `dir`, read
@@ -1097,7 +1186,11 @@ fn bundle_problems(dir: &Path, folder: &str, bundle: &Bundle, meta: &TeamMeta) -
     // Into the person's own place, as `mira team install` does by default.
     // Nothing is written: the place is only read, to see what is there.
     let nowhere = Places { repo: None, global: dir.join(folder).join(".no-place") };
-    if let Err(e) = crate::team_bundle::plan(bundle, &nowhere, RoleSource::Global, None) {
+    let skills = skill_files(dir, folder).unwrap_or_else(|found| {
+        problems.extend(found);
+        Vec::new()
+    });
+    if let Err(e) = crate::team_bundle::plan(bundle, &skills, &nowhere, RoleSource::Global, None) {
         problems.push(format!("{bundle_file}: {e}"));
     }
     let mut named = BTreeSet::new();
@@ -1112,21 +1205,9 @@ fn bundle_problems(dir: &Path, folder: &str, bundle: &Bundle, meta: &TeamMeta) -
             problems.push(format!("{bundle_file}: {kind} `{}` holds `{path}`, a path of one computer", file.name));
         }
     }
-    let mut carried = BTreeSet::new();
-    if let Ok(skills) = std::fs::read_dir(dir.join(folder).join("skills")) {
-        for skill in skills.flatten() {
-            let name = skill.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') {
-                continue;
-            }
-            let at = format!("{folder}/skills/{name}");
-            if !std::fs::symlink_metadata(skill.path().join("SKILL.md")).is_ok_and(|m| m.is_file()) {
-                problems.push(format!("{at}: no SKILL.md in it"));
-            } else if !named.contains(&name) {
-                problems.push(format!("{at}: no role of the team names skill `{name}`"));
-            }
-            carried.insert(name);
-        }
+    let carried: BTreeSet<String> = skills.iter().map(|f| f.skill.clone()).collect();
+    for skill in carried.iter().filter(|s| !named.contains(*s)) {
+        problems.push(format!("{folder}/skills/{skill}: no role of the team names skill `{skill}`"));
     }
     for skill in named.iter().filter(|s| !carried.contains(*s) && !meta.required_skills.contains(*s)) {
         problems.push(format!(
@@ -1741,7 +1822,13 @@ mod tests {
         }
         assert_eq!(parse_team_meta(&TEAM_META.replace("1.0.0", "10.20.300")).unwrap().version, "10.20.300");
         let skills = TEAM_META.replacen('{', "{ \"requiredSkills\": [\"pdf\", \"../x\"],", 1);
-        assert_eq!(parse_team_meta(&skills).unwrap_err(), "team.json: `../x` in `requiredSkills` is not a skill name");
+        assert_eq!(parse_team_meta(&skills).unwrap_err(), "team.json: `../x` in `requiredSkills` is neither a skill name nor `plugin:skill`");
+        let plugin = TEAM_META.replacen('{', "{ \"requiredSkills\": [\"anthropic-skills:pdf\"],", 1);
+        assert_eq!(parse_team_meta(&plugin).unwrap().required_skills, ["anthropic-skills:pdf"]);
+        for bad in ["a:b:c", ":pdf", "pdf:", "a/b:c"] {
+            let skills = TEAM_META.replacen('{', &format!("{{ \"requiredSkills\": [\"{bad}\"],"), 1);
+            assert!(parse_team_meta(&skills).is_err(), "{bad}");
+        }
         let skills = TEAM_META.replacen('{', "{ \"requiredSkills\": [\"pdf\"],", 1);
         assert_eq!(parse_team_meta(&skills).unwrap().required_skills, ["pdf"]);
     }
@@ -2504,15 +2591,33 @@ Then give the planner the task.
             Some(if file.ends_with(".mirador-team.json") { text.replacen("\"team\": \"omakase-claude\"", "\"team\": \"other\"", 1) } else { text.into() })
         };
         check("other-team", &other_team, &none, "omakase-claude", "the bundle is team `other`, not `omakase-claude`");
-        let skills = |dir: &Path| {
+        #[cfg(unix)]
+        {
+            let pdf = |dir: &Path| {
+                std::fs::create_dir_all(dir.join("teams/omakase-claude/skills/pdf")).unwrap();
+                std::fs::write(dir.join("teams/omakase-claude/skills/pdf/SKILL.md"), "# pdf").unwrap();
+            };
+            let linked = |dir: &Path| {
+                pdf(dir);
+                std::os::unix::fs::symlink("/etc/hosts", dir.join("teams/omakase-claude/skills/pdf/hosts")).unwrap();
+            };
+            check("skill-link", &as_published, &linked, "omakase-claude", "skills/pdf/hosts: a link, which a skill cannot carry");
+            let linked_skill = |dir: &Path| {
+                std::fs::create_dir_all(dir.join("teams/omakase-claude/skills")).unwrap();
+                std::os::unix::fs::symlink("/etc", dir.join("teams/omakase-claude/skills/pdf")).unwrap();
+            };
+            check("skill-dir-link", &as_published, &linked_skill, "omakase-claude", "skills/pdf: a link, not a folder");
+            let plugins = |dir: &Path| {
+                std::fs::create_dir_all(dir.join("teams/omakase-claude/skills/anthropic-skills:pdf")).unwrap();
+                std::fs::write(dir.join("teams/omakase-claude/skills/anthropic-skills:pdf/SKILL.md"), "# pdf").unwrap();
+            };
+            check("plugin-skill", &as_published, &plugins, "omakase-claude", "skills/anthropic-skills:pdf: not a skill name");
+        }
+        let big = |dir: &Path| {
             std::fs::create_dir_all(dir.join("teams/omakase-claude/skills/pdf")).unwrap();
-            std::fs::write(dir.join("teams/omakase-claude/skills/pdf/SKILL.md"), "# pdf").unwrap();
+            std::fs::write(dir.join("teams/omakase-claude/skills/pdf/SKILL.md"), "x".repeat(MAX_TEXT + 1)).unwrap();
         };
-        check("skills", &as_published, &skills, "omakase-claude", "does not install a team's skills yet");
-        let required = |file: &str, text: &str| {
-            Some(if file.ends_with("/team.json") { text.replacen('{', "{ \"requiredSkills\": [\"pdf\"],", 1) } else { text.into() })
-        };
-        check("required", &required, &none, "omakase-claude", "it requires skills");
+        check("skill-big", &as_published, &big, "omakase-claude", "skills/pdf/SKILL.md: larger than");
         let stranger = |file: &str, text: &str| {
             Some(if file.ends_with("/flow.json") { text.replacen("\"to\": \"reviewer\"", "\"to\": \"stranger\"", 1) } else { text.into() })
         };
@@ -2541,6 +2646,7 @@ Then give the planner the task.
                 path: dir.join("teams").join("acme-squad.md").to_string_lossy().into_owned(),
                 state: cmux_protocol::PlannedState::New,
             }],
+            skills: Vec::new(),
             builtins: Vec::new(),
             grants: Vec::new(),
             warnings: Vec::new(),
@@ -2566,7 +2672,7 @@ Then give the planner the task.
         let fetched = fetch_into(&url(&origin), &root.join("cache"), MAX_SHOP_BYTES).unwrap();
         let files = team_in(&fetched.dir, "omakase-claude").unwrap();
         let places = crate::role_files::Places { repo: None, global: root.join("config") };
-        let plan = crate::team_bundle::install(&files.bundle, &places, cmux_protocol::RoleSource::Global, None).unwrap();
+        let plan = crate::team_bundle::install(&files.bundle, &files.skills, &places, cmux_protocol::RoleSource::Global, None).unwrap();
         let pin = Pin { url: url(&origin), commit: fetched.commit.clone(), path: files.entry.path.clone(), version: files.meta.version.clone() };
         let path = write_pin(&plan, &pin).unwrap();
         assert_eq!(path, root.join("config").join("teams").join("omakase-claude.shop.json"));
@@ -2576,6 +2682,95 @@ Then give the planner the task.
         assert!(root.join("config").join("teams").join("omakase-claude.md").exists());
         assert!(root.join("config").join("roles").join("omakase-claude-reviewer.md").exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A shop team's skills install in a folder named for the team, beside
+    /// its file, where nothing that reads `teams/` looks: every file of
+    /// them, text or not, and as `team import` installs the rest, new,
+    /// the same, or refused with nothing written.
+    #[test]
+    fn a_teams_skills_install_with_it() {
+        let root = scratch("skills");
+        let wants_pdf = |file: &str, text: &str| {
+            Some(match file {
+                f if f.ends_with(".mirador-team.json") => text.replacen(REVIEWER_FRONT, r"---\nskills: [pdf]\ndescription: Reviews each step", 1),
+                _ => text.into(),
+            })
+        };
+        let dir = official_dir("skills-shop", wants_pdf);
+        let skill = dir.join("teams/omakase-claude/skills/pdf");
+        std::fs::create_dir_all(skill.join("scripts")).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "# pdf\n").unwrap();
+        let script = b"#!/bin/sh\n\xff\x00 not text\n";
+        std::fs::write(skill.join("scripts/fill.sh"), script).unwrap();
+        std::fs::write(skill.join(".DS_Store"), "finder").unwrap();
+        assert_eq!(check_shop(&dir, false, None).problems, Vec::<String>::new());
+
+        let files = team_in(&dir, "omakase-claude").unwrap();
+        let carried: Vec<(&str, &str)> = files.skills.iter().map(|f| (f.skill.as_str(), f.file.as_str())).collect();
+        assert_eq!(carried, [("pdf", "SKILL.md"), ("pdf", "scripts/fill.sh")]);
+        let config = root.join("config");
+        let places = crate::role_files::Places { repo: None, global: config.clone() };
+        let install = |rename| crate::team_bundle::install(&files.bundle, &files.skills, &places, RoleSource::Global, rename);
+        let states = |plan: &TeamImportPlan| plan.skills.iter().map(|f| f.state).collect::<Vec<_>>();
+        use cmux_protocol::PlannedState::{Conflict, New, Same};
+
+        let plan = install(None).unwrap();
+        assert_eq!(states(&plan), [New, New]);
+        let installed = config.join("teams/omakase-claude/skills/pdf");
+        assert_eq!(plan.skills[1].path, installed.join("scripts").join("fill.sh").to_string_lossy());
+        assert_eq!(std::fs::read(installed.join("SKILL.md")).unwrap(), b"# pdf\n");
+        assert_eq!(std::fs::read(installed.join("scripts/fill.sh")).unwrap(), script);
+        let catalog = crate::roles::catalog_in(None, &config, &[]);
+        assert!(catalog.teams.iter().any(|t| t.name == "omakase-claude"));
+        assert_eq!(catalog.problems, Vec::<String>::new(), "the skills folder is not read as a team");
+
+        assert_eq!(states(&install(None).unwrap()), [Same, Same]);
+        std::fs::write(installed.join("SKILL.md"), "# mine\n").unwrap();
+        std::fs::remove_file(installed.join("scripts/fill.sh")).unwrap();
+        let plan = crate::team_bundle::plan(&files.bundle, &files.skills, &places, RoleSource::Global, None).unwrap();
+        assert_eq!(states(&plan), [Conflict, New]);
+        let err = install(None).unwrap_err();
+        assert!(err.contains(&*installed.join("SKILL.md").to_string_lossy()), "{err}");
+        assert!(!installed.join("scripts/fill.sh").exists(), "a refused install writes nothing");
+
+        let plan = install(Some("acme")).unwrap();
+        assert_eq!(states(&plan), [New, New]);
+        assert!(config.join("teams/acme-omakase-claude/skills/pdf/scripts/fill.sh").exists());
+
+        #[cfg(unix)]
+        {
+            let elsewhere = root.join("elsewhere");
+            std::fs::create_dir_all(&elsewhere).unwrap();
+            std::fs::create_dir_all(root.join("linked/teams")).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, root.join("linked/teams/omakase-claude")).unwrap();
+            let places = crate::role_files::Places { repo: None, global: root.join("linked") };
+            let err = crate::team_bundle::install(&files.bundle, &files.skills, &places, RoleSource::Global, None).unwrap_err();
+            assert!(err.contains("never written through a link"), "{err}");
+            assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+        }
+
+        // A plugin's skill is only required: the team installs with
+        // nothing of it.
+        let required = |file: &str, text: &str| {
+            Some(match file {
+                f if f.ends_with(".mirador-team.json") => {
+                    text.replacen(REVIEWER_FRONT, r"---\nskills: [anthropic-skills:pdf]\ndescription: Reviews each step", 1)
+                }
+                f if f.ends_with("/team.json") => text.replacen('{', r#"{ "requiredSkills": ["anthropic-skills:pdf"],"#, 1),
+                _ => text.into(),
+            })
+        };
+        let dir2 = official_dir("skills-required", required);
+        assert_eq!(check_shop(&dir2, false, None).problems, Vec::<String>::new());
+        let files = team_in(&dir2, "omakase-claude").unwrap();
+        assert_eq!((files.meta.required_skills.as_slice(), files.skills.len()), (&["anthropic-skills:pdf".to_string()][..], 0));
+        let places = crate::role_files::Places { repo: None, global: root.join("plain") };
+        let plan = crate::team_bundle::install(&files.bundle, &files.skills, &places, RoleSource::Global, None).unwrap();
+        assert!(plan.skills.is_empty() && root.join("plain/teams/omakase-claude.md").exists());
+        for d in [&root, &dir, &dir2] {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 
     /// A bundle of team `pair` with these members (role, lead), each on a

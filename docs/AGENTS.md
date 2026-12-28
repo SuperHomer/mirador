@@ -997,8 +997,15 @@ omakase-claude 1.0.0 from mirador-teams at 02e6eae, MIT
 A team is prompts and permissions: "in the official shop" means reviewed, not safe. Read the roles before --yes.
 ```
 
-A team that ships skills, or names skills the user must already have, is
-refused for now: this Mirador does not install a team's skills yet. With
+A team's skills, its `skills/<skill>/` folders, install with it in
+`<teams dir>/<team>/skills/<skill>/`, beside the team file (the
+installed name, after `--rename`), where nothing that reads `teams/`
+looks. The plan lists every file of them, scripts included, as new, the
+same or a conflict, and a conflict refuses the install as any other
+file's does; the files' executable bits are not carried. A plugin's
+skill is only required, as `plugin:skill` in `requiredSkills`: the user
+must have that plugin, and Mirador never copies or sets one up. The
+installed skills are not given to the team's agents yet. With
 `--yes`, once installed, a pin is written beside the team file,
 `<teams dir>/<team>.shop.json` (the installed name, after `--rename`):
 `{"url", "commit", "path", "version"}`, what a later update compares
@@ -1027,7 +1034,8 @@ that the bundle is the folder's team and passes what `team import`
 checks, without writing anything; that `team.json` parses and
 `flow.json` holds together against the team's members; that each skill
 a role names is in `skills/<skill>/SKILL.md` or the team's
-`requiredSkills`, and each skill shipped is named; and that no file of
+`requiredSkills`, and each skill shipped is named and holds only files
+and folders with plain names, no link and no file over 1 MB; and that no file of
 the team carries a path of one computer (`/Users/…`, `/home/…`,
 `C:\Users\…`, inside an `.app`). And that `index.json` is what the team
 folders give, to the byte: `--write` writes it when it is the only
@@ -1069,8 +1077,8 @@ its lead and from the lead to each other member, and a README from its
 members, both for you to write on. A team already there gets its bundle
 and its version raised (`--bump`, patch by default) and keeps its
 README and flow; `--description` replaces its description. A team
-whose roles use skills is refused until skills install with their
-team. The team is checked as `shop check` checks it before anything is
+whose roles use skills is refused for now: publish does not copy a
+team's skills into the shop yet. The team is checked as `shop check` checks it before anything is
 written, and the index is written after.
 
 The clone must be a git work tree with nothing uncommitted. Publish

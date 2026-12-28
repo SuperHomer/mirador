@@ -18,7 +18,7 @@
 
 use std::collections::BTreeSet;
 
-use cmux_protocol::{CatalogKind, CatalogRef, PlannedFile, PlannedState, RoleCatalog, RoleGrant, RoleSource, TeamImportPlan};
+use cmux_protocol::{CatalogKind, CatalogRef, PlannedFile, PlannedSkillFile, PlannedState, RoleCatalog, RoleGrant, RoleSource, TeamImportPlan};
 use serde::{Deserialize, Serialize};
 use serde_yaml_ng::Value;
 
@@ -57,6 +57,17 @@ pub struct BundleFile {
 pub struct Builtin {
     pub kind: Kind,
     pub name: String,
+}
+
+/// One file of a skill a shop's team brings in its `skills/` folder.
+/// A bundle carries none: skills come only from a shop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillFile {
+    pub skill: String,
+    /// Within the skill's folder, `/` between its parts: `SKILL.md`,
+    /// `scripts/fill.py`.
+    pub file: String,
+    pub bytes: Vec<u8>,
 }
 
 impl Bundle {
@@ -139,23 +150,50 @@ pub fn parse(text: &str) -> Result<Bundle, String> {
 /// What importing `bundle` into `target`'s place would do: every file
 /// checked, and nothing written. With `rename`, each file it carries
 /// installs as `<rename>-<name>`, and what refers to one follows it; what
-/// refers to a built-in stays.
-pub fn plan(bundle: &Bundle, places: &Places, target: RoleSource, rename: Option<&str>) -> Result<TeamImportPlan, String> {
-    prepare(bundle, places, target, rename).map(|(plan, _)| plan)
+/// refers to a built-in stays. `skills` go in a folder named for the
+/// team as installed, beside its file: `teams/<team>/skills/<skill>/`,
+/// where nothing that reads `teams/` looks, since it reads only the
+/// `.md` files there.
+pub fn plan(
+    bundle: &Bundle,
+    skills: &[SkillFile],
+    places: &Places,
+    target: RoleSource,
+    rename: Option<&str>,
+) -> Result<TeamImportPlan, String> {
+    prepare(bundle, skills, places, target, rename).map(|(plan, _)| plan)
 }
 
 /// Imports `bundle`: writes the files [`plan`] finds new, leaves the ones
 /// already there with the same text, and writes nothing if any is there
-/// with another text.
-pub fn install(bundle: &Bundle, places: &Places, target: RoleSource, rename: Option<&str>) -> Result<TeamImportPlan, String> {
-    let (plan, texts) = prepare(bundle, places, target, rename)?;
-    let conflicts: Vec<&str> =
-        plan.files.iter().filter(|f| f.state == PlannedState::Conflict).map(|f| f.path.as_str()).collect();
+/// with another text. Skill files are written first, so a team never
+/// shows without them.
+pub fn install(
+    bundle: &Bundle,
+    skills: &[SkillFile],
+    places: &Places,
+    target: RoleSource,
+    rename: Option<&str>,
+) -> Result<TeamImportPlan, String> {
+    let (plan, texts) = prepare(bundle, skills, places, target, rename)?;
+    let conflicts: Vec<&str> = plan
+        .files
+        .iter()
+        .map(|f| (f.state, &f.path))
+        .chain(plan.skills.iter().map(|f| (f.state, &f.path)))
+        .filter(|(state, _)| *state == PlannedState::Conflict)
+        .map(|(_, path)| path.as_str())
+        .collect();
     if !conflicts.is_empty() {
         return Err(format!(
             "already there with a different text: {} — import with --rename <prefix> to install the team beside them",
             conflicts.join(", ")
         ));
+    }
+    for (planned, skill) in plan.skills.iter().zip(skills) {
+        if planned.state == PlannedState::New {
+            write_new(std::path::Path::new(&planned.path), &skill.bytes)?;
+        }
     }
     for (file, (kind, text)) in plan.files.iter().zip(&texts) {
         if file.state == PlannedState::New {
@@ -168,6 +206,7 @@ pub fn install(bundle: &Bundle, places: &Places, target: RoleSource, rename: Opt
 /// The plan, and each planned file's kind and text as it would be written.
 fn prepare(
     bundle: &Bundle,
+    skills: &[SkillFile],
     places: &Places,
     target: RoleSource,
     rename: Option<&str>,
@@ -323,9 +362,62 @@ fn prepare(
             }
         })
         .collect();
+    let team_path = places.path(Kind::Team, target, &installed(&bundle.team))?;
+    let skill_files = skills
+        .iter()
+        .map(|f| planned_skill_file(&team_path, &installed(&bundle.team), f))
+        .collect::<Result<_, _>>()?;
     let builtins = bundle.builtins.iter().map(|b| CatalogRef { kind: catalog_kind(b.kind), name: b.name.clone() }).collect();
-    let plan = TeamImportPlan { team: installed(&bundle.team), target, files, builtins, grants, warnings };
+    let plan =
+        TeamImportPlan { team: installed(&bundle.team), target, files, skills: skill_files, builtins, grants, warnings };
     Ok((plan, texts))
+}
+
+/// Where `f` of team `team`, whose file is at `team_path`, installs, and
+/// what it finds there. Refused when the way there is a link, or a file
+/// where a folder goes: writing through a link would change whatever it
+/// points at.
+fn planned_skill_file(team_path: &std::path::Path, team: &str, f: &SkillFile) -> Result<PlannedSkillFile, String> {
+    let parts: Vec<&str> = f.file.split('/').collect();
+    if !is_name(&f.skill) || !parts.iter().all(|p| is_name(p)) {
+        return Err(format!("skill `{}`: `{}` cannot name a file of a skill", f.skill, f.file));
+    }
+    let mut path = team_path.with_file_name(team);
+    let mut ways = vec![path.clone()];
+    for part in ["skills", f.skill.as_str()].into_iter().chain(parts) {
+        path.push(part);
+        ways.push(path.clone());
+    }
+    let last = ways.len() - 1;
+    for (i, way) in ways.iter().enumerate() {
+        let Ok(meta) = std::fs::symlink_metadata(way) else { break };
+        let fits = if i == last { meta.is_file() } else { meta.is_dir() };
+        if meta.file_type().is_symlink() || !fits {
+            let what = if i == last { "file" } else { "folder" };
+            return Err(format!("{}: not a {what}, and a skill is never written through a link", way.display()));
+        }
+    }
+    let state = match std::fs::read(&path) {
+        Ok(there) if there == f.bytes => PlannedState::Same,
+        Ok(_) => PlannedState::Conflict,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => PlannedState::New,
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    Ok(PlannedSkillFile { skill: f.skill.clone(), file: f.file.clone(), path: path.to_string_lossy().into_owned(), state })
+}
+
+/// Writes `bytes` to `path`, a file not there yet: if something has been
+/// put there since the plan, a link most of all, it is refused.
+fn write_new(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let dir = path.parent().expect("a file in a folder");
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .and_then(|mut file| file.write_all(bytes))
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 pub(crate) fn word(kind: Kind) -> &'static str {
@@ -469,7 +561,7 @@ mod tests {
     fn an_exported_team_installs_and_starts() {
         let bundle = squad("roundtrip");
         let (root, places) = into("roundtrip");
-        let plan = install(&bundle, &places, RoleSource::Global, None).unwrap();
+        let plan = install(&bundle, &[], &places, RoleSource::Global, None).unwrap();
         assert_eq!(plan.team, "squad");
         assert_eq!(plan.builtins, [CatalogRef { kind: CatalogKind::Role, name: "omakase-worker".into() }]);
         assert!(plan.files.iter().all(|f| f.state == PlannedState::New));
@@ -482,17 +574,17 @@ mod tests {
 
         // Again: everything is already there, and nothing is written.
         let before = std::fs::metadata(places.global.join("roles/dev.md")).unwrap().modified().unwrap();
-        let again = install(&bundle, &places, RoleSource::Global, None).unwrap();
+        let again = install(&bundle, &[], &places, RoleSource::Global, None).unwrap();
         assert!(again.files.iter().all(|f| f.state == PlannedState::Same), "{:?}", states(&again));
         assert_eq!(std::fs::metadata(places.global.join("roles/dev.md")).unwrap().modified().unwrap(), before);
 
         // A file changed since: refused, and the one missing is not written.
         std::fs::write(places.global.join("roles/dev.md"), "Mine now.\n").unwrap();
         std::fs::remove_file(places.global.join("ways/team-way.md")).unwrap();
-        let p = super::plan(&bundle, &places, RoleSource::Global, None).unwrap();
+        let p = super::plan(&bundle, &[], &places, RoleSource::Global, None).unwrap();
         assert_eq!(p.files[1].state, PlannedState::Conflict);
         assert_eq!(p.files[3].state, PlannedState::New);
-        let e = install(&bundle, &places, RoleSource::Global, None).unwrap_err();
+        let e = install(&bundle, &[], &places, RoleSource::Global, None).unwrap_err();
         // The message names the file as the OS writes its path.
         let dev = std::path::Path::new("roles").join("dev.md");
         assert!(e.contains(&dev.display().to_string()) && e.contains("--rename"), "{e}");
@@ -505,8 +597,8 @@ mod tests {
     fn a_renamed_import_installs_beside_and_follows_its_own_names() {
         let bundle = squad("rename");
         let (root, places) = into("rename");
-        install(&bundle, &places, RoleSource::Global, None).unwrap();
-        let plan = install(&bundle, &places, RoleSource::Global, Some("acme")).unwrap();
+        install(&bundle, &[], &places, RoleSource::Global, None).unwrap();
+        let plan = install(&bundle, &[], &places, RoleSource::Global, Some("acme")).unwrap();
         assert_eq!(plan.team, "acme-squad");
         assert_eq!(
             states(&plan).into_iter().map(|(n, _)| n).collect::<Vec<_>>(),
@@ -529,7 +621,7 @@ mod tests {
         let names = |t| crate::teams::seats(t).into_iter().map(|s| s.name).collect::<Vec<_>>();
         assert_eq!(names(original), ["dev", "omakase-worker", "tester"]);
         assert_eq!(names(renamed), names(original));
-        assert!(super::plan(&bundle, &places, RoleSource::Global, Some("../x")).is_err());
+        assert!(super::plan(&bundle, &[], &places, RoleSource::Global, Some("../x")).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -539,7 +631,7 @@ mod tests {
         let (root, places) = into("shadow");
         std::fs::create_dir_all(places.repo.as_ref().unwrap().join("roles")).unwrap();
         std::fs::write(places.repo.as_ref().unwrap().join("roles/dev.md"), "Theirs.\n").unwrap();
-        let plan = plan(&bundle, &places, RoleSource::Global, None).unwrap();
+        let plan = plan(&bundle, &[], &places, RoleSource::Global, None).unwrap();
         assert_eq!(plan.warnings.len(), 1);
         assert!(plan.warnings[0].contains("role `dev`"), "{:?}", plan.warnings);
         let _ = std::fs::remove_dir_all(&root);
@@ -564,7 +656,7 @@ mod tests {
         let (root, places) = into("grants");
         let r = "---\nmcp: [github]\nskills: []\ntools:\n  allow: [\"Bash(npm test)\"]\n  deny: [\"Bash(git push *)\"]\n---\nR.\n";
         let b = bundle_of(&[(Kind::Team, "t", T), (Kind::Role, "r", r)], &[]);
-        let plan = plan(&b, &places, RoleSource::Global, None).unwrap();
+        let plan = plan(&b, &[], &places, RoleSource::Global, None).unwrap();
         let g = &plan.grants[0];
         assert_eq!((g.role.as_str(), g.harness), ("r", cmux_protocol::Harness::Claude));
         assert_eq!(g.tools_allow, ["Bash(npm test)"]);
@@ -573,13 +665,13 @@ mod tests {
         assert_eq!(g.skills, Some(vec![]));
         assert_eq!(g.plugins, None);
 
-        let e = install(&b, &places, RoleSource::Repo, None).unwrap_err();
+        let e = install(&b, &[], &places, RoleSource::Repo, None).unwrap_err();
         assert!(e.contains("cannot allow tools") && e.contains(" r "), "{e}");
         let codex = bundle_of(&[(Kind::Team, "t", T), (Kind::Role, "r", "---\nharness: codex\nprofile: yolo\n---\nR.\n")], &[]);
-        assert!(install(&codex, &places, RoleSource::Repo, None).is_err());
+        assert!(install(&codex, &[], &places, RoleSource::Repo, None).is_err());
         // Taking tools away is a repository's to do.
         let deny = bundle_of(&[(Kind::Team, "t", T), (Kind::Role, "r", "---\ntools:\n  deny: [Bash]\n---\nR.\n")], &[]);
-        install(&deny, &places, RoleSource::Repo, None).unwrap();
+        install(&deny, &[], &places, RoleSource::Repo, None).unwrap();
         assert_eq!(written(places.repo.as_ref().unwrap()), ["roles/r.md", "teams/t.md"]);
         assert!(written(&places.global).is_empty());
         let _ = std::fs::remove_dir_all(&root);
@@ -600,12 +692,12 @@ mod tests {
             ("no built-in role `nobody`", bundle_of(&[(Kind::Team, "t", T), r], &[(Kind::Role, "nobody")])),
         ];
         for (why, b) in bad {
-            let e = install(&b, &places, RoleSource::Global, None).unwrap_err();
+            let e = install(&b, &[], &places, RoleSource::Global, None).unwrap_err();
             assert!(e.contains(why), "{why}: {e}");
         }
         assert!(written(&places.global).is_empty());
         // The same team, whole, goes in.
-        install(&bundle_of(&[(Kind::Team, "t", T), r], &[]), &places, RoleSource::Global, None).unwrap();
+        install(&bundle_of(&[(Kind::Team, "t", T), r], &[]), &[], &places, RoleSource::Global, None).unwrap();
         assert_eq!(written(&places.global), ["roles/r.md", "teams/t.md"]);
         let _ = std::fs::remove_dir_all(&root);
     }
