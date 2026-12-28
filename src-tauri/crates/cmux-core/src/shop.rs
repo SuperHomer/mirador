@@ -476,7 +476,7 @@ pub fn team_in(dir: &Path, team: &str) -> Result<ShopTeamFiles, String> {
 /// would copy what it points at; a name that is not one, which a plugin's
 /// `plugin:skill` never is, since a shop never ships a plugin's skill; a
 /// file over [`MAX_TEXT`], and skills over [`MAX_SHOP_BYTES`] in all.
-fn skill_files(dir: &Path, folder: &str) -> Result<Vec<SkillFile>, Vec<String>> {
+pub(crate) fn skill_files(dir: &Path, folder: &str) -> Result<Vec<SkillFile>, Vec<String>> {
     let skills = format!("{folder}/skills");
     if std::fs::symlink_metadata(dir.join(&skills)).is_err() {
         return Ok(Vec::new());

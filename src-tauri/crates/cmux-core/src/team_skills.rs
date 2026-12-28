@@ -1,0 +1,466 @@
+//! The skills a team start sets up in a project: those its installed
+//! copy carries (`<teams dir>/<team>/skills/<skill>/`, as `team install`
+//! writes them) that a role of its members names, copied into the
+//! project's `.claude/skills/`, where Claude Code finds them.
+//!
+//! Only a named skill is offered: one in `.claude/skills/` is open to
+//! every Claude Code session in the project, not just the team's. A
+//! plugin's skill (`plugin:skill`) and `requiredSkills` are never set up;
+//! Claude Code says at launch when it cannot see a skill a role names.
+//! Nothing is deleted, and nothing is written through a link.
+//!
+//! The person's answer, add or skip, is remembered per project and team,
+//! for as long as the team's skills are the ones answered about.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use cmux_protocol::RoleCatalog;
+use serde::{Deserialize, Serialize};
+
+use crate::roles::is_name;
+use crate::team_bundle::SkillFile;
+
+/// A diff longer than this is cut, and says so.
+const MAX_DIFF_LINES: usize = 200;
+
+/// What a team start would set up in a project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillsPlan {
+    /// The start's repository root, else its directory.
+    pub project: PathBuf,
+    pub team: String,
+    /// In name order.
+    pub skills: Vec<PlannedSkill>,
+    /// Of the team's files of these skills: an answer is remembered
+    /// with it, and holds only while it is the same.
+    pub fingerprint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedSkill {
+    pub name: String,
+    pub state: SkillState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkillState {
+    /// No `.claude/skills/<skill>/` in the project.
+    Missing,
+    /// Every file of the team's copy is there, with the same bytes.
+    Same,
+    /// What applying it would write.
+    Differs(Vec<SkillDifference>),
+    /// A link on the way, or a file where a folder goes: never written.
+    Refused(String),
+}
+
+/// A file of the team's copy the project lacks or has otherwise.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillDifference {
+    /// Within the skill's folder: `scripts/fill.py`.
+    pub file: String,
+    pub missing: bool,
+    /// Unified, from the project's to the team's, when both are text.
+    pub diff: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Answer {
+    Add,
+    Skip,
+}
+
+/// What a team start asks about, and the answer given before, if it
+/// still holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillsForStart {
+    pub plan: SkillsPlan,
+    pub remembered: Option<Answer>,
+}
+
+fn answers_path() -> PathBuf {
+    crate::session::data_dir().join("team-skills.json")
+}
+
+/// The skills team `team` of `catalog` would set up for a start in `cwd`.
+pub fn skills_for_start(catalog: &RoleCatalog, team: &str, cwd: &Path) -> Result<SkillsForStart, String> {
+    skills_for_start_in(catalog, team, cwd, &answers_path())
+}
+
+fn skills_for_start_in(catalog: &RoleCatalog, team: &str, cwd: &Path, answers: &Path) -> Result<SkillsForStart, String> {
+    let (plan, _) = plan_of(catalog, team, cwd)?;
+    let remembered = read_answers(answers)
+        .into_iter()
+        .find(|a| a.project == plan.project && a.team == plan.team && a.fingerprint == plan.fingerprint)
+        .map(|a| a.answer);
+    Ok(SkillsForStart { plan, remembered })
+}
+
+/// Writes the team's files of the skills `chosen` into the project's
+/// `.claude/skills/`, as a plan made now finds them: a missing file
+/// added, a differing one replaced, nothing removed. Answers the paths
+/// written.
+pub fn apply(catalog: &RoleCatalog, team: &str, cwd: &Path, chosen: &[String]) -> Result<Vec<PathBuf>, String> {
+    let (plan, files) = plan_of(catalog, team, cwd)?;
+    let mut written = Vec::new();
+    for name in chosen {
+        let Some(skill) = plan.skills.iter().find(|s| &s.name == name) else {
+            return Err(format!("team `{team}` sets up no skill `{name}` here"));
+        };
+        if let SkillState::Refused(why) = &skill.state {
+            return Err(why.clone());
+        }
+    }
+    for f in files.iter().filter(|f| chosen.contains(&f.skill)) {
+        let path = in_project(&plan.project, f);
+        if std::fs::read(&path).is_ok_and(|there| there == f.bytes) {
+            continue;
+        }
+        write_file(&plan.project, &path, &f.bytes)?;
+        written.push(path);
+    }
+    Ok(written)
+}
+
+/// Remembers `answer` for the plan's project and team, with its
+/// fingerprint: asked again once the team's skills change.
+pub fn remember(plan: &SkillsPlan, answer: Answer) -> Result<(), String> {
+    remember_in(plan, answer, &answers_path())
+}
+
+fn remember_in(plan: &SkillsPlan, answer: Answer, answers: &Path) -> Result<(), String> {
+    let mut all = read_answers(answers);
+    all.retain(|a| !(a.project == plan.project && a.team == plan.team));
+    all.push(Remembered { project: plan.project.clone(), team: plan.team.clone(), answer, fingerprint: plan.fingerprint.clone() });
+    let text = serde_json::to_string_pretty(&all).map_err(|e| e.to_string())? + "\n";
+    crate::session::atomic_write(answers, text.as_bytes()).map_err(|e| format!("{}: {e}", answers.display()))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Remembered {
+    project: PathBuf,
+    team: String,
+    answer: Answer,
+    fingerprint: String,
+}
+
+/// None remembered when the file is missing or unreadable: the person is
+/// only asked again.
+fn read_answers(path: &Path) -> Vec<Remembered> {
+    std::fs::read_to_string(path).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+}
+
+/// The plan, and the team's files of the skills it offers.
+fn plan_of(catalog: &RoleCatalog, team: &str, cwd: &Path) -> Result<(SkillsPlan, Vec<SkillFile>), String> {
+    let t = catalog.teams.iter().find(|t| t.name == team).ok_or_else(|| format!("no team `{team}`"))?;
+    let named: BTreeSet<&str> = t
+        .members
+        .iter()
+        .filter_map(|m| catalog.roles.iter().find(|r| r.name == m.role))
+        .flat_map(|r| r.skills.iter().flatten())
+        .map(String::as_str)
+        .filter(|s| is_name(s))
+        .collect();
+    let project = cwd.to_str().and_then(crate::git::find_repo_root).unwrap_or_else(|| cwd.to_path_buf());
+    let teams_dir = Path::new(&t.path).parent().unwrap_or(Path::new(""));
+    let carried = std::fs::symlink_metadata(teams_dir.join(team).join("skills")).is_ok();
+    let files: Vec<SkillFile> = if named.is_empty() || !carried {
+        Vec::new()
+    } else {
+        crate::shop::skill_files(teams_dir, team)
+            .map_err(|problems| format!("team `{team}`'s skills in {}: {}", teams_dir.display(), problems.join("; ")))?
+            .into_iter()
+            .filter(|f| named.contains(f.skill.as_str()))
+            .collect()
+    };
+    let names: BTreeSet<&str> = files.iter().map(|f| f.skill.as_str()).collect();
+    let skills = names
+        .into_iter()
+        .map(|name| {
+            let of: Vec<&SkillFile> = files.iter().filter(|f| f.skill == name).collect();
+            PlannedSkill { name: name.into(), state: state_of(&project, name, &of) }
+        })
+        .collect();
+    let plan = SkillsPlan { project, team: team.into(), skills, fingerprint: fingerprint(&files) };
+    Ok((plan, files))
+}
+
+fn in_project(project: &Path, f: &SkillFile) -> PathBuf {
+    let mut path = project.join(".claude").join("skills").join(&f.skill);
+    path.extend(f.file.split('/'));
+    path
+}
+
+/// What the project has of skill `name`, whose team files are `files`.
+fn state_of(project: &Path, name: &str, files: &[&SkillFile]) -> SkillState {
+    for f in files {
+        if let Err(why) = no_link_on_the_way(project, &in_project(project, f)) {
+            return SkillState::Refused(why);
+        }
+    }
+    if std::fs::symlink_metadata(project.join(".claude").join("skills").join(name)).is_err() {
+        return SkillState::Missing;
+    }
+    let mut differences = Vec::new();
+    for f in files {
+        let path = in_project(project, f);
+        match std::fs::read(&path) {
+            Ok(there) if there == f.bytes => {}
+            Ok(there) => differences.push(SkillDifference { file: f.file.clone(), missing: false, diff: text_diff(&there, &f.bytes) }),
+            Err(_) => differences.push(SkillDifference { file: f.file.clone(), missing: true, diff: None }),
+        }
+    }
+    if differences.is_empty() {
+        SkillState::Same
+    } else {
+        SkillState::Differs(differences)
+    }
+}
+
+/// Refuses `path`, inside `project`, when anything from `.claude` down to
+/// it is there as a link, or as a file where a folder goes or the other
+/// way about. The project folder itself is not looked at: it is where
+/// the person works, link or not.
+fn no_link_on_the_way(project: &Path, path: &Path) -> Result<(), String> {
+    let rel = path.strip_prefix(project).map_err(|_| format!("{}: not in {}", path.display(), project.display()))?;
+    let parts: Vec<_> = rel.components().collect();
+    let mut at = project.to_path_buf();
+    for (i, part) in parts.iter().enumerate() {
+        at.push(part);
+        let Ok(meta) = std::fs::symlink_metadata(&at) else { return Ok(()) };
+        let last = i == parts.len() - 1;
+        if meta.file_type().is_symlink() {
+            return Err(format!("{}: a link, and a skill is never written through one", at.display()));
+        }
+        if (last && !meta.is_file()) || (!last && !meta.is_dir()) {
+            return Err(format!("{}: not a {}", at.display(), if last { "file" } else { "folder" }));
+        }
+    }
+    Ok(())
+}
+
+/// Writes `bytes` at `path` in `project`, the folders on the way made one
+/// at a time and checked, and the file replaced by a rename, which
+/// replaces a link rather than writing through it.
+fn write_file(project: &Path, path: &Path, bytes: &[u8]) -> Result<(), String> {
+    no_link_on_the_way(project, path)?;
+    let dir = path.parent().expect("a file in a folder");
+    let rel = dir.strip_prefix(project).map_err(|_| format!("{}: not in {}", dir.display(), project.display()))?;
+    let mut at = project.to_path_buf();
+    for part in rel.components() {
+        at.push(part);
+        match std::fs::create_dir(&at) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if !std::fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir()) {
+                    return Err(format!("{}: not a folder", at.display()));
+                }
+            }
+            Err(e) => return Err(format!("{}: {e}", at.display())),
+        }
+    }
+    let name = path.file_name().expect("a file name").to_string_lossy();
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path)).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{}: {e}", path.display())
+    })
+}
+
+/// A unified diff from `ours` to `theirs` when both are text, cut at
+/// [`MAX_DIFF_LINES`]. By git, as the diff pane is, on two scratch files.
+fn text_diff(ours: &[u8], theirs: &[u8]) -> Option<String> {
+    let text = |b: &[u8]| std::str::from_utf8(b).ok().filter(|t| !t.contains('\0')).is_some();
+    if !text(ours) || !text(theirs) {
+        return None;
+    }
+    let dir = std::env::temp_dir().join(format!("mira-skill-diff-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir(&dir).ok()?;
+    let diff = (|| {
+        std::fs::write(dir.join("project"), ours).ok()?;
+        std::fs::write(dir.join("team"), theirs).ok()?;
+        let out = crate::proc::command("git")
+            .args(["diff", "--no-index", "--no-color", "--no-ext-diff", "--no-textconv", "-U3", "project", "team"])
+            .current_dir(&dir)
+            .output()
+            .ok()?;
+        // 1: they differ.
+        if out.status.code() != Some(1) {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<&str> = text.lines().collect();
+        let mut diff = lines[..lines.len().min(MAX_DIFF_LINES)].join("\n");
+        if lines.len() > MAX_DIFF_LINES {
+            diff.push_str(&format!("\n… {} more lines cut", lines.len() - MAX_DIFF_LINES));
+        }
+        Some(diff)
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    diff
+}
+
+/// FNV-1a over each file's skill, name and bytes, in order: std's hasher
+/// may change between Rust releases, and every answer would be forgotten.
+fn fingerprint(files: &[SkillFile]) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for f in files {
+        let len = (f.bytes.len() as u64).to_le_bytes();
+        for part in [f.skill.as_bytes(), b"\0", f.file.as_bytes(), b"\0", &len, &f.bytes] {
+            hash = part.iter().fold(hash, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3));
+        }
+    }
+    format!("{hash:016x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROLE: &str = "---\nskills: [pdf, charts, anthropic-skills:xlsx]\n---\nYou work.\n";
+    const TEAM: &str = "---\nmembers:\n  - role: dev\n    lead: true\n---\nThe charter.\n";
+
+    struct Setup {
+        root: PathBuf,
+        global: PathBuf,
+        project: PathBuf,
+    }
+
+    /// A team `squad` in the config directory, its role naming `pdf` and
+    /// `charts`, carrying `pdf` and `unnamed`; and a project with a git
+    /// repository, started in from a folder inside it.
+    fn setup(name: &str) -> Setup {
+        let root = std::env::temp_dir().join(format!("mira-team-skills-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let global = root.join("config");
+        for d in ["roles", "teams/squad/skills/pdf/scripts", "teams/squad/skills/unnamed"] {
+            std::fs::create_dir_all(global.join(d)).unwrap();
+        }
+        std::fs::write(global.join("roles/dev.md"), ROLE).unwrap();
+        std::fs::write(global.join("teams/squad.md"), TEAM).unwrap();
+        std::fs::write(global.join("teams/squad/skills/pdf/SKILL.md"), "# pdf\nRead PDFs.\n").unwrap();
+        std::fs::write(global.join("teams/squad/skills/pdf/scripts/fill.sh"), b"\xff\x00binary").unwrap();
+        std::fs::write(global.join("teams/squad/skills/unnamed/SKILL.md"), "# unnamed\n").unwrap();
+        let project = root.join("project");
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        std::fs::create_dir_all(project.join("src/deep")).unwrap();
+        Setup { root, global, project }
+    }
+
+    impl Setup {
+        fn catalog(&self) -> RoleCatalog {
+            crate::roles::catalog_in(None, &self.global, &[])
+        }
+        fn start(&self) -> SkillsForStart {
+            skills_for_start_in(&self.catalog(), "squad", &self.project.join("src/deep"), &self.root.join("answers.json")).unwrap()
+        }
+        fn skill(&self) -> PathBuf {
+            self.project.join(".claude/skills/pdf")
+        }
+    }
+
+    impl Drop for Setup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn offers_only_a_carried_skill_a_role_names_in_the_repository() {
+        let s = setup("offers");
+        let plan = s.start().plan;
+        assert_eq!(plan.project, s.project, "the repository's root, not the start's folder");
+        assert_eq!(plan.team, "squad");
+        // charts is named, not carried; unnamed is carried, not named; the
+        // plugin's skill is neither set up nor asked about.
+        assert_eq!(plan.skills, [PlannedSkill { name: "pdf".into(), state: SkillState::Missing }]);
+
+        let plain = s.root.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let start = skills_for_start_in(&s.catalog(), "squad", &plain, &s.root.join("answers.json")).unwrap();
+        assert_eq!(start.plan.project, plain, "outside a repository, the folder itself");
+    }
+
+    #[test]
+    fn a_skill_is_the_same_or_differs_file_by_file() {
+        let s = setup("states");
+        let written = apply(&s.catalog(), "squad", &s.project, &["pdf".into()]).unwrap();
+        assert_eq!(written, [s.skill().join("SKILL.md"), s.skill().join("scripts").join("fill.sh")]);
+        assert_eq!(std::fs::read(s.skill().join("scripts/fill.sh")).unwrap(), b"\xff\x00binary");
+        assert!(!s.project.join(".claude/skills/unnamed").exists());
+        assert_eq!(s.start().plan.skills[0].state, SkillState::Same);
+        assert_eq!(apply(&s.catalog(), "squad", &s.project, &["pdf".into()]).unwrap(), Vec::<PathBuf>::new());
+
+        // A file only the project has is its own.
+        std::fs::write(s.skill().join("NOTES.md"), "mine").unwrap();
+        assert_eq!(s.start().plan.skills[0].state, SkillState::Same);
+
+        std::fs::write(s.skill().join("SKILL.md"), "# pdf\nRead them.\n").unwrap();
+        std::fs::remove_file(s.skill().join("scripts/fill.sh")).unwrap();
+        let SkillState::Differs(differences) = &s.start().plan.skills[0].state else { panic!() };
+        assert_eq!(differences.len(), 2);
+        assert_eq!((differences[0].file.as_str(), differences[0].missing), ("SKILL.md", false));
+        let diff = differences[0].diff.as_deref().unwrap();
+        assert!(diff.contains("-Read them.\n+Read PDFs."), "{diff}");
+        assert_eq!(differences[1], SkillDifference { file: "scripts/fill.sh".into(), missing: true, diff: None });
+
+        let written = apply(&s.catalog(), "squad", &s.project, &["pdf".into()]).unwrap();
+        assert_eq!(written.len(), 2);
+        assert_eq!(std::fs::read_to_string(s.skill().join("SKILL.md")).unwrap(), "# pdf\nRead PDFs.\n");
+        assert_eq!(std::fs::read_to_string(s.skill().join("NOTES.md")).unwrap(), "mine", "nothing is deleted");
+        assert!(apply(&s.catalog(), "squad", &s.project, &["unnamed".into()]).unwrap_err().contains("no skill `unnamed`"));
+    }
+
+    #[test]
+    fn a_long_diff_is_cut() {
+        let ours: String = (0..500).map(|i| format!("ours {i}\n")).collect();
+        let theirs: String = (0..500).map(|i| format!("theirs {i}\n")).collect();
+        let diff = text_diff(ours.as_bytes(), theirs.as_bytes()).unwrap();
+        assert_eq!(diff.lines().count(), MAX_DIFF_LINES + 1);
+        assert!(diff.ends_with("more lines cut"), "{}", diff.lines().last().unwrap());
+        assert_eq!(text_diff(b"\xff", b"x"), None, "not text");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_written_through_a_link() {
+        let s = setup("link");
+        let elsewhere = s.root.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, s.project.join(".claude")).unwrap();
+        let SkillState::Refused(why) = &s.start().plan.skills[0].state else { panic!() };
+        assert!(why.contains("a link"), "{why}");
+        assert!(apply(&s.catalog(), "squad", &s.project, &["pdf".into()]).unwrap_err().contains("a link"));
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+
+        std::fs::remove_file(s.project.join(".claude")).unwrap();
+        std::fs::create_dir_all(s.skill()).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("SKILL.md"), s.skill().join("SKILL.md")).unwrap();
+        assert!(matches!(s.start().plan.skills[0].state, SkillState::Refused(_)));
+        assert!(apply(&s.catalog(), "squad", &s.project, &["pdf".into()]).is_err());
+        assert!(!elsewhere.join("SKILL.md").exists());
+    }
+
+    #[test]
+    fn an_answer_holds_while_the_teams_skills_are_the_same() {
+        let s = setup("answers");
+        let answers = s.root.join("answers.json");
+        assert_eq!(s.start().remembered, None);
+        remember_in(&s.start().plan, Answer::Skip, &answers).unwrap();
+        assert_eq!(s.start().remembered, Some(Answer::Skip));
+        remember_in(&s.start().plan, Answer::Add, &answers).unwrap();
+        assert_eq!(s.start().remembered, Some(Answer::Add));
+        // Another project has its own answer.
+        let plain = s.root.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert_eq!(skills_for_start_in(&s.catalog(), "squad", &plain, &answers).unwrap().remembered, None);
+        // A carried skill no role names is not what was answered about.
+        std::fs::write(s.global.join("teams/squad/skills/unnamed/SKILL.md"), "# changed\n").unwrap();
+        assert_eq!(s.start().remembered, Some(Answer::Add));
+        // An update that changes the team's skills asks again.
+        std::fs::write(s.global.join("teams/squad/skills/pdf/SKILL.md"), "# pdf\nv2\n").unwrap();
+        assert_eq!(s.start().remembered, None);
+    }
+}
