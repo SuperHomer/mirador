@@ -350,7 +350,7 @@ export function SplitLayer({
               ) : computers ? (
                 <ComputersPane paneId={p.paneId} focused={focused} />
               ) : shop ? (
-                <ShopPane paneId={p.paneId} focused={focused} idle={shop.idle} />
+                <ShopPane paneId={p.paneId} focused={focused} />
               ) : editor ? (
                 <AgentEditor
                   paneId={p.paneId}

@@ -393,16 +393,6 @@ pub fn open_shop(app: AppHandle, state: State<'_, AppState>, pane_id: Option<Str
     Ok(pane)
 }
 
-/// The person asked a restored shop pane to fetch: from now on it does,
-/// as one they opened.
-#[tauri::command]
-pub fn wake_shop(app: AppHandle, state: State<'_, AppState>, pane_id: String) {
-    if let Some(m) = state.meta.lock().unwrap().get_mut(&pane_id) {
-        m.shop_idle = false;
-    }
-    emit_workspace(&app);
-}
-
 /// Every shop's teams, for the shop pane: [`browse`] of them all, each
 /// fetched now, off the main thread.
 #[tauri::command(async)]

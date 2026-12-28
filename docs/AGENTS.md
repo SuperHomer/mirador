@@ -1042,8 +1042,9 @@ a band per phase with its loop), the README and the plan. Install asks
 once more, then installs as `team install --yes` does, of the commit
 read: a shop that moved on since is refused, to be read again. A
 conflict refuses it, as there, and says to use `--rename`. A shop pane
-restored at launch fetches nothing until you click *Fetch the shops*:
-a fetch can open an ssh connection or a credential prompt. Over
+restored at launch fetches its shops as a new one does: git runs with
+no terminal prompt and ssh in batch mode, so a shop that needs
+credentials says it could not be read instead of asking. Over
 the socket: `{"cmd":"shop_open","target":"tab"}` answers its `paneId`.
 In the palette: *Agents: Shop — Browse Shared Teams…*, and the last entry of
 *Start Team*.

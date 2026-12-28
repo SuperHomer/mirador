@@ -640,7 +640,6 @@ pub fn run() {
             teams::start_team,
             teams::team_skills_question,
             teams::open_shop,
-            teams::wake_shop,
             teams::shop_browse,
             teams::shop_add,
             teams::shop_team_detail,

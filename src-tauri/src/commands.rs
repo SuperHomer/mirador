@@ -174,7 +174,7 @@ fn build_snapshot(state: &AppState) -> WorkspaceSnapshot {
         let meta = state.meta.lock().unwrap();
         meta.iter()
             .filter(|(_, m)| m.shop)
-            .map(|(pane, m)| cmux_protocol::ShopPane { pane_id: pane.clone(), idle: m.shop_idle })
+            .map(|(pane, _)| cmux_protocol::ShopPane { pane_id: pane.clone() })
             .collect()
     };
     snapshot.agents = agent_infos(state);

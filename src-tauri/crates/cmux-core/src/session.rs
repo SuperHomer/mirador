@@ -406,7 +406,6 @@ pub fn restore(file: SessionFile) -> Option<(Workspace, HashMap<String, PaneMeta
                     gpu: p.gpu,
                     computers: p.computers,
                     shop: p.shop,
-                    shop_idle: p.shop,
                     graph_repo: p.graph_repo,
                     graph_diff_pane: p.graph_diff_pane,
                     markdown_path: p.markdown_path,
@@ -1025,10 +1024,8 @@ mod tests {
         let json = serde_json::to_string(&capture(&ws, &meta)).unwrap();
         let (_, rmeta) = restore(serde_json::from_str(&json).unwrap()).unwrap();
         assert!(rmeta[&shop].shop);
-        assert!(rmeta[&shop].shop_idle, "it comes back idle: nothing fetched with no keypress");
         assert!(!rmeta.get(&shell).is_some_and(|m| m.shop));
         assert_eq!(json.matches("\"shop\"").count(), 1);
-        assert!(!json.contains("shop_idle"), "idle is never saved");
     }
 
     #[test]

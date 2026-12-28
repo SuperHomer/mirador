@@ -12,7 +12,6 @@ import {
   shopBrowse,
   shopTeamDetail,
   shopTeamInstall,
-  wakeShop,
 } from "../bindings";
 import { BlockView } from "../notes/NoteBlocks";
 import { TeamWeightBlock } from "../agents/TeamPage";
@@ -21,9 +20,6 @@ import { FlowDiagram } from "./FlowDiagram";
 type Props = {
   paneId: string;
   focused: boolean;
-  /** Restored at launch: nothing is fetched until the person asks, since
-   *  a fetch can open an ssh connection or a credential prompt. */
-  idle: boolean;
 };
 
 /** The team picked in the grid: its shop's name and its own. */
@@ -41,7 +37,7 @@ const NoImage = ({ alt }: { alt: string; url: string }) => <span>{alt}</span>;
  * plan with an Install that asks once more. Everything decided is
  * decided in Rust; this lays it out.
  */
-export function ShopPane({ paneId, focused, idle }: Props) {
+export function ShopPane({ paneId, focused }: Props) {
   const [shops, setShops] = useState<BrowsedShop[] | null>(null);
   const [listError, setListError] = useState<string | null>(null);
   const [picked, setPicked] = useState<Picked | null>(null);
@@ -68,8 +64,8 @@ export function ShopPane({ paneId, focused, idle }: Props) {
     }
   }, []);
   useEffect(() => {
-    if (!idle) void read();
-  }, [read, idle]);
+    void read();
+  }, [read]);
 
   const asked = useRef(0);
   const pick = (p: Picked) => {
@@ -106,7 +102,7 @@ export function ShopPane({ paneId, focused, idle }: Props) {
         <button
           className="graph-refresh"
           title="Fetch every shop again"
-          onClick={() => void (idle ? wakeShop(paneId) : read())}
+          onClick={() => void read()}
         >
           ⟳
         </button>
@@ -174,16 +170,8 @@ export function ShopPane({ paneId, focused, idle }: Props) {
                   )
                 ),
               )}
-              {idle ? (
-                <div className="shop-idle">
-                  <button className="primary" onClick={() => void wakeShop(paneId)}>
-                    Fetch the shops
-                  </button>
-                </div>
-              ) : shops === null ? (
+              {shops === null ? (
                 !listError && <p className="editor-empty">Fetching the shops…</p>
-              ) : shops.length === 0 ? (
-                <p className="shop-note">No teams yet</p>
               ) : (
                 <div className="shop-cards">
                   {shops.flatMap((shop) =>

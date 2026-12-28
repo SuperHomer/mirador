@@ -7062,7 +7062,6 @@ button.tb-line-row:hover {
 
 /* The inspector's buttons, scoped here: a global button.primary would
    restyle every other pane's. */
-.shop-idle button,
 .shop-top > button,
 .shop-back button,
 .shop-add-buttons button,
@@ -7077,7 +7076,6 @@ button.tb-line-row:hover {
   cursor: pointer;
 }
 
-.shop-idle button.primary,
 .shop-add-buttons button.primary,
 .shop-confirm button.primary,
 .shop-install > button.primary {
@@ -7085,7 +7083,6 @@ button.tb-line-row:hover {
   color: var(--bg);
 }
 
-.shop-idle button:disabled,
 .shop-add-buttons button:disabled,
 .shop-confirm button:disabled,
 .shop-install > button:disabled {

@@ -1229,9 +1229,11 @@ fn there_is_one_computers_pane() {
 
 /// The shop pane: `shop open --tab` opens it in a tab of its own, asked
 /// again it is the same pane, the page draws it without going down, and
-/// it comes back after a relaunch idle.
+/// it comes back after a relaunch and reads its shops with nothing sent.
 /// Nothing is fetched: git in the sandbox takes no protocol but `file`,
-/// so the pane's browse of the official shop fails at once, offline.
+/// so the pane's browse of the official shop fails at once, offline. A
+/// browse makes the shops cache before it runs git, so the cache
+/// appearing is the pane having read.
 #[test]
 fn there_is_one_shop_pane() {
     e2e!();
@@ -1248,7 +1250,15 @@ fn there_is_one_shop_pane() {
             .map(|l| l.iter().filter_map(|c| c["paneId"].as_str().map(String::from)).collect())
             .unwrap_or_default()
     };
+    // The shops cache, once a browse has made it.
+    let cache = |sb: &Sandbox| {
+        ["Library/Application Support/Mirador", ".local/share/mirador"]
+            .iter()
+            .map(|d| sb.home.join(d).join("shops"))
+            .find(|p| p.is_dir())
+    };
     assert_eq!(listed(&sb), std::slice::from_ref(&shop));
+    let read = sb.wait_for("the opened shop pane to read its shops", LONG, || cache(&sb));
     let snap = sb.snapshot();
     let active = snap["tabs"].as_array().unwrap().iter().find(|t| t["id"] == snap["activeTab"]).unwrap().clone();
     assert_eq!(active["focusedPane"], shop.as_str(), "in a tab of its own");
@@ -1262,13 +1272,14 @@ fn there_is_one_shop_pane() {
     assert_eq!(code, 0, "{err}");
     assert_eq!(out.trim(), shop, "the open shop pane again");
     assert_eq!(listed(&sb), std::slice::from_ref(&shop));
-    assert_eq!(sb.snapshot()["shopPanes"][0]["idle"], false, "one the person opened fetches");
 
-    // Back after a relaunch, idle: it fetches nothing until asked.
+    // Back after a relaunch, and reading its shops as one just opened:
+    // its fetch cannot prompt, so nothing waits for a click.
     sb.quit();
+    std::fs::remove_dir_all(&read).unwrap();
     sb.launch();
     assert_eq!(listed(&sb), [shop]);
-    assert_eq!(sb.snapshot()["shopPanes"][0]["idle"], true);
+    sb.wait_for("the restored shop pane to read its shops", LONG, || cache(&sb));
 }
 
 /// `mira usage` reads the accounts from the sandbox's own home, the

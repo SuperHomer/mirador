@@ -1339,8 +1339,6 @@ export interface ComputersPaneInfo {
 /** The shop pane: at most one, showing the shops and their teams. */
 export interface ShopPaneInfo {
   paneId: string;
-  /** Restored at launch: it fetches nothing until the person asks. */
-  idle: boolean;
 }
 
 /** The settings pane: at most one, showing mirador.json's settings. */
@@ -1880,8 +1878,6 @@ export interface ShopMemberDetail {
 }
 /** Shows the shop pane, or opens one beside `paneId` or in a tab. */
 export const openShop = (paneId: string | null, tab: boolean) => invoke<string>("open_shop", { paneId, tab });
-/** A restored shop pane asked to fetch: it does from now on. */
-export const wakeShop = (paneId: string) => invoke<void>("wake_shop", { paneId });
 /** Every shop's teams, each fetched now; a shop that cannot be read says why. */
 export const shopBrowse = () => invoke<BrowsedShop[]>("shop_browse");
 /** Adds the shop at `url`, as `mira shop add` does: its name. */
