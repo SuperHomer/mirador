@@ -11,6 +11,8 @@ const SUBAGENT = 14;
 const LOOP = 22; // how far a self-edge reaches right of its lifeline
 // Text is clipped by count, not measured: about this many pixels a character.
 const CHAR = 6.5;
+// A self-edge's label, beside its loop.
+const LOOP_LABEL = COLUMN / 2 + 20;
 
 /** `text` cut to `width` pixels of characters, with an ellipsis. */
 function fit(text: string, width: number): string {
@@ -28,7 +30,11 @@ export function FlowDiagram({ layout }: { layout: FlowLayout }) {
   const arrow = `flow-arrow-${useId().replace(/:/g, "")}`;
   const subagents = Math.max(0, ...layout.columns.map((c) => c.subagents.length));
   const top = HEADER + subagents * SUBAGENT + 10;
-  const width = GUTTER + layout.columns.length * COLUMN;
+  // A loop on the last lifeline reaches past its column: room for it and
+  // its label.
+  const last = layout.columns.length - 1;
+  const overhang = layout.rows.some((r) => r.from === r.to && r.from === last) ? LOOP + 4 + LOOP_LABEL - COLUMN / 2 : 0;
+  const width = GUTTER + layout.columns.length * COLUMN + Math.max(0, overhang);
   const height = top + layout.rows.length * ROW + 10;
   const x = (column: number) => GUTTER + column * COLUMN + COLUMN / 2;
   const y = (row: number) => top + row * ROW + ROW / 2;
@@ -45,14 +51,17 @@ export function FlowDiagram({ layout }: { layout: FlowLayout }) {
           const y0 = top + p.first * ROW;
           const h = (p.last - p.first + 1) * ROW;
           const repeats = p.loop ? `repeats ${p.loop}` : null;
+          // One row has room for one line: the loop goes beside the name.
+          const oneLine = p.first === p.last;
+          const head = oneLine && repeats ? `${p.name} ↻ ${repeats}` : p.name;
           return (
             <g key={`${p.name} ${p.first}`}>
               <rect x={0} y={y0} width={width} height={h} className={`flow-band${i % 2 ? " odd" : ""}`} />
-              <text x={8} y={y0 + 15} className="flow-phase">
-                <title>{p.name}</title>
-                {fit(p.name, GUTTER - 12)}
+              <text x={8} y={y0 + (oneLine ? ROW / 2 + 4 : 15)} className="flow-phase">
+                <title>{head}</title>
+                {fit(head, GUTTER - 12)}
               </text>
-              {repeats && (
+              {repeats && !oneLine && (
                 <text x={8} y={y0 + 29} className="flow-loop">
                   <title>{repeats}</title>
                   {fit(`↻ ${repeats}`, GUTTER - 12)}
@@ -78,7 +87,7 @@ export function FlowDiagram({ layout }: { layout: FlowLayout }) {
                 </text>
               )}
               {c.subagents.map((s, i) => (
-                <text key={s} x={cx} y={HEADER + 8 + i * SUBAGENT} textAnchor="middle" className="flow-subagent">
+                <text key={`${i} ${s}`} x={cx} y={HEADER + 8 + i * SUBAGENT} textAnchor="middle" className="flow-subagent">
                   <title>{`spawns ${s}`}</title>
                   {fit(`+ ${s}`, COLUMN - 10)}
                 </text>
@@ -100,7 +109,7 @@ export function FlowDiagram({ layout }: { layout: FlowLayout }) {
                 />
                 <text x={x1 + LOOP + 4} y={ry + 4} className="flow-label">
                   <title>{r.label}</title>
-                  {fit(r.label, COLUMN / 2 + 20)}
+                  {fit(r.label, LOOP_LABEL)}
                 </text>
               </g>
             );

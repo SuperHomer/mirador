@@ -229,6 +229,15 @@ export default function TeamsShowcase() {
           <span className="mono" style={{ color: "var(--text)" }}>mira team install</span>{" "}
           shows the same plan as import before it installs one.
         </p>
+        <p style={{ color: "var(--subtext)", fontSize: 15, lineHeight: 1.65, marginTop: 12 }}>
+          The Shop pane —{" "}
+          <span className="mono" style={{ color: "var(--text)" }}>mira shop open</span>, or
+          Browse shared teams… in the palette — lists every shop’s teams. Pick one and read
+          it before it runs anything: what each member may do, the commands it may run
+          without asking first; each role’s full prompt; what it costs; how it works, drawn
+          as who hands what to whom, phase by phase; its README. Then Install, which asks
+          once more and installs exactly the commit you read.
+        </p>
         <div
           style={{
             display: "flex",

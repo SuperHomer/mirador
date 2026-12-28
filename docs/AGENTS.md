@@ -1036,9 +1036,14 @@ cannot be read showing why, and adds a shop by its URL as `shop add`
 does. A team picked shows what `team show` prints, laid out: where it
 comes from, what each member may do (and, where a role keeps no list of
 MCP servers, plugins or skills, that it has all of yours), its members
-with each role's file a click away, the cost, the flow, the README and
-the plan. Install asks once more, then installs as `team install --yes`
-does; a conflict refuses it, as there, and says to use `--rename`. Over
+with each role's file a click away, the cost, the flow drawn as a
+sequence diagram (a lifeline per actor and member, an arrow per edge,
+a band per phase with its loop), the README and the plan. Install asks
+once more, then installs as `team install --yes` does, of the commit
+read: a shop that moved on since is refused, to be read again. A
+conflict refuses it, as there, and says to use `--rename`. A shop pane
+restored at launch fetches nothing until you click *Fetch the shops*:
+a fetch can open an ssh connection or a credential prompt. Over
 the socket: `{"cmd":"shop_open","target":"tab"}` answers its `paneId`.
 In the palette: *Agents: Browse Shared Teams…*, and the last entry of
 *Start Team*.
