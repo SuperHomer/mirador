@@ -709,10 +709,12 @@ team's), or refused (a link on the way, never written through). Then
 `--skills add` writes the team's files, replacing those that differ
 and deleting nothing, and `--skills skip` starts without them. The
 answer is remembered for the project and the team, and holds while the
-team's skills stay the same. A remembered add never replaces a skill
-that differs, which may be your own edits: that start asks again. A
-skill the team carries and no role names is never set up, and neither
-is a plugin's. A start on a remote sets up none. In the app, the
+team's skills stay the same. A remembered add is not taken while a
+skill differs, which may be your own edits, or is refused: that start
+asks again. An add is refused when a skill is refused or the team's own
+copy of its skills cannot be read; a skip still starts. A skill the
+team carries and no role names is never set up, and neither is a
+plugin's. A start on a remote sets up none. In the app, the
 palette asks the same after Path: Add the skills, Start without them,
 or Cancel. Over the socket, `"skills": "add"` or `"skip"` on
 `team_start`.
@@ -1027,8 +1029,8 @@ file's does; the files' executable bits are not carried. A plugin's
 skill is only required, as `plugin:skill` in `requiredSkills`: the user
 must have that plugin, and Mirador never copies or sets one up. A
 start sets the installed skills up in the project, asking first (see
-`team start`). With
-`--yes`, once installed, a pin is written beside the team file,
+`team start`). With `--yes`, once installed, a pin is written beside
+the team file,
 `<teams dir>/<team>.shop.json` (the installed name, after `--rename`):
 `{"url", "commit", "path", "version"}`, what a later update compares
 with. Over the socket:
@@ -1054,12 +1056,14 @@ exits 1; or one line, ``ok: shop `acme-teams`, 2 teams``. It checks that
 team folder with its `README.md`, bundle, `team.json` and `flow.json`;
 that the bundle is the folder's team and passes what `team import`
 checks, without writing anything; that `team.json` parses and
-`flow.json` holds together against the team's members; that each skill
-a role names is in `skills/<skill>/SKILL.md` or the team's
-`requiredSkills`, and each skill shipped is named and holds only files
-and folders with plain names, no link and no file over 1 MB; and that no file of
-the team carries a path of one computer (`/Users/…`, `/home/…`,
-`C:\Users\…`, inside an `.app`). And that `index.json` is what the team
+`flow.json` holds together against the team's members, and its
+`requiredSkills` names skills or a plugin's `plugin:skill`; that each
+skill a role names is in `skills/<skill>/SKILL.md` or the team's
+`requiredSkills`, and each skill shipped is named, has a plain name (a
+plugin's skill is never shipped), and holds only files and folders with
+plain names, no link and no file over 1 MB; and that no file of the
+team, its skills' included, carries a path of one computer (`/Users/…`,
+`/home/…`, `C:\Users\…`, inside an `.app`). And that `index.json` is what the team
 folders give, to the byte: `--write` writes it when it is the only
 problem, and leaves it as it is when anything else is wrong.
 
@@ -1118,8 +1122,9 @@ it out by hand. When any skill came from somewhere other than the
 installed team's own copy (this project's or an account's), publish
 stops after the commit, as `--no-push` does, and says to read
 `teams/<team>/skills/` in the clone before you push it: those are your
-own files, never read for a shop before. The team is checked as `shop check` checks it
-before anything is written, and the index is written after.
+own files, never read for a shop before. The team is checked as `shop
+check` checks it before anything is written, and the index is written
+after.
 
 The clone must be a git work tree with nothing uncommitted. Publish
 commits the team and the index on a new branch,
