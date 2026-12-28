@@ -6960,7 +6960,13 @@ button.tb-line-row:hover {
   padding: 6px 8px;
 }
 
+/* As the editor list's own new-role input, beside it. */
 .shop-add input {
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--surface);
+  border-radius: 3px;
+  padding: 2px 4px;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12px;
 }
@@ -6971,6 +6977,37 @@ button.tb-line-row:hover {
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+}
+
+/* The inspector's buttons, scoped here: a global button.primary would
+   restyle every other pane's. */
+.shop-idle button,
+.shop-add-buttons button,
+.shop-confirm button,
+.shop-install > button {
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid transparent;
+  border-radius: 4px;
+  font-size: 12px;
+  padding: 2px 10px;
+  cursor: pointer;
+}
+
+.shop-idle button.primary,
+.shop-add-buttons button.primary,
+.shop-confirm button.primary,
+.shop-install > button.primary {
+  background: var(--accent);
+  color: var(--bg);
+}
+
+.shop-idle button:disabled,
+.shop-add-buttons button:disabled,
+.shop-confirm button:disabled,
+.shop-install > button:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 .shop-risks {
