@@ -670,10 +670,11 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
             let pane = crate::handoff::find(&state, &name, pane_id)?;
             Ok(json!({ "paneId": pane }))
         }
-        Request::TeamStart { team, task, pane_id, title, host, dir, on, cwd } => {
+        Request::TeamStart { team, task, pane_id, title, host, dir, on, cwd, skills } => {
             let remote = remote_of(host, dir, on)?;
             let from = sender(&state, pane_id.as_deref());
-            let tab = crate::teams::start_team_from(app.clone(), app.state(), team, task, pane_id, title, from, remote, cwd)?;
+            let tab =
+                crate::teams::start_team_from(app.clone(), app.state(), team, task, pane_id, title, from, remote, cwd, skills)?;
             Ok(json!({ "tabId": tab }))
         }
         Request::StartPlaces { pane_id, role, harness, team } => {

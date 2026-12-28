@@ -56,7 +56,7 @@ pub(crate) fn mira_for_prompt() -> String {
 /// person chose in the palette's Where step (`commands::start_place`
 /// resolves it; a host is never taken from the page): on a remote, every
 /// member runs there; in a folder here, it is the team that folder sees,
-/// every member working there.
+/// every member working there. `skills` answers [`team_skills_question`].
 #[tauri::command(async)]
 pub fn start_team(
     app: AppHandle,
@@ -65,12 +65,42 @@ pub fn start_team(
     task: Option<String>,
     pane_id: Option<String>,
     place: Option<cmux_protocol::StartPlace>,
+    skills: Option<cmux_protocol::SkillsAnswer>,
 ) -> Result<String, String> {
     let (remote, folder) = match crate::commands::start_place(&state, pane_id.as_deref(), place)? {
         cmux_core::teams::Place::Local(folder) => (None, folder),
         cmux_core::teams::Place::Remote(host, dir) => (Some((host, dir)), None),
     };
-    start_team_from(app, state, team, task, pane_id, None, "you".into(), remote, folder)
+    start_team_from(app, state, team, task, pane_id, None, "you".into(), remote, folder, skills)
+}
+
+/// What starting `team` at `place` from `pane_id` asks about the skills
+/// it brings (`team_skills::question`), for the palette to ask before it
+/// starts: none when nothing needs asking. Only here: a remote start
+/// sets up no skills, its roles may not limit them there.
+#[tauri::command(async)]
+pub fn team_skills_question(
+    state: State<'_, AppState>,
+    team: String,
+    pane_id: Option<String>,
+    place: Option<cmux_protocol::StartPlace>,
+) -> Result<Option<cmux_protocol::TeamSkillsQuestion>, String> {
+    let folder = match crate::commands::start_place(&state, pane_id.as_deref(), place)? {
+        cmux_core::teams::Place::Local(folder) => folder,
+        cmux_core::teams::Place::Remote(..) => return Ok(None),
+    };
+    let Some(cwd) = start_cwd(&state, pane_id.as_deref(), folder)? else { return Ok(None) };
+    let catalog = cmux_core::roles::catalog(Some(std::path::Path::new(&cwd)));
+    Ok(cmux_core::team_skills::question(&catalog, &team, std::path::Path::new(&cwd)))
+}
+
+/// Where a team starts on this computer: `folder`, checked, else
+/// `pane_id`'s directory.
+fn start_cwd(state: &AppState, pane_id: Option<&str>, folder: Option<String>) -> Result<Option<String>, String> {
+    match folder {
+        Some(folder) => cmux_core::teams::start_folder(&folder).map(Some),
+        None => Ok(cwd_of(state, pane_id)),
+    }
 }
 
 /// [`start_team`], its task logged as given by `from`: a person, from the
@@ -82,7 +112,10 @@ pub fn start_team(
 /// the tab opens; each starts there once its pane is in it. Each is told
 /// its teammates call `mira` by its path there. `folder` starts it in
 /// that folder on this computer instead of `pane_id`'s directory: the
-/// team is the one it sees, and every member works there.
+/// team is the one it sees, and every member works there. `skills`
+/// answers whether to set up the skills the team brings in the project
+/// (`team_skills::decide`): without an answer when one is needed, the
+/// start is refused with the question, before any pane opens.
 #[allow(clippy::too_many_arguments)]
 pub fn start_team_from(
     app: AppHandle,
@@ -94,12 +127,12 @@ pub fn start_team_from(
     from: String,
     remote: Option<(String, String)>,
     folder: Option<String>,
+    skills: Option<cmux_protocol::SkillsAnswer>,
 ) -> Result<String, String> {
-    let cwd = match folder {
-        Some(_) if remote.is_some() => return Err("a team on a remote works in its directory there, not in --cwd".into()),
-        Some(folder) => Some(cmux_core::teams::start_folder(&folder)?),
-        None => cwd_of(&state, pane_id.as_deref()),
-    };
+    if folder.is_some() && remote.is_some() {
+        return Err("a team on a remote works in its directory there, not in --cwd".into());
+    }
+    let cwd = start_cwd(&state, pane_id.as_deref(), folder)?;
     let catalog = cmux_core::roles::catalog(cwd.as_deref().map(std::path::Path::new));
     let def = catalog
         .teams
@@ -108,6 +141,11 @@ pub fn start_team_from(
         .ok_or_else(|| format!("no team `{team}` (`mira team list --defined` lists them)"))?;
     if let Some(problem) = &def.problem {
         return Err(format!("team `{team}`: {problem}"));
+    }
+    // Before the launches: a role's list of skills is checked against what
+    // Claude Code sees, which must include the skills set up here.
+    if let (None, Some(cwd)) = (&remote, &cwd) {
+        cmux_core::team_skills::decide(&catalog, &team, std::path::Path::new(cwd), skills)?;
     }
     let seats = cmux_core::teams::seats(def);
     if remote.is_some() {

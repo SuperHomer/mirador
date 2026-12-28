@@ -97,6 +97,7 @@ pub const APP_COMMANDS: &[&str] = &[
     "remove_computer",
     "test_computer",
     "start_team",
+    "team_skills_question",
     "list_teams",
     "team_cost",
     "team_add",

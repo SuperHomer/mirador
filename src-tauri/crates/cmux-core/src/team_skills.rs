@@ -15,7 +15,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use cmux_protocol::{RoleCatalog, RoleSource};
+use cmux_protocol::{RoleCatalog, RoleSource, SkillAsked, SkillAskedState, SkillFileAsked, TeamSkillsQuestion};
 use serde::{Deserialize, Serialize};
 
 use crate::roles::is_name;
@@ -65,12 +65,7 @@ pub struct SkillDifference {
     pub diff: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Answer {
-    Add,
-    Skip,
-}
+pub use cmux_protocol::SkillsAnswer as Answer;
 
 /// What a team start asks about, and the answer given before, if it
 /// still holds.
@@ -96,6 +91,151 @@ fn skills_for_start_in(catalog: &RoleCatalog, team: &str, cwd: &Path, answers: &
         .find(|a| a.project == plan.project && a.team == plan.team && a.fingerprint == plan.fingerprint)
         .map(|a| a.answer);
     Ok(SkillsForStart { plan, remembered })
+}
+
+/// What a start of `team` in `cwd` must ask about its skills before it
+/// starts: none when every skill it sets up is there already, or when a
+/// remembered answer holds. A remembered add never counts while a skill
+/// differs from the team's: that may be the person's own edits, which an
+/// add would replace.
+pub fn question(catalog: &RoleCatalog, team: &str, cwd: &Path) -> Option<TeamSkillsQuestion> {
+    question_in(catalog, team, cwd, &answers_path())
+}
+
+fn question_in(catalog: &RoleCatalog, team: &str, cwd: &Path, answers: &Path) -> Option<TeamSkillsQuestion> {
+    match needed(catalog, team, cwd, answers) {
+        Need::Ask(question) => Some(question),
+        Need::Nothing | Need::Answered(_) => None,
+    }
+}
+
+/// Sets up the skills a start of `team` in `cwd` needs, by `given`, else
+/// a remembered answer as [`question`] takes one; the answer given is
+/// remembered. Refused, with the question as text, when it needs an
+/// answer and has none; and refused when adding them meets a link or a
+/// team copy that cannot be read. Run before the start opens a pane.
+pub fn decide(catalog: &RoleCatalog, team: &str, cwd: &Path, given: Option<Answer>) -> Result<(), String> {
+    decide_in(catalog, team, cwd, given, &answers_path())
+}
+
+fn decide_in(catalog: &RoleCatalog, team: &str, cwd: &Path, given: Option<Answer>, answers: &Path) -> Result<(), String> {
+    let answer = match (needed(catalog, team, cwd, answers), given) {
+        (Need::Nothing, _) => return Ok(()),
+        (_, Some(given)) => given,
+        (Need::Answered(remembered), None) => remembered,
+        (Need::Ask(question), None) => return Err(question_text(&question)),
+    };
+    let (plan, _) = match (plan_of(catalog, team, cwd), answer) {
+        (Ok(plan), _) => plan,
+        (Err(_), Answer::Skip) => return Ok(()),
+        (Err(e), Answer::Add) => return Err(format!("team `{team}`'s skills cannot be added: {e}")),
+    };
+    if answer == Answer::Add {
+        let refused: Vec<String> = plan
+            .skills
+            .iter()
+            .filter_map(|s| match &s.state {
+                SkillState::Refused(why) => Some(format!("skill `{}`: {why}", s.name)),
+                _ => None,
+            })
+            .collect();
+        if !refused.is_empty() {
+            return Err(format!("team `{team}`'s skills cannot be added: {}", refused.join("; ")));
+        }
+        let chosen: Vec<String> = plan.skills.iter().filter(|s| s.state != SkillState::Same).map(|s| s.name.clone()).collect();
+        apply(catalog, team, cwd, &chosen)?;
+    }
+    remember_in(&plan, answer, answers)
+}
+
+enum Need {
+    /// Every skill is there, or there are none.
+    Nothing,
+    /// A remembered answer holds.
+    Answered(Answer),
+    Ask(TeamSkillsQuestion),
+}
+
+fn needed(catalog: &RoleCatalog, team: &str, cwd: &Path, answers: &Path) -> Need {
+    let start = match skills_for_start_in(catalog, team, cwd, answers) {
+        Ok(start) => start,
+        Err(e) => {
+            let project = cwd.to_str().and_then(crate::git::find_repo_root).unwrap_or_else(|| cwd.to_path_buf());
+            return Need::Ask(TeamSkillsQuestion {
+                team: team.into(),
+                project: project.to_string_lossy().into_owned(),
+                skills: Vec::new(),
+                problem: Some(e),
+            });
+        }
+    };
+    let asked: Vec<SkillAsked> = start
+        .plan
+        .skills
+        .iter()
+        .filter_map(|s| {
+            let asked = |state, files, problem| SkillAsked { name: s.name.clone(), state, files, problem };
+            match &s.state {
+                SkillState::Same => None,
+                SkillState::Missing => Some(asked(SkillAskedState::Missing, Vec::new(), None)),
+                SkillState::Refused(why) => Some(asked(SkillAskedState::Refused, Vec::new(), Some(why.clone()))),
+                SkillState::Differs(files) => Some(asked(
+                    SkillAskedState::Differs,
+                    files.iter().map(|f| SkillFileAsked { file: f.file.clone(), missing: f.missing, diff: f.diff.clone() }).collect(),
+                    None,
+                )),
+            }
+        })
+        .collect();
+    if asked.is_empty() {
+        return Need::Nothing;
+    }
+    let differs = asked.iter().any(|s| s.state == SkillAskedState::Differs);
+    let question = TeamSkillsQuestion {
+        team: team.into(),
+        project: start.plan.project.to_string_lossy().into_owned(),
+        skills: asked,
+        problem: None,
+    };
+    match start.remembered {
+        Some(Answer::Add) if differs => Need::Ask(question),
+        Some(remembered) => Need::Answered(remembered),
+        None => Need::Ask(question),
+    }
+}
+
+/// The question as a start's refusal says it: each skill and what the
+/// project has of it, the diffs, and how to answer.
+pub fn question_text(q: &TeamSkillsQuestion) -> String {
+    let mut out = vec![format!("team `{}` brings skills for {}/.claude/skills:", q.team, q.project)];
+    if let Some(problem) = &q.problem {
+        out.push(format!("  its skills cannot be read: {problem}"));
+    }
+    for s in &q.skills {
+        match s.state {
+            SkillAskedState::Missing => out.push(format!("  {}: new", s.name)),
+            SkillAskedState::Refused => out.push(format!("  {}: refused, {}", s.name, s.problem.as_deref().unwrap_or_default())),
+            SkillAskedState::Differs => {
+                out.push(format!("  {}: differs, {} file(s)", s.name, s.files.len()));
+                for f in &s.files {
+                    match (&f.diff, f.missing) {
+                        (_, true) => out.push(format!("    {}: not in the project", f.file)),
+                        (Some(diff), false) => {
+                            out.push(format!("    {}:", f.file));
+                            out.extend(diff.lines().map(|l| format!("      {l}")));
+                        }
+                        (None, false) => out.push(format!("    {}: differs (not text)", f.file)),
+                    }
+                }
+            }
+        }
+    }
+    out.push(
+        "Start it again with --skills add to set them up in the project (the team's files replace those that differ), \
+         or --skills skip to start without them. The answer is remembered."
+            .into(),
+    );
+    out.join("\n")
 }
 
 /// Writes the team's files of the skills `chosen` into the project's
@@ -476,6 +616,70 @@ mod tests {
         assert!(!planted.exists(), "written behind the planted link");
         assert!(!s.skill().join("SKILL.md").exists());
         assert!(std::fs::symlink_metadata(s.skill().join(format!(".SKILL.md.{}.tmp", std::process::id()))).is_ok(), "left as it is");
+    }
+
+    /// A start asks until answered, adds or skips by the answer, and
+    /// takes a remembered one, but never an add over the person's edits.
+    #[test]
+    fn a_start_asks_then_goes_by_the_answer() {
+        let s = setup("decide");
+        let answers = s.root.join("answers.json");
+        let decide = |given| decide_in(&s.catalog(), "squad", &s.project, given, &answers);
+        let asked = || question_in(&s.catalog(), "squad", &s.project, &answers);
+
+        let err = decide(None).unwrap_err();
+        assert!(err.contains("  pdf: new") && err.contains("--skills add") && err.contains("--skills skip"), "{err}");
+        assert!(!s.project.join(".claude").exists(), "asking writes nothing");
+        let q = asked().unwrap();
+        assert_eq!((q.skills.len(), q.skills[0].state, q.project.as_str()), (1, SkillAskedState::Missing, &*s.project.to_string_lossy()));
+
+        decide(Some(Answer::Skip)).unwrap();
+        assert!(!s.project.join(".claude").exists());
+        assert_eq!(asked(), None, "skip is remembered");
+        decide(None).unwrap();
+
+        decide(Some(Answer::Add)).unwrap();
+        assert!(s.skill().join("scripts/fill.sh").exists());
+        assert_eq!(asked(), None);
+
+        // The person edits the skill: a remembered add does not replace it.
+        std::fs::write(s.skill().join("SKILL.md"), "# pdf\nMine.\n").unwrap();
+        let q = asked().unwrap();
+        assert_eq!(q.skills[0].state, SkillAskedState::Differs);
+        assert!(q.skills[0].files[0].diff.as_deref().unwrap().contains("+Read PDFs."));
+        let err = decide(None).unwrap_err();
+        assert!(err.contains("pdf: differs, 1 file(s)") && err.contains("      -Mine."), "{err}");
+        assert_eq!(std::fs::read_to_string(s.skill().join("SKILL.md")).unwrap(), "# pdf\nMine.\n");
+        // A remembered skip holds over it.
+        decide(Some(Answer::Skip)).unwrap();
+        assert_eq!(asked(), None);
+        decide(Some(Answer::Add)).unwrap();
+        assert_eq!(std::fs::read_to_string(s.skill().join("SKILL.md")).unwrap(), "# pdf\nRead PDFs.\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_refuses_an_add_and_not_a_skip() {
+        let s = setup("decide-link");
+        let answers = s.root.join("answers.json");
+        let elsewhere = s.root.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, s.project.join(".claude")).unwrap();
+        let decide = |given| decide_in(&s.catalog(), "squad", &s.project, given, &answers);
+        assert!(decide(None).unwrap_err().contains("pdf: refused"));
+        let err = decide(Some(Answer::Add)).unwrap_err();
+        assert!(err.contains("cannot be added: skill `pdf`") && err.contains("a link"), "{err}");
+        decide(Some(Answer::Skip)).unwrap();
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+
+        // The team's own copy unreadable: asked, a skip starts, an add is refused.
+        let s = setup("decide-unreadable");
+        let answers = s.root.join("answers.json");
+        std::os::unix::fs::symlink("/etc/hosts", s.global.join("teams/squad/skills/pdf/hosts")).unwrap();
+        let decide = |given| decide_in(&s.catalog(), "squad", &s.project, given, &answers);
+        assert!(decide(None).unwrap_err().contains("its skills cannot be read"));
+        assert!(decide(Some(Answer::Add)).unwrap_err().contains("cannot be added"));
+        decide(Some(Answer::Skip)).unwrap();
     }
 
     #[test]

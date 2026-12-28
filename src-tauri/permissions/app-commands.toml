@@ -92,6 +92,7 @@ permissions = [
   "allow-remove-computer",
   "allow-test-computer",
   "allow-start-team",
+  "allow-team-skills-question",
   "allow-list-teams",
   "allow-team-cost",
   "allow-team-add",

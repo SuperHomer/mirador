@@ -458,6 +458,12 @@ enum TeamAction {
         /// the team is the one it sees, and every member works there.
         #[arg(long, conflicts_with_all = ["host", "dir", "on"])]
         cwd: Option<String>,
+        /// When the team brings skills its roles use: `add` sets them up
+        /// in the project's .claude/skills/ (replacing files of theirs
+        /// that differ), `skip` starts without them. Asked, with what each
+        /// would change, when needed and not given; remembered.
+        #[arg(long, value_parser = ["add", "skip"])]
+        skills: Option<String>,
         #[arg(trailing_var_arg = true)]
         task: Vec<String>,
     },
@@ -1493,8 +1499,12 @@ fn run(cli: Cli) -> Result<(), String> {
             }
         },
         Command::Team { action } => match action {
-            TeamAction::Start { team, title, host, dir, on, cwd, task } => Request::TeamStart {
+            TeamAction::Start { team, title, host, dir, on, cwd, skills, task } => Request::TeamStart {
                 team,
+                skills: skills.map(|s| match s.as_str() {
+                    "add" => cmux_protocol::SkillsAnswer::Add,
+                    _ => cmux_protocol::SkillsAnswer::Skip,
+                }),
                 host,
                 dir,
                 on,
@@ -4876,6 +4886,11 @@ mod tests {
             panic!()
         };
         assert_eq!((cwd.as_deref(), task), (Some("../other"), vec!["go".to_string()]));
+        let Command::Team { action: TeamAction::Start { skills, task, .. } } = parse(&["team", "start", "squad", "--skills", "add", "go"]) else {
+            panic!()
+        };
+        assert_eq!((skills.as_deref(), task), (Some("add"), vec!["go".to_string()]));
+        assert!(Cli::try_parse_from(["mira", "team", "start", "squad", "--skills", "yes"]).is_err());
         for with in [&["--host", "box", "--dir", "/srv"][..], &["--on", "box"]] {
             let team = [&["mira", "team", "start", "squad", "--cwd", "../other"][..], with, &["go"]].concat();
             assert!(Cli::try_parse_from(team).is_err(), "{with:?}");

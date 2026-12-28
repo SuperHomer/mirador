@@ -831,6 +831,10 @@ pub enum Request {
         /// and every member works there. Not with `host`, `dir` or `on`.
         #[serde(default)]
         cwd: Option<String>,
+        /// Whether to set up the skills the team brings in the project,
+        /// when the start asks (`TeamSkillsQuestion`).
+        #[serde(default)]
+        skills: Option<SkillsAnswer>,
     },
     /// Every running team: its tab, and each member's pane and state.
     TeamList,
@@ -2297,6 +2301,60 @@ pub struct PlannedFile {
     pub name: String,
     pub path: String,
     pub state: PlannedState,
+}
+
+/// Whether a team start sets up the skills its team brings in the
+/// project's `.claude/skills/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SkillsAnswer {
+    Add,
+    Skip,
+}
+
+/// What a team start asks before it starts: whether to set up the skills
+/// the team brings in the project, each one it would add or change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamSkillsQuestion {
+    pub team: String,
+    /// The start's repository root, else its folder.
+    pub project: String,
+    pub skills: Vec<SkillAsked>,
+    /// Why the team's own copy of its skills cannot be read: adding them
+    /// is refused, starting without them is not.
+    pub problem: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillAsked {
+    pub name: String,
+    pub state: SkillAskedState,
+    /// For `differs`: each file the project lacks or has otherwise.
+    pub files: Vec<SkillFileAsked>,
+    /// For `refused`: the link or the entry in the way.
+    pub problem: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SkillAskedState {
+    /// Not in the project: it is added.
+    Missing,
+    /// In the project, otherwise: the team's files replace those.
+    Differs,
+    /// A link on the way: never written.
+    Refused,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillFileAsked {
+    pub file: String,
+    pub missing: bool,
+    /// Unified, from the project's to the team's, when both are text.
+    pub diff: Option<String>,
 }
 
 /// One file of a skill an install writes, beside its team's file.
