@@ -985,6 +985,7 @@ mira shop add git@git.example.com:platform/teams.git
 mira shop remove platform-teams
 mira team browse                                 # every shop's teams; or one: mira team browse mirador-teams
 mira team show mirador-teams/omakase-claude      # what it may do, its members, cost, flow, README and plan
+mira shop open [--tab | --split]                 # the shop pane: every shop's teams, one read in full, installed
 mira team install mirador-teams/omakase-claude   # the plan; --yes installs it
 mira team install https://git.example.com/me/teams squad   # from a shop not added
 mira shop new acme-teams                         # a new shop, with its CI; --name --description --license --maintainer
@@ -1027,6 +1028,20 @@ yours), the flow a phase at a time, the README as plain text (an image
 shows only as its alt text), and the plan `team install` would show.
 `--json` prints `detail`, as `{"cmd":"shop_team","from":"mirador-teams","team":"omakase-claude"}`
 answers it, each role's full file in its member's `prompt`.
+
+`shop open` shows the shop pane, or opens one where `editorOpensIn` says
+(or as `--tab` or `--split` say): one pane, as the shops are one list.
+It lists every shop's teams, each fetched as it opens, a shop that
+cannot be read showing why, and adds a shop by its URL as `shop add`
+does. A team picked shows what `team show` prints, laid out: where it
+comes from, what each member may do (and, where a role keeps no list of
+MCP servers, plugins or skills, that it has all of yours), its members
+with each role's file a click away, the cost, the flow, the README and
+the plan. Install asks once more, then installs as `team install --yes`
+does; a conflict refuses it, as there, and says to use `--rename`. Over
+the socket: `{"cmd":"shop_open","target":"tab"}` answers its `paneId`.
+In the palette: *Agents: Browse Shared Teams…*, and the last entry of
+*Start Team*.
 
 `team install` fetches the shop, reads the team's own folder and checks
 that the index says what it does (the folder's files are what is

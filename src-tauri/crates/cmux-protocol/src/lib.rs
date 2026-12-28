@@ -309,6 +309,9 @@ pub struct WorkspaceSnapshot {
     /// Computers panes: at most one, showing the saved computers.
     #[serde(default)]
     pub computers_panes: Vec<ComputersPane>,
+    /// Shop panes: at most one, showing the shops and their teams.
+    #[serde(default)]
+    pub shop_panes: Vec<ShopPane>,
     /// Every pane running a Claude Code agent, for the wall to draw.
     #[serde(default)]
     pub agents: Vec<AgentInfo>,
@@ -1266,6 +1269,14 @@ pub enum Request {
     },
     /// Removes the saved computer `name`.
     ComputerRemove { name: String },
+    /// Shows the shop pane, or opens one: a split of `pane_id`, or a tab
+    /// with `target` "tab"; without a target, where `editorOpensIn` says.
+    ShopOpen {
+        #[serde(default)]
+        pane_id: Option<String>,
+        #[serde(default)]
+        target: Option<String>,
+    },
     /// Shows the computers pane, or opens one: a split of `pane_id`, or a
     /// tab with `target` "tab"; without a target, where `editorOpensIn`
     /// says.
@@ -2365,6 +2376,8 @@ pub struct FlowSubagent {
 pub struct ShopTeamDetail {
     /// The shop's name when it is listed; none for a URL.
     pub shop: Option<String>,
+    /// It is the official shop: reviewed there, never safe for it.
+    pub official: bool,
     pub url: String,
     pub commit: String,
     /// The team as the index lists it, which its folder agrees with; a
@@ -2407,7 +2420,8 @@ pub struct ShopMemberDetail {
     /// Only these, when set; absent is whatever the person has.
     pub mcp: Option<Vec<String>>,
     pub plugins: Option<Vec<String>>,
-    pub skills: Vec<ShopSkillDetail>,
+    /// Only these, when set, as `mcp`.
+    pub skills: Option<Vec<ShopSkillDetail>>,
     /// The role's file, in full.
     pub prompt: String,
 }
@@ -3171,6 +3185,14 @@ pub struct UsagePane {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GpuPane {
+    pub pane_id: String,
+}
+
+/// A pane showing the shops and their teams, to read one before
+/// installing it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShopPane {
     pub pane_id: String,
 }
 

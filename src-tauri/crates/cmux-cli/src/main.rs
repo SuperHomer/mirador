@@ -913,6 +913,17 @@ enum ShopAction {
     Add { url: String },
     /// Remove a saved shop. The official one is always listed.
     Remove { name: String },
+    /// Show the shop pane, or open it: each shop's teams, and for one
+    /// what it may do, its members, cost, flow, README and install. Where
+    /// `editorOpensIn` says, or as --tab or --split say.
+    Open {
+        /// Open in a new tab.
+        #[arg(long, conflicts_with = "split")]
+        tab: bool,
+        /// Open as a split of this pane.
+        #[arg(long)]
+        split: bool,
+    },
     /// Check a shop's working copy by the format, as its CI does: every
     /// problem, one per line, and exit 1; or one line saying it is fine.
     /// Needs no Mirador running.
@@ -1755,6 +1766,14 @@ fn run(cli: Cli) -> Result<(), String> {
             ShopAction::List => Request::ShopList,
             ShopAction::Add { url } => Request::ShopAdd { url },
             ShopAction::Remove { name } => Request::ShopRemove { name },
+            ShopAction::Open { tab, split } => Request::ShopOpen {
+                pane_id: own_pane(),
+                target: if tab {
+                    Some("tab".to_string())
+                } else {
+                    split.then(|| "split".to_string())
+                },
+            },
             ShopAction::Check { dir, write, base } => return shop_check(&dir, write, base.as_deref()),
             ShopAction::New { dir, name, description, license, maintainer } => {
                 let new = cmux_core::shop::NewShop {
@@ -4739,6 +4758,11 @@ mod tests {
         };
         assert_eq!((tab, split), (true, false));
         assert!(Cli::try_parse_from(["mira", "computer", "open", "--tab", "--split"]).is_err());
+        let Command::Shop { action: ShopAction::Open { tab, split } } = parse(&["shop", "open", "--tab"]) else {
+            panic!()
+        };
+        assert_eq!((tab, split), (true, false));
+        assert!(Cli::try_parse_from(["mira", "shop", "open", "--tab", "--split"]).is_err());
 
         let Command::Computer { action: ComputerAction::Test { name, host, dir } } = parse(&["computer", "test", "gpu"]) else {
             panic!()

@@ -336,6 +336,94 @@ pub fn team_install(
     }))
 }
 
+/// The teams of the shop `shop`, or of every shop, each fetched now. One
+/// shop asked for that cannot be read is the error; of every shop, each
+/// that cannot is listed with its error, and the rest still are.
+pub fn browse(shop: Option<String>) -> Result<Vec<cmux_protocol::BrowsedShop>, String> {
+    let shops = cmux_core::config::shops_in(&crate::settings::saved_config()?);
+    Ok(match shop {
+        Some(name) => {
+            let Some(shop) = shops.iter().find(|s| s.name == name.trim()) else {
+                let names: Vec<&str> = shops.iter().map(|s| s.name.as_str()).collect();
+                return Err(format!("there is no shop `{}`: the shops are {}", name.trim(), names.join(", ")));
+            };
+            vec![cmux_core::shop::browse(shop)?]
+        }
+        None => shops
+            .iter()
+            .map(|shop| {
+                cmux_core::shop::browse(shop).unwrap_or_else(|error| cmux_protocol::BrowsedShop {
+                    name: shop.name.clone(),
+                    url: shop.url.clone(),
+                    commit: None,
+                    teams: Vec::new(),
+                    error: Some(error),
+                })
+            })
+            .collect(),
+    })
+}
+
+/// Shows the shop pane if one is open, in whatever tab: the shops are
+/// one list, so a second pane would only show them twice. Otherwise
+/// opens one, a split of `pane_id` (the focused pane when absent) or a
+/// tab of its own.
+#[tauri::command]
+pub fn open_shop(app: AppHandle, state: State<'_, AppState>, pane_id: Option<String>, tab: bool) -> Result<String, String> {
+    if let Some(pane) = crate::commands::show_existing_pane(&app, &state, |m| m.shop) {
+        return Ok(pane);
+    }
+    let source = pane_id
+        .filter(|id| state.meta.lock().unwrap().contains_key(id))
+        .unwrap_or_else(|| state.workspace.lock().unwrap().focused_pane());
+    let pane = if tab {
+        state.workspace.lock().unwrap().new_tab().1
+    } else {
+        state.workspace.lock().unwrap().split_pane(&source, SplitDir::Row).ok_or_else(|| format!("no pane {source}"))?
+    };
+    state.meta.lock().unwrap().entry(pane.clone()).or_default().shop = true;
+    emit_workspace(&app);
+    Ok(pane)
+}
+
+/// Every shop's teams, for the shop pane: [`browse`] of them all, each
+/// fetched now, off the main thread.
+#[tauri::command(async)]
+pub fn shop_browse() -> Result<Vec<cmux_protocol::BrowsedShop>, String> {
+    browse(None)
+}
+
+/// Adds the shop at `url`, as `mira shop add` does: fetched and checked,
+/// then saved under the name its shop.json gives, which is the answer.
+#[tauri::command(async)]
+pub fn shop_add(url: String) -> Result<String, String> {
+    Ok(cmux_core::config::settings::add_shop(&url)?.0.name)
+}
+
+/// [`shop_team`], for the shop pane.
+#[tauri::command(async)]
+pub fn shop_team_detail(
+    state: State<'_, AppState>,
+    from: String,
+    team: String,
+    pane_id: Option<String>,
+) -> Result<cmux_protocol::ShopTeamDetail, String> {
+    shop_team(&state, &from, &team, pane_id)
+}
+
+/// Installs team `team` of the shop `from`, as `mira team install --yes`
+/// does, for the shop pane once the person said yes there: answers what
+/// [`team_install`] answers.
+#[tauri::command(async)]
+pub fn shop_team_install(
+    state: State<'_, AppState>,
+    from: String,
+    team: String,
+    pane_id: Option<String>,
+) -> Result<serde_json::Value, String> {
+    team_install(&state, &from, &team, false, None, true, pane_id)
+}
+
 /// What the Shop pane shows of team `team` of the shop `from` (a listed
 /// shop's name, or a URL), fetched now: its plan an install into
 /// `pane_id`'s places, as [`team_install`] without `yes`.

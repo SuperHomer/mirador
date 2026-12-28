@@ -1227,6 +1227,42 @@ fn there_is_one_computers_pane() {
     assert_eq!(listed(&sb), [computers], "it comes back as the computers pane, not a shell");
 }
 
+/// The shop pane: `shop open --tab` opens it in a tab of its own, asked
+/// again it is the same pane, and the page draws it without going down.
+/// Nothing is fetched: git in the sandbox takes no protocol but `file`,
+/// so the pane's browse of the official shop fails at once, offline.
+#[test]
+fn there_is_one_shop_pane() {
+    e2e!();
+    let mut sb = Sandbox::new("shop");
+    sb.set_env("GIT_ALLOW_PROTOCOL", "file");
+    sb.launch();
+    let first = sb.first_pane();
+    let (code, out, err) = sb.mira(Some(&first), &["shop", "open", "--tab"]);
+    assert_eq!(code, 0, "{err}");
+    let shop = out.trim().to_string();
+    let listed = |sb: &Sandbox| -> Vec<String> {
+        sb.snapshot()["shopPanes"]
+            .as_array()
+            .map(|l| l.iter().filter_map(|c| c["paneId"].as_str().map(String::from)).collect())
+            .unwrap_or_default()
+    };
+    assert_eq!(listed(&sb), std::slice::from_ref(&shop));
+    let snap = sb.snapshot();
+    let active = snap["tabs"].as_array().unwrap().iter().find(|t| t["id"] == snap["activeTab"]).unwrap().clone();
+    assert_eq!(active["focusedPane"], shop.as_str(), "in a tab of its own");
+    // A render throw takes the whole tree down: the first tab's terminal
+    // still answering says the page survived the pane.
+    sb.type_into(&first, "echo shop-$((40+2))\r");
+    sb.wait_for("the terminal while the shop pane shows", LONG, || {
+        sb.screen(&first).filter(|s| s.lines().any(|l| l.trim() == "shop-42"))
+    });
+    let (code, out, err) = sb.mira(Some(&first), &["shop", "open"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.trim(), shop, "the open shop pane again");
+    assert_eq!(listed(&sb), [shop]);
+}
+
 /// `mira usage` reads the accounts from the sandbox's own home, the
 /// sidebar's Usage section draws them, and `--tab` opens the one usage
 /// pane, which draws without taking the page

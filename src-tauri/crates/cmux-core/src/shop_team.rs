@@ -60,16 +60,16 @@ pub(crate) fn detail_in(
         .iter()
         .map(|seat| {
             let role = catalog.roles.iter().find(|r| r.name == seat.role).cloned().unwrap_or_default();
-            let skills: Vec<ShopSkillDetail> = role
-                .skills
-                .iter()
-                .flatten()
-                .map(|name| ShopSkillDetail {
-                    name: name.clone(),
-                    files: files.skills.iter().filter(|f| &f.skill == name).map(|f| f.file.clone()).collect(),
-                    required: required.contains(name) || name.contains(':'),
-                })
-                .collect();
+            let skills: Option<Vec<ShopSkillDetail>> = role.skills.as_ref().map(|names| {
+                names
+                    .iter()
+                    .map(|name| ShopSkillDetail {
+                        name: name.clone(),
+                        files: files.skills.iter().filter(|f| &f.skill == name).map(|f| f.file.clone()).collect(),
+                        required: required.contains(name) || name.contains(':'),
+                    })
+                    .collect()
+            });
             let prompt = files
                 .bundle
                 .files
@@ -86,7 +86,7 @@ pub(crate) fn detail_in(
                 harness: role.harness,
                 model: role.model.clone(),
                 effort: role.effort.clone(),
-                risks: risks(&role, &skills),
+                risks: risks(&role, skills.as_deref().unwrap_or_default()),
                 allow,
                 deny,
                 mcp: role.mcp.clone(),
@@ -97,6 +97,7 @@ pub(crate) fn detail_in(
         })
         .collect();
     Ok(ShopTeamDetail {
+        official: shop.as_deref() == Some(crate::shop::OFFICIAL_NAME),
         shop,
         url: url.into(),
         commit: fetched.commit.clone(),

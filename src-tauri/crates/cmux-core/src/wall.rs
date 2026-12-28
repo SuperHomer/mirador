@@ -68,6 +68,7 @@ pub fn tool_kind(meta: Option<&PaneMeta>) -> Option<ToolKind> {
         || m.usage
         || m.gpu
         || m.computers
+        || m.shop
         || m.whats_new.is_some()
         || m.markdown_path.is_some()
         || m.tree_root.is_some()

@@ -3146,6 +3146,7 @@ Then give the planner the task.
 
         let d = detail();
         assert_eq!((d.shop.as_deref(), d.commit.as_str(), d.team.name.as_str()), (Some("acme"), fetched.commit.as_str(), "pair"));
+        assert!(!d.official, "a shop you added is not the official one");
         let boss = &d.members[0];
         assert_eq!((boss.name.as_str(), boss.model.as_deref(), boss.builtin), ("boss", Some("claude-opus-5-5"), false));
         assert_eq!(
