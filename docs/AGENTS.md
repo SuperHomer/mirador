@@ -1045,7 +1045,7 @@ conflict refuses it, as there, and says to use `--rename`. A shop pane
 restored at launch fetches nothing until you click *Fetch the shops*:
 a fetch can open an ssh connection or a credential prompt. Over
 the socket: `{"cmd":"shop_open","target":"tab"}` answers its `paneId`.
-In the palette: *Agents: Browse Shared Teams…*, and the last entry of
+In the palette: *Agents: Shop — Browse Shared Teams…*, and the last entry of
 *Start Team*.
 
 `team install` fetches the shop, reads the team's own folder and checks

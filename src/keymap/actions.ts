@@ -353,7 +353,7 @@ export const actions: ActionDef[] = [
   },
   {
     id: "shop",
-    title: "Agents: Browse Shared Teams…",
+    title: "Agents: Shop — Browse Shared Teams…",
     group: "agents",
     hint: "the shops' teams, read before you install one",
     run: () => openShopPane(),
