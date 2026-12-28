@@ -3,6 +3,7 @@ import {
   BrowsedShop,
   HARNESS_LABEL,
   ShopMemberDetail,
+  ShopTeam,
   ShopTeamDetail,
   TeamImportPlan,
   closePane,
@@ -25,7 +26,7 @@ type Props = {
   idle: boolean;
 };
 
-/** The team picked on the left: its shop's name and its own. */
+/** The team picked in the grid: its shop's name and its own. */
 type Picked = { shop: string; team: string };
 
 /** What a shop's README image stands as: Rust already turned each into
@@ -33,8 +34,8 @@ type Picked = { shop: string; team: string };
 const NoImage = ({ alt }: { alt: string; url: string }) => <span>{alt}</span>;
 
 /**
- * The shops and their teams on the left, each shop fetched when the pane
- * opens; on the right, for the team picked, what Rust says of it
+ * Every shop's teams as one grid of cards, each shop fetched when the pane
+ * opens; in its place, for the team picked, what Rust says of it
  * (`shop_team_detail`): where it comes from, what each member may do,
  * who they are, its cost, its flow as text, its README, and the install's
  * plan with an Install that asks once more. Everything decided is
@@ -115,86 +116,118 @@ export function ShopPane({ paneId, focused, idle }: Props) {
       </div>
       {listError && <div className="editor-bar error">{listError}</div>}
       <div className="editor-body">
-        <nav className="editor-list">
-          {idle ? (
-            <div className="shop-idle">
-              <button className="primary" onClick={() => void wakeShop(paneId)}>
-                Fetch the shops
-              </button>
-            </div>
-          ) : (
-            shops === null && !listError && <p className="editor-empty">Fetching the shops…</p>
-          )}
-          {(shops ?? []).map((shop) => (
-            <section key={shop.name}>
-              <div className="editor-section" title={shop.url}>
-                <span>{shop.name}</span>
+        <div className="editor-main shop-main">
+          {picked ? (
+            <>
+              <div className="shop-back">
+                <button onClick={() => setPicked(null)}>← All teams</button>
               </div>
-              {shop.error && <p className="shop-error">{shop.error}</p>}
-              {!shop.error && shop.teams.length === 0 && <p className="shop-note">No teams yet</p>}
-              {shop.teams.map((t) => (
-                <button
-                  key={t.name}
-                  className={`editor-item${picked?.shop === shop.name && picked.team === t.name ? " selected" : ""}`}
-                  title={t.description}
-                  onClick={() => pick({ shop: shop.name, team: t.name })}
-                >
-                  <span className="editor-item-row">
-                    <span className="editor-item-name">{t.name}</span>
-                    <span className="editor-source">{t.version}</span>
-                  </span>
-                </button>
-              ))}
-            </section>
-          ))}
-          <section>
-            {adding ? (
-              <div className="shop-add">
-                <input
-                  value={url}
-                  autoFocus
-                  spellCheck={false}
-                  placeholder="https://, ssh:// or user@host:path"
-                  disabled={busy}
-                  onChange={(e) => setUrl(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") add();
-                    if (e.key === "Escape") setAdding(false);
-                  }}
-                />
-                <div className="shop-add-buttons">
-                  <button className="primary" disabled={busy || !url.trim()} onClick={add}>
-                    {busy ? "Fetching…" : "Add"}
-                  </button>
-                  <button disabled={busy} onClick={() => setAdding(false)}>
-                    Cancel
+              {detailError ? (
+                <div className="editor-bar error">{detailError}</div>
+              ) : !detail ? (
+                <p className="editor-empty">Fetching {picked.team}…</p>
+              ) : (
+                <TeamDetail detail={detail} paneId={paneId} from={picked.shop} />
+              )}
+            </>
+          ) : (
+            <div className="shop-browse">
+              <div className="shop-top">
+                {adding ? (
+                  <div className="shop-add">
+                    <input
+                      value={url}
+                      autoFocus
+                      spellCheck={false}
+                      placeholder="https://, ssh:// or user@host:path"
+                      disabled={busy}
+                      onChange={(e) => setUrl(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") add();
+                        if (e.key === "Escape") setAdding(false);
+                      }}
+                    />
+                    <div className="shop-add-buttons">
+                      <button className="primary" disabled={busy || !url.trim()} onClick={add}>
+                        {busy ? "Fetching…" : "Add"}
+                      </button>
+                      <button disabled={busy} onClick={() => setAdding(false)}>
+                        Cancel
+                      </button>
+                    </div>
+                    {addError && <p className="shop-error">{addError}</p>}
+                  </div>
+                ) : (
+                  <button onClick={() => setAdding(true)}>+ Add a shop…</button>
+                )}
+              </div>
+              {(shops ?? [])
+                .filter((shop) => shop.error)
+                .map((shop) => (
+                  <p key={shop.name} className="shop-error" title={shop.url}>
+                    <strong>{shop.name}</strong> {shop.error}
+                  </p>
+                ))}
+              {idle ? (
+                <div className="shop-idle">
+                  <button className="primary" onClick={() => void wakeShop(paneId)}>
+                    Fetch the shops
                   </button>
                 </div>
-                {addError && <p className="shop-error">{addError}</p>}
-              </div>
-            ) : (
-              <button className="editor-item" onClick={() => setAdding(true)}>
-                + Add a shop…
-              </button>
-            )}
-          </section>
-        </nav>
-        <div className="editor-main shop-main">
-          {!picked ? (
-            <p className="editor-empty">
-              Pick a team to read what it may do before you install it. A team is prompts and permissions: it runs
-              with yours.
-            </p>
-          ) : detailError ? (
-            <div className="editor-bar error">{detailError}</div>
-          ) : !detail ? (
-            <p className="editor-empty">Fetching {picked.team}…</p>
-          ) : (
-            <TeamDetail detail={detail} paneId={paneId} from={picked.shop} />
+              ) : shops === null ? (
+                !listError && <p className="editor-empty">Fetching the shops…</p>
+              ) : shops.every((shop) => shop.teams.length === 0) ? (
+                <p className="shop-note">No teams yet</p>
+              ) : (
+                <div className="shop-cards">
+                  {shops.flatMap((shop) =>
+                    shop.teams.map((t) => (
+                      <TeamCard
+                        key={`${shop.name} ${t.name}`}
+                        shop={shop}
+                        team={t}
+                        onPick={() => pick({ shop: shop.name, team: t.name })}
+                      />
+                    )),
+                  )}
+                </div>
+              )}
+            </div>
           )}
         </div>
       </div>
     </div>
+  );
+}
+
+/** A harness as people call it; one this Mirador does not know, as written. */
+const harnessLabel = (h: string) => (HARNESS_LABEL as Record<string, string>)[h] ?? h;
+
+/** One team in the grid: what it is, whose it is, who is in it and on
+ *  what. Its shop's `official` is missing from an older app's answer,
+ *  which is the same as not official. */
+function TeamCard({ shop, team, onPick }: { shop: BrowsedShop; team: ShopTeam; onPick: () => void }) {
+  const members = team.members.map((m) => (m.lead ? `${m.name} (lead)` : m.name)).join(", ");
+  const runs = [team.harnesses.map(harnessLabel).join(", "), team.models.join(", ")].filter(Boolean).join(" · ");
+  return (
+    <button className="shop-card" title={team.description} onClick={onPick}>
+      <span className="shop-card-head">
+        <span className="shop-card-name">{team.name}</span>
+        {shop.official ? (
+          <span className="shop-card-badge official">Official</span>
+        ) : (
+          <span className="shop-card-badge" title={shop.url}>
+            {shop.name}
+          </span>
+        )}
+      </span>
+      <span className="shop-card-description">{team.description}</span>
+      <span className="shop-card-line">
+        {team.members.length} {team.members.length === 1 ? "member" : "members"}: {members}
+      </span>
+      {runs && <span className="shop-card-line">{runs}</span>}
+      <span className="shop-card-version">{team.version}</span>
+    </button>
   );
 }
 
