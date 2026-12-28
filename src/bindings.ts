@@ -1833,6 +1833,13 @@ export interface Flow {
   phases: { name: string; edges: string[]; loop?: string | null }[];
   subagents: { member: string; description: string }[];
 }
+/** A flow as a sequence diagram (`cmux_protocol::FlowLayout`): columns
+ *  left to right, rows top to bottom, each phase's span of rows. */
+export interface FlowLayout {
+  columns: { index: number; label: string; sublabel: string | null; lead: boolean; subagents: string[] }[];
+  rows: { index: number; from: number; to: number; label: string }[];
+  phases: { name: string; first: number; last: number; loop: string | null }[];
+}
 /** Everything the shop pane shows of one team (`cmux_protocol::ShopTeamDetail`). */
 export interface ShopTeamDetail {
   shop: string | null;
@@ -1846,6 +1853,8 @@ export interface ShopTeamDetail {
   cost: TeamWeight | null;
   costProblem: string | null;
   flow: Flow;
+  /** The flow laid out as a sequence diagram, in indices. */
+  flowLayout: FlowLayout;
   readme: NoteBlock[];
   plan: TeamImportPlan;
 }

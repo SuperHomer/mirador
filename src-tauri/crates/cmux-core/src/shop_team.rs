@@ -5,7 +5,8 @@
 //! ([`crate::shop::team_in`]), never from the index's description of it.
 
 use cmux_protocol::{
-    AgentRole, NoteBlock, NoteSpan, RoleSource, Shop, ShopMemberDetail, ShopSkillDetail, ShopTeamDetail,
+    AgentRole, Flow, FlowBand, FlowColumn, FlowLayout, FlowRow, NoteBlock, NoteSpan, RoleSource, Shop, ShopMemberDetail,
+    ShopSkillDetail, ShopTeamDetail,
 };
 
 use crate::role_files::{Kind, Places};
@@ -55,6 +56,9 @@ pub(crate) fn detail_in(
         Err(e) => (None, Some(e)),
     };
 
+    let lifelines: Vec<(&str, &str, bool)> =
+        entry.members.iter().map(|m| (m.name.as_str(), m.role.as_str(), m.lead)).collect();
+    let flow_layout = flow_layout(&flow, &lifelines);
     let required = &files.meta.required_skills;
     let members = crate::teams::seats(def)
         .iter()
@@ -107,9 +111,56 @@ pub(crate) fn detail_in(
         cost,
         cost_problem,
         flow,
+        flow_layout,
         readme,
         plan,
     })
+}
+
+/// `flow` as a sequence diagram: a column for each actor, in the flow's
+/// order, then for each of `members` (name, role, lead) in the team's; a
+/// row for each edge, phase by phase, each phase's in its order; and each
+/// phase's span of rows. An edge naming neither an actor nor a member,
+/// which `parse_flow` refuses, is drawn from or to the first column.
+pub fn flow_layout(flow: &Flow, members: &[(&str, &str, bool)]) -> FlowLayout {
+    let subagents = |member: &str| -> Vec<String> {
+        flow.subagents.iter().filter(|s| s.member == member).map(|s| s.description.clone()).collect()
+    };
+    let mut ids: Vec<&str> = Vec::new();
+    let mut columns = Vec::new();
+    for actor in &flow.actors {
+        columns.push(FlowColumn {
+            index: columns.len() as u32,
+            label: actor.label.clone(),
+            sublabel: None,
+            lead: false,
+            subagents: Vec::new(),
+        });
+        ids.push(&actor.id);
+    }
+    for (name, role, lead) in members {
+        columns.push(FlowColumn {
+            index: columns.len() as u32,
+            label: (*name).into(),
+            sublabel: Some((*role).into()),
+            lead: *lead,
+            subagents: subagents(name),
+        });
+        ids.push(name);
+    }
+    let column = |id: &str| ids.iter().position(|c| *c == id).unwrap_or(0) as u32;
+    let mut rows = Vec::new();
+    let mut phases = Vec::new();
+    for phase in &flow.phases {
+        let first = rows.len() as u32;
+        for edge in phase.edges.iter().filter_map(|id| flow.edges.iter().find(|e| &e.id == id)) {
+            rows.push(FlowRow { index: rows.len() as u32, from: column(&edge.from), to: column(&edge.to), label: edge.label.clone() });
+        }
+        if rows.len() as u32 > first {
+            phases.push(FlowBand { name: phase.name.clone(), first, last: rows.len() as u32 - 1, repeat: phase.repeat.clone() });
+        }
+    }
+    FlowLayout { columns, rows, phases }
 }
 
 /// What `role` may do that a person should read before installing it,

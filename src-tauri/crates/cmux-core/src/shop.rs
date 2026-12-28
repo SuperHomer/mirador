@@ -3149,6 +3149,55 @@ Then give the planner the task.
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
+    /// The official team's flow as a sequence diagram: the person, then
+    /// the members in team order; a row per edge, phase by phase; and each
+    /// phase's span.
+    #[test]
+    fn a_flow_lays_out_as_a_sequence() {
+        let members = [("planner", "omakase-planner", true), ("worker", "omakase-worker", false), ("reviewer", "omakase-claude-reviewer", false)];
+        let names: Vec<String> = members.iter().map(|m| m.0.to_string()).collect();
+        let flow = parse_flow(TEAM_FLOW, &names).unwrap();
+        let layout = crate::shop_team::flow_layout(&flow, &members);
+        let columns: Vec<(u32, &str, Option<&str>, bool)> =
+            layout.columns.iter().map(|c| (c.index, c.label.as_str(), c.sublabel.as_deref(), c.lead)).collect();
+        assert_eq!(
+            columns,
+            [
+                (0, "The person", None, false),
+                (1, "planner", Some("omakase-planner"), true),
+                (2, "worker", Some("omakase-worker"), false),
+                (3, "reviewer", Some("omakase-claude-reviewer"), false),
+            ]
+        );
+        let rows: Vec<(u32, u32, u32, &str)> = layout.rows.iter().map(|r| (r.index, r.from, r.to, r.label.as_str())).collect();
+        assert_eq!(
+            rows,
+            [
+                (0, 0, 1, "task"),
+                (1, 1, 2, "step"),
+                (2, 2, 1, "done"),
+                (3, 1, 3, "review"),
+                (4, 3, 1, "APPROVE / CHANGES"),
+                (5, 1, 0, "what changed"),
+            ]
+        );
+        let bands: Vec<(&str, u32, u32, Option<&str>)> =
+            layout.phases.iter().map(|p| (p.name.as_str(), p.first, p.last, p.repeat.as_deref())).collect();
+        assert_eq!(bands, [("plan", 0, 0, None), ("build", 1, 4, Some("until every step is approved")), ("report", 5, 5, None)]);
+
+        // An edge back to its own member is a row from and to one column;
+        // subagents go under the member that spawns them.
+        let mut flow = flow;
+        flow.edges.push(cmux_protocol::FlowEdge { id: "think".into(), from: "planner".into(), to: "planner".into(), label: "plans".into() });
+        flow.phases[0].edges.push("think".into());
+        flow.subagents.push(cmux_protocol::FlowSubagent { member: "worker".into(), description: "a test runner".into() });
+        let layout = crate::shop_team::flow_layout(&flow, &members);
+        assert_eq!((layout.rows[1].from, layout.rows[1].to, layout.rows[1].label.as_str()), (1, 1, "plans"));
+        assert_eq!((layout.phases[0].first, layout.phases[0].last, layout.phases[1].first), (0, 1, 2));
+        assert_eq!(layout.columns[2].subagents, ["a test runner"]);
+        assert!(layout.columns[1].subagents.is_empty());
+    }
+
     /// The Shop pane's detail of a team, from a fetched remote: what its
     /// members may do first, then its prompts, README, flow, cost and
     /// the install's plan.
@@ -3212,6 +3261,9 @@ Then give the planner the task.
         assert!(d.readme.contains(&alt), "{:?}", d.readme);
         // The flow publish wrote: from the person to the lead, the lead to the other.
         assert_eq!(d.flow.edges.iter().map(|e| (e.from.as_str(), e.to.as_str())).collect::<Vec<_>>(), [("person", "boss"), ("boss", "helper")]);
+        // And laid out to draw: the person, then boss and helper.
+        assert_eq!(d.flow_layout.columns.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["The person", "boss", "helper"]);
+        assert_eq!(d.flow_layout.rows.len(), 2);
         // Priced, as `team cost` prices it.
         let cost = d.cost.as_ref().expect("a cost");
         assert!(cost.start_usd.is_some_and(|usd| usd > 0.0) && d.cost_problem.is_none(), "{cost:?}");

@@ -15,6 +15,7 @@ import {
 } from "../bindings";
 import { BlockView } from "../notes/NoteBlocks";
 import { TeamWeightBlock } from "../agents/TeamPage";
+import { FlowDiagram } from "./FlowDiagram";
 
 type Props = {
   paneId: string;
@@ -240,7 +241,7 @@ function TeamDetail({ detail: d, paneId, from }: { detail: ShopTeamDetail; paneI
       ) : null}
 
       <h3>How it works</h3>
-      <FlowText detail={d} />
+      <FlowDiagram layout={d.flowLayout} />
 
       <h3>README</h3>
       <article className="shop-readme whatsnew-notes">
@@ -313,41 +314,6 @@ function MemberRow({ member: m, lead }: { member: ShopMemberDetail; lead: boolea
       </summary>
       <pre className="shop-prompt">{m.prompt}</pre>
     </details>
-  );
-}
-
-/** The flow as text, a phase at a time; C3 draws it. */
-function FlowText({ detail: d }: { detail: ShopTeamDetail }) {
-  const label = (id: string) => d.flow.actors.find((a) => a.id === id)?.label ?? id;
-  return (
-    <div className="shop-flow">
-      {d.flow.phases.map((phase) => (
-        <div key={phase.name} className="shop-flow-phase">
-          <div className="shop-flow-name">
-            {phase.name}
-            {phase.loop ? <span className="shop-quiet"> · repeats {phase.loop}</span> : null}
-          </div>
-          <ul>
-            {d.flow.edges
-              .filter((e) => phase.edges.includes(e.id))
-              .map((e) => (
-                <li key={e.id}>
-                  {label(e.from)} → {label(e.to)}: {e.label}
-                </li>
-              ))}
-          </ul>
-        </div>
-      ))}
-      {d.flow.subagents.length > 0 && (
-        <ul>
-          {d.flow.subagents.map((s) => (
-            <li key={`${s.member} ${s.description}`}>
-              {s.member} spawns {s.description}
-            </li>
-          ))}
-        </ul>
-      )}
-    </div>
   );
 }
 

@@ -6985,7 +6985,6 @@ button.tb-line-row:hover {
 }
 
 .shop-risks ul,
-.shop-flow ul,
 .shop-plan {
   margin: 4px 0 0;
   padding-left: 18px;
@@ -7034,8 +7033,64 @@ button.tb-line-row:hover {
   font-size: 11px;
 }
 
-.shop-flow-name {
+/* The flow as a sequence diagram (src/shop/FlowDiagram.tsx): its own
+   width, scrolled sideways when the team has many members. */
+.flow-diagram {
+  overflow-x: auto;
+  padding-bottom: 4px;
+}
+
+.flow-diagram svg {
+  display: block;
+  font-size: 11px;
+}
+
+.flow-band {
+  fill: var(--bg-alt);
+}
+
+.flow-band.odd {
+  fill: transparent;
+}
+
+.flow-phase {
+  fill: var(--text);
   font-weight: 600;
+}
+
+.flow-loop,
+.flow-sublabel,
+.flow-subagent {
+  fill: var(--subtext);
+}
+
+.flow-column {
+  fill: var(--text);
+  font-weight: 600;
+}
+
+.flow-column.lead {
+  fill: var(--accent);
+}
+
+.flow-lifeline {
+  stroke: var(--surface);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+
+.flow-edge {
+  fill: none;
+  stroke: var(--subtext);
+  stroke-width: 1.2;
+}
+
+.flow-arrowhead {
+  fill: var(--subtext);
+}
+
+.flow-label {
+  fill: var(--text);
 }
 
 .shop-plan li {

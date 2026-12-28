@@ -2367,6 +2367,53 @@ pub struct FlowSubagent {
     pub description: String,
 }
 
+/// A team's flow laid out as a sequence diagram, in indices only: the
+/// page turns them into positions (`shop_team::flow_layout`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowLayout {
+    /// The lifelines, left to right: the actors, then the members.
+    pub columns: Vec<FlowColumn>,
+    /// One arrow each, top to bottom.
+    pub rows: Vec<FlowRow>,
+    /// Each phase's rows, in order; a phase with no edge has none.
+    pub phases: Vec<FlowBand>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowColumn {
+    pub index: u32,
+    /// An actor's label, or a member's name.
+    pub label: String,
+    /// A member's role; none for an actor.
+    pub sublabel: Option<String>,
+    pub lead: bool,
+    /// What the member is expected to spawn.
+    pub subagents: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowRow {
+    pub index: u32,
+    pub from: u32,
+    /// The same as `from` for an edge back to itself.
+    pub to: u32,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowBand {
+    pub name: String,
+    pub first: u32,
+    pub last: u32,
+    /// What it repeats until.
+    #[serde(rename = "loop")]
+    pub repeat: Option<String>,
+}
+
 /// Everything the Shop pane shows of one team of a shop, read from the
 /// team's own folder at the commit fetched, never from the index: what
 /// its members may do first, then who they are, what they cost, how
@@ -2392,6 +2439,8 @@ pub struct ShopTeamDetail {
     pub cost: Option<TeamWeight>,
     pub cost_problem: Option<String>,
     pub flow: Flow,
+    /// The flow as the pane draws it.
+    pub flow_layout: FlowLayout,
     /// The README, as blocks. An image shows only as its alt text.
     pub readme: Vec<NoteBlock>,
     /// What `team install` would write, without `--yes`.
