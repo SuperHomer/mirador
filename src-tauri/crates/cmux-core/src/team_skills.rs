@@ -190,7 +190,9 @@ fn needed(catalog: &RoleCatalog, team: &str, cwd: &Path, answers: &Path) -> Need
     if asked.is_empty() {
         return Need::Nothing;
     }
-    let differs = asked.iter().any(|s| s.state == SkillAskedState::Differs);
+    // A remembered add would replace the person's edits, or be refused
+    // for a link: asked again, so a skip stays at hand.
+    let unsafe_add = asked.iter().any(|s| matches!(s.state, SkillAskedState::Differs | SkillAskedState::Refused));
     let question = TeamSkillsQuestion {
         team: team.into(),
         project: start.plan.project.to_string_lossy().into_owned(),
@@ -198,7 +200,7 @@ fn needed(catalog: &RoleCatalog, team: &str, cwd: &Path, answers: &Path) -> Need
         problem: None,
     };
     match start.remembered {
-        Some(Answer::Add) if differs => Need::Ask(question),
+        Some(Answer::Add) if unsafe_add => Need::Ask(question),
         Some(remembered) => Need::Answered(remembered),
         None => Need::Ask(question),
     }
@@ -671,6 +673,17 @@ mod tests {
         assert!(err.contains("cannot be added: skill `pdf`") && err.contains("a link"), "{err}");
         decide(Some(Answer::Skip)).unwrap();
         assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+
+        // A remembered add, and then a link: asked again, not refused.
+        let s = setup("decide-link-later");
+        let answers = s.root.join("answers.json");
+        let decide = |given| decide_in(&s.catalog(), "squad", &s.project, given, &answers);
+        decide(Some(Answer::Add)).unwrap();
+        std::fs::rename(s.project.join(".claude"), s.root.join("moved")).unwrap();
+        std::os::unix::fs::symlink(s.root.join("moved"), s.project.join(".claude")).unwrap();
+        let q = question_in(&s.catalog(), "squad", &s.project, &answers).expect("asked again");
+        assert_eq!(q.skills[0].state, SkillAskedState::Refused);
+        assert!(decide(None).unwrap_err().contains("pdf: refused"));
 
         // The team's own copy unreadable: asked, a skip starts, an add is refused.
         let s = setup("decide-unreadable");
