@@ -47,6 +47,7 @@ export function ShopPane({ paneId, focused }: Props) {
   const [url, setUrl] = useState("");
   const [addError, setAddError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [query, setQuery] = useState("");
 
   // Only the latest read is shown: two in a row can come back in either order.
   const latest = useRef(0);
@@ -128,6 +129,22 @@ export function ShopPane({ paneId, focused }: Props) {
             </>
           ) : (
             <div className="shop-browse">
+              <input
+                className="shop-search"
+                value={query}
+                // Only the focused pane takes the keyboard: a restored one
+                // beside the terminal must not pull it away at launch.
+                autoFocus={focused}
+                spellCheck={false}
+                placeholder="Search teams"
+                onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape" && query) {
+                    e.stopPropagation();
+                    setQuery("");
+                  }
+                }}
+              />
               <div className="shop-top">
                 {adding ? (
                   <div className="shop-add">
@@ -173,18 +190,7 @@ export function ShopPane({ paneId, focused }: Props) {
               {shops === null ? (
                 !listError && <p className="editor-empty">Fetching the shops…</p>
               ) : (
-                <div className="shop-cards">
-                  {shops.flatMap((shop) =>
-                    shop.teams.map((t) => (
-                      <TeamCard
-                        key={`${shop.name} ${t.name}`}
-                        shop={shop}
-                        team={t}
-                        onPick={() => pick({ shop: shop.name, team: t.name })}
-                      />
-                    )),
-                  )}
-                </div>
+                <ShopCards shops={shops} query={query} onPick={pick} />
               )}
             </div>
           )}
@@ -196,6 +202,47 @@ export function ShopPane({ paneId, focused }: Props) {
 
 /** A harness as people call it; one this Mirador does not know, as written. */
 const harnessLabel = (h: string) => (HARNESS_LABEL as Record<string, string>)[h] ?? h;
+
+/** Every word of `query` is somewhere in what the card says of `team`,
+ *  case aside: its name, description, members, roles, harnesses and
+ *  models, and its shop's name, or "official" for the official shop. An
+ *  empty query matches every team. */
+function teamMatches(query: string, shop: BrowsedShop, team: ShopTeam): boolean {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  // One field a line, so no word is found across two of them.
+  const said = [
+    team.name,
+    team.description,
+    shop.name,
+    shop.official ? "official" : "",
+    ...team.members.flatMap((m) => [m.name, m.role]),
+    ...team.harnesses.map(harnessLabel),
+    ...team.models,
+  ]
+    .join("\n")
+    .toLowerCase();
+  return words.every((w) => said.includes(w));
+}
+
+/** The grid: every shop's teams that match `query`, in shop order. */
+function ShopCards({ shops, query, onPick }: { shops: BrowsedShop[]; query: string; onPick: (p: Picked) => void }) {
+  const cards = shops.flatMap((shop) =>
+    shop.teams
+      .filter((t) => teamMatches(query, shop, t))
+      .map((t) => (
+        <TeamCard
+          key={`${shop.name} ${t.name}`}
+          shop={shop}
+          team={t}
+          onPick={() => onPick({ shop: shop.name, team: t.name })}
+        />
+      )),
+  );
+  if (cards.length === 0 && query.trim()) {
+    return <p className="shop-note">No team matches “{query.trim()}”</p>;
+  }
+  return <div className="shop-cards">{cards}</div>;
+}
 
 /** One team in the grid: what it is, whose it is, who is in it and on
  *  what. */

@@ -7052,6 +7052,19 @@ button.tb-line-row:hover {
   font-size: 12px;
 }
 
+/* As the add form's input, in the text font: it is for words, not a URL. */
+.shop-search {
+  width: 100%;
+  max-width: 420px;
+  box-sizing: border-box;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--surface);
+  border-radius: 3px;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
 .shop-add-buttons,
 .shop-confirm {
   display: flex;
