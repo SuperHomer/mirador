@@ -557,6 +557,12 @@ enum TeamAction {
         #[arg(long)]
         yes: bool,
     },
+    /// What a shop's team is, before you install it: SHOP/TEAM, or a git
+    /// URL and TEAM, as for install. First what each member may do (the
+    /// commands it runs without asking, its MCP servers, plugins and
+    /// skills), then its members, what its prompts cost, how it works,
+    /// its README and what install would write.
+    Show { from: String, team: Option<String> },
     /// The teams of a shop, or of every shop (`mira shop list`), each
     /// fetched now: per team its version, license, description and
     /// members.
@@ -1611,6 +1617,19 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
                 return finish_import(&resp.data.unwrap_or_default(), yes);
             }
+            TeamAction::Show { from, team } => {
+                let (from, team) = install_source(&from, team.as_deref())?;
+                let resp = send_request(Request::ShopTeam { from, team, pane_id: own_pane() })?;
+                if cli.json || !resp.ok {
+                    return render(resp, cli.json, false, None);
+                }
+                let detail: cmux_protocol::ShopTeamDetail = serde_json::from_value(resp.data.unwrap_or_default()["detail"].take())
+                    .map_err(|e| format!("the app sent no team: {e}"))?;
+                for line in show_lines(&detail) {
+                    println!("{line}");
+                }
+                return Ok(());
+            }
             TeamAction::Install { from, team, repo, rename, yes } => {
                 let (from, team) = install_source(&from, team.as_deref())?;
                 let resp = send_request(Request::TeamInstall { from, team, repo, rename, yes, pane_id: own_pane() })?;
@@ -2636,6 +2655,94 @@ fn install_lines(data: &serde_json::Value) -> Vec<String> {
         format!("A team is prompts and permissions: {trust}. Read the roles before --yes."),
         String::new(),
     ]
+}
+
+/// `team show`: where the team comes from, then what each member may do,
+/// the members, the cost, the flow a phase at a time, the README as
+/// plain text, and the install's plan.
+fn show_lines(d: &cmux_protocol::ShopTeamDetail) -> Vec<String> {
+    let short = &d.commit[..d.commit.len().min(7)];
+    let mut out = vec![
+        format!("{} {} from {} at {short}, {}", d.team.name, d.team.version, d.shop.as_deref().unwrap_or(&d.url), d.team.license),
+        d.team.description.clone(),
+        String::new(),
+        "What it may do:".into(),
+    ];
+    for m in &d.members {
+        if m.risks.is_empty() {
+            out.push(format!("  {}: nothing beyond what you allow yourself", m.name));
+        } else {
+            out.push(format!("  {}:", m.name));
+            out.extend(m.risks.iter().map(|r| format!("    {r}")));
+        }
+    }
+    if !d.required_skills.is_empty() {
+        out.push(format!("  requires skills you must have: {}", d.required_skills.join(", ")));
+    }
+    out.push(String::new());
+    out.push("Members:".into());
+    for m in &d.members {
+        let lead = d.team.members.iter().any(|t| t.name == m.name && t.lead);
+        let runs = [Some(m.harness.label().to_string()), m.model.clone(), m.effort.clone()].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        let role = if m.builtin { format!("{} (built in)", m.role) } else { m.role.clone() };
+        out.push(format!("  {:<14}  {:<24}  {runs}{}", m.name, role, if lead { "  (lead)" } else { "" }));
+    }
+    out.push(String::new());
+    out.push(match (&d.cost, &d.cost_problem) {
+        (Some(w), _) => match (w.start_usd, w.per_turn_floor_usd) {
+            (Some(start), Some(floor)) => format!("Cost: about {} tokens of prompts, ≈ ${start:.4} to start, ≥ ${floor:.4} a turn", w.tokens),
+            _ => format!("Cost: about {} tokens of prompts, not priced", w.tokens),
+        },
+        (None, problem) => format!("Cost: no estimate ({})", problem.as_deref().unwrap_or("unknown")),
+    });
+    out.push(String::new());
+    out.push("How it works:".into());
+    for phase in &d.flow.phases {
+        let repeat = phase.repeat.as_deref().map(|r| format!(" (repeats {r})")).unwrap_or_default();
+        out.push(format!("  {}{repeat}:", phase.name));
+        for edge in d.flow.edges.iter().filter(|e| phase.edges.contains(&e.id)) {
+            out.push(format!("    {} → {}: {}", edge.from, edge.to, edge.label));
+        }
+    }
+    out.push(String::new());
+    out.push("README:".into());
+    out.extend(note_lines(&d.readme, "  "));
+    out.push(String::new());
+    out.extend(import_plan_lines(&d.plan));
+    out
+}
+
+/// Note blocks as plain text, each line after `indent`.
+fn note_lines(blocks: &[cmux_protocol::NoteBlock], indent: &str) -> Vec<String> {
+    use cmux_protocol::{NoteBlock, NoteSpan};
+    let text = |spans: &[NoteSpan]| -> String {
+        spans
+            .iter()
+            .map(|s| match s {
+                NoteSpan::Text { text } | NoteSpan::Strong { text } | NoteSpan::Em { text } => text.clone(),
+                NoteSpan::Code { text } => format!("`{text}`"),
+                NoteSpan::Link { text, href } => format!("{text} ({href})"),
+            })
+            .collect()
+    };
+    let mut out = Vec::new();
+    for block in blocks {
+        match block {
+            NoteBlock::Heading { level, spans } => out.push(format!("{indent}{} {}", "#".repeat(usize::from(*level)), text(spans))),
+            NoteBlock::Paragraph { spans } => out.push(format!("{indent}{}", text(spans))),
+            NoteBlock::Image { alt, .. } => out.push(format!("{indent}{alt}")),
+            NoteBlock::List { ordered, items } => {
+                for (i, item) in items.iter().enumerate() {
+                    let mark = if *ordered { format!("{}.", i + 1) } else { "-".into() };
+                    out.push(format!("{indent}{mark} {}", text(item)));
+                }
+            }
+            NoteBlock::Quote { blocks } => out.extend(note_lines(blocks, &format!("{indent}> "))),
+            NoteBlock::Code { text, .. } => out.extend(text.lines().map(|l| format!("{indent}    {l}"))),
+            NoteBlock::Rule => out.push(format!("{indent}---")),
+        }
+    }
+    out
 }
 
 /// `team browse`: per shop a header (name, URL, short commit) or its
@@ -4734,6 +4841,19 @@ mod tests {
         assert_eq!(install_source(url, Some("squad")), Ok((url.into(), "squad".into())));
         assert!(install_source(url, None).unwrap_err().contains("is not <shop>/<team>"));
         assert!(install_source("mirador-teams", None).is_err());
+    }
+
+    /// `team show` takes what `team install` takes.
+    #[test]
+    fn team_show_takes_a_shop_and_a_team() {
+        let Command::Team { action: TeamAction::Show { from, team } } = parse(&["team", "show", "mirador-teams/omakase-claude"]) else {
+            panic!()
+        };
+        assert_eq!(install_source(&from, team.as_deref()), Ok(("mirador-teams".into(), "omakase-claude".into())));
+        let Command::Team { action: TeamAction::Show { from, team } } = parse(&["team", "show", "https://x.example/teams", "squad"]) else {
+            panic!()
+        };
+        assert_eq!((from.as_str(), team.as_deref()), ("https://x.example/teams", Some("squad")));
     }
 
     /// Where the team comes from and at which commit, then what trusting

@@ -688,6 +688,10 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
             Ok(json!({ "plan": plan, "problem": problem }))
         }
         // Fetches, as ShopAdd does, on this connection's own thread.
+        Request::ShopTeam { from, team, pane_id } => {
+            Ok(json!({ "detail": crate::teams::shop_team(&state, &from, &team, pane_id)? }))
+        }
+        // Fetches, as ShopAdd does, on this connection's own thread.
         Request::TeamInstall { from, team, repo, rename, yes, pane_id } => {
             crate::teams::team_install(&state, &from, &team, repo, rename.as_deref(), yes, pane_id)
         }

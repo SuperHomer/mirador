@@ -1,0 +1,171 @@
+//! One team of a shop, as the Shop pane and `mira team show` present it
+//! before anything is installed: what its members may do, who they are,
+//! what they cost, how they work, its README and the install's plan. All
+//! of it from the team's own folder at the commit fetched
+//! ([`crate::shop::team_in`]), never from the index's description of it.
+
+use cmux_protocol::{
+    AgentRole, NoteBlock, NoteSpan, RoleSource, Shop, ShopMemberDetail, ShopSkillDetail, ShopTeamDetail,
+};
+
+use crate::role_files::{Kind, Places};
+use crate::shop::Fetched;
+
+/// The detail of team `team` of the shop `from` (a listed shop's name,
+/// or a URL), fetched now; its plan is an install into `places`, as
+/// `team install` without `--yes`. `mira` is how a member's prompt calls
+/// it, and `warn_usd` the cost warning, as for `team cost`.
+pub fn detail(shops: &[Shop], from: &str, team: &str, places: &Places, mira: &str, warn_usd: f64) -> Result<ShopTeamDetail, String> {
+    let (shop, url) = crate::shop::source(shops, from)?;
+    crate::shop::fetched(&url, |fetched| detail_in(fetched, shop.clone(), &url, team, places, (mira, warn_usd)))
+}
+
+pub(crate) fn detail_in(
+    fetched: &Fetched,
+    shop: Option<String>,
+    url: &str,
+    team: &str,
+    places: &Places,
+    (mira, warn_usd): (&str, f64),
+) -> Result<ShopTeamDetail, String> {
+    let files = crate::shop::team_in(&fetched.dir, team)?;
+    let mut entry = files.entry.clone();
+    let builtins: Vec<AgentRole> = crate::builtin::of("roles")
+        .filter_map(|(_, name, text)| crate::roles::parse_role(&name, text).ok().map(|(role, _)| role))
+        .collect();
+    crate::shop::with_builtin_roles(std::slice::from_mut(&mut entry), &builtins);
+    let folder = fetched.dir.join(&entry.path);
+    let read = |file: &str| std::fs::read_to_string(folder.join(file)).map_err(|e| format!("{}/{file}: {e}", entry.path));
+    let members: Vec<String> = entry.members.iter().map(|m| m.name.clone()).collect();
+    let flow = crate::shop::parse_flow(&read("flow.json")?, &members).map_err(|e| format!("{}/{e}", entry.path))?;
+    let readme = without_images(crate::notes::parse(&read("README.md")?));
+    let plan = crate::team_bundle::plan(&files.bundle, &files.skills, places, RoleSource::Global, None)?;
+
+    // The team as an install would leave it, read as the catalog reads
+    // any: its roles, its ways and the built-ins, nothing of the person's.
+    let scratch = std::env::temp_dir().join(format!("mira-shop-team-{}", uuid::Uuid::new_v4().simple()));
+    let alone = Places { repo: None, global: scratch.clone() };
+    let installed = crate::team_bundle::install(&files.bundle, &[], &alone, RoleSource::Global, None)
+        .map(|_| crate::roles::catalog_in(None, &scratch, &[]));
+    let _ = std::fs::remove_dir_all(&scratch);
+    let catalog = installed?;
+    let def = catalog.teams.iter().find(|t| t.name == team).ok_or_else(|| format!("the bundle has no team `{team}`"))?;
+    let (cost, cost_problem) = match crate::teams::team_weight(&catalog, def, mira, warn_usd) {
+        Ok(weight) => (Some(weight), None),
+        Err(e) => (None, Some(e)),
+    };
+
+    let required = &files.meta.required_skills;
+    let members = crate::teams::seats(def)
+        .iter()
+        .map(|seat| {
+            let role = catalog.roles.iter().find(|r| r.name == seat.role).cloned().unwrap_or_default();
+            let skills: Vec<ShopSkillDetail> = role
+                .skills
+                .iter()
+                .flatten()
+                .map(|name| ShopSkillDetail {
+                    name: name.clone(),
+                    files: files.skills.iter().filter(|f| &f.skill == name).map(|f| f.file.clone()).collect(),
+                    required: required.contains(name) || name.contains(':'),
+                })
+                .collect();
+            let prompt = files
+                .bundle
+                .files
+                .iter()
+                .find(|f| f.kind == Kind::Role && f.name == seat.role)
+                .map(|f| f.text.clone())
+                .or_else(|| crate::builtin::of("roles").find(|(_, name, _)| *name == seat.role).map(|(_, _, text)| text.to_string()))
+                .unwrap_or_default();
+            let (allow, deny) = role.tools.clone().map(|t| (t.allow, t.deny)).unwrap_or_default();
+            ShopMemberDetail {
+                name: seat.name.clone(),
+                role: seat.role.clone(),
+                builtin: role.source == RoleSource::Builtin,
+                harness: role.harness,
+                model: role.model.clone(),
+                effort: role.effort.clone(),
+                risks: risks(&role, &skills),
+                allow,
+                deny,
+                mcp: role.mcp.clone(),
+                plugins: role.plugins.clone(),
+                skills,
+                prompt,
+            }
+        })
+        .collect();
+    Ok(ShopTeamDetail {
+        shop,
+        url: url.into(),
+        commit: fetched.commit.clone(),
+        team: entry,
+        required_skills: required.clone(),
+        members,
+        cost,
+        cost_problem,
+        flow,
+        readme,
+        plan,
+    })
+}
+
+/// What `role` may do that a person should read before installing it,
+/// only as its file says: each rule it allows without asking, the most
+/// far-reaching first (a push, a merge, any command, an edit), a Codex
+/// profile, which can turn Codex's sandbox and approvals off, and the
+/// MCP servers, plugins and skills it keeps.
+fn risks(role: &AgentRole, skills: &[ShopSkillDetail]) -> Vec<String> {
+    let mut allowed: Vec<(u8, String)> = role
+        .tools
+        .iter()
+        .flat_map(|t| &t.allow)
+        .map(|rule| {
+            let bash = rule.strip_prefix("Bash").map(|r| r.trim_start_matches('(').trim_end_matches(')').trim());
+            let (rank, what) = match bash {
+                Some(command) if command.contains("git push") => (0, "may push without asking"),
+                Some(command) if command.contains("merge") => (1, "may merge without asking"),
+                Some("" | "*") => (2, "may run any command without asking"),
+                Some(_) => (3, "may run without asking"),
+                None if ["Edit", "Write", "MultiEdit", "NotebookEdit"].iter().any(|t| rule.starts_with(t)) => {
+                    (4, "may edit files without asking")
+                }
+                None => (5, "allowed without asking"),
+            };
+            (rank, format!("{what}: {rule}"))
+        })
+        .collect();
+    allowed.sort_by_key(|(rank, _)| *rank);
+    let mut out: Vec<String> = allowed.into_iter().map(|(_, line)| line).collect();
+    if let Some(profile) = &role.profile {
+        out.push(format!("runs on Codex profile `{profile}`, which can turn Codex's sandbox and approvals off"));
+    }
+    let only = |what: &str, names: &Option<Vec<String>>| {
+        names.as_ref().map(|n| if n.is_empty() { format!("no {what}") } else { format!("{what} only: {}", n.join(", ")) })
+    };
+    out.extend(only("MCP servers", &role.mcp));
+    out.extend(only("plugins", &role.plugins));
+    for skill in skills {
+        out.push(match (skill.required, skill.files.is_empty()) {
+            (true, _) | (false, true) => format!("skill `{}`: you must have it already", skill.name),
+            (false, false) => format!("skill `{}`: ships {}", skill.name, skill.files.join(", ")),
+        });
+    }
+    out
+}
+
+/// `blocks` with each image standing as its alt text. A shop's images
+/// are not shown yet: they would have to come from the shop itself and
+/// be checked from their bytes, as release notes' are.
+fn without_images(blocks: Vec<NoteBlock>) -> Vec<NoteBlock> {
+    blocks
+        .into_iter()
+        .filter_map(|block| match block {
+            NoteBlock::Image { alt, .. } if alt.trim().is_empty() => None,
+            NoteBlock::Image { alt, .. } => Some(NoteBlock::Paragraph { spans: vec![NoteSpan::Text { text: alt }] }),
+            NoteBlock::Quote { blocks } => Some(NoteBlock::Quote { blocks: without_images(blocks) }),
+            other => Some(other),
+        })
+        .collect()
+}

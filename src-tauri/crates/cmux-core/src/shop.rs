@@ -173,49 +173,7 @@ pub fn parse_team_meta(text: &str) -> Result<TeamMeta, String> {
     Ok(meta)
 }
 
-/// A team's `flow.json`: how it works, as Mirador draws it. Members are
-/// not in it; they come from the team file.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct Flow {
-    /// Outside actors: the person, GitHub, CI.
-    pub actors: Vec<FlowActor>,
-    pub edges: Vec<FlowEdge>,
-    /// In order; each edge is in exactly one.
-    pub phases: Vec<FlowPhase>,
-    pub subagents: Vec<FlowSubagent>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct FlowActor {
-    pub id: String,
-    pub label: String,
-}
-
-/// Who sends to whom: `from` and `to` are a member's name or an actor's id.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct FlowEdge {
-    pub id: String,
-    pub from: String,
-    pub to: String,
-    pub label: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct FlowPhase {
-    pub name: String,
-    /// Edge ids.
-    pub edges: Vec<String>,
-    /// What it repeats until, as `until approved`.
-    #[serde(default, rename = "loop")]
-    pub repeat: Option<String>,
-}
-
-/// A subagent a member is expected to spawn.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct FlowSubagent {
-    pub member: String,
-    pub description: String,
-}
+pub use cmux_protocol::{Flow, FlowActor, FlowEdge, FlowPhase, FlowSubagent};
 
 /// A team folder's `flow.json`, checked against the team's `members`
 /// (as [`crate::teams::seats`] names them): every name in it is a member
@@ -436,7 +394,7 @@ fn browse_in(shop: &Shop, cache: &Path) -> Result<BrowsedShop, String> {
 /// that it depends on the shop alone: the reader fills them from its own
 /// `builtins`. A member with a harness, or on a role that is not one of
 /// them, is left as the index has it.
-fn with_builtin_roles(teams: &mut [ShopTeam], builtins: &[AgentRole]) {
+pub(crate) fn with_builtin_roles(teams: &mut [ShopTeam], builtins: &[AgentRole]) {
     for member in teams.iter_mut().flat_map(|t| t.members.iter_mut()) {
         if member.harness.is_some() {
             continue;
@@ -3157,6 +3115,71 @@ Then give the planner the task.
         assert_eq!(check.problems, ["index.json: a link, not a file"]);
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "mine");
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// The Shop pane's detail of a team, from a fetched remote: what its
+    /// members may do first, then its prompts, README, flow, cost and
+    /// the install's plan.
+    #[test]
+    fn a_shop_teams_detail_says_what_it_may_do_first() {
+        let dir = shop_for("detail");
+        let root = dir.parent().unwrap().to_path_buf();
+        let account = root.join("account/skills/pdf");
+        std::fs::create_dir_all(account.join("scripts")).unwrap();
+        std::fs::write(account.join("SKILL.md"), "# pdf\n").unwrap();
+        std::fs::write(account.join("scripts/fill.sh"), "echo fill\n").unwrap();
+        let extra = "model: claude-opus-5-5\nmcp: [github]\nskills: [pdf]\ntools:\n  allow: [\"Edit\", \"Bash(git push *)\"]\n  deny: [\"Bash(rm *)\"]\n";
+        let bundle = pair(&[("boss", true), ("helper", false)], extra);
+        let sources = SkillSources { accounts: vec![root.join("account")], ..Default::default() };
+        let skills = skills_to_publish(&bundle, &sources).unwrap();
+        publish_team(&dir, &bundle, &skills, Bump::Patch, Some("A pair")).unwrap();
+        std::fs::write(dir.join("teams/pair/README.md"), "# Pair\n\nIt pushes.\n\n![how it works](https://x.example/flow.png)\n").unwrap();
+        git(&dir, &["init", "-q", "-b", "main"]);
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "shop"]);
+        git(&root, &["clone", "-q", "--bare", "acme-teams", "origin.git"]);
+        let fetched = fetch_into(&url(&root.join("origin.git")), &root.join("cache"), MAX_SHOP_BYTES).unwrap();
+        let places = Places { repo: None, global: root.join("config") };
+        let detail = || {
+            crate::shop_team::detail_in(&fetched, Some("acme".into()), "https://x.example/shop", "pair", &places, ("mira", 1.0)).unwrap()
+        };
+
+        let d = detail();
+        assert_eq!((d.shop.as_deref(), d.commit.as_str(), d.team.name.as_str()), (Some("acme"), fetched.commit.as_str(), "pair"));
+        let boss = &d.members[0];
+        assert_eq!((boss.name.as_str(), boss.model.as_deref(), boss.builtin), ("boss", Some("claude-opus-5-5"), false));
+        assert_eq!(
+            boss.risks,
+            [
+                "may push without asking: Bash(git push *)",
+                "may edit files without asking: Edit",
+                "MCP servers only: github",
+                "skill `pdf`: ships SKILL.md, scripts/fill.sh",
+            ]
+        );
+        assert_eq!((boss.allow.len(), boss.deny.as_slice()), (2, &["Bash(rm *)".to_string()][..]));
+        assert!(boss.prompt.contains("You are boss."), "{}", boss.prompt);
+        assert_eq!(d.members[1].name, "helper");
+
+        // The README as blocks, its image only as its alt text.
+        assert!(matches!(&d.readme[0], cmux_protocol::NoteBlock::Heading { level: 1, .. }));
+        assert!(!d.readme.iter().any(|b| matches!(b, cmux_protocol::NoteBlock::Image { .. })));
+        let alt = cmux_protocol::NoteBlock::Paragraph { spans: vec![cmux_protocol::NoteSpan::Text { text: "how it works".into() }] };
+        assert!(d.readme.contains(&alt), "{:?}", d.readme);
+        // The flow publish wrote: from the person to the lead, the lead to the other.
+        assert_eq!(d.flow.edges.iter().map(|e| (e.from.as_str(), e.to.as_str())).collect::<Vec<_>>(), [("person", "boss"), ("boss", "helper")]);
+        // Priced, as `team cost` prices it.
+        let cost = d.cost.as_ref().expect("a cost");
+        assert!(cost.start_usd.is_some_and(|usd| usd > 0.0) && d.cost_problem.is_none(), "{cost:?}");
+
+        use cmux_protocol::PlannedState::{New, Same};
+        assert!(d.plan.files.iter().all(|f| f.state == New) && d.plan.skills.iter().all(|f| f.state == New));
+        assert_eq!(d.plan.skills.len(), 2);
+        let files = team_in(&fetched.dir, "pair").unwrap();
+        crate::team_bundle::install(&files.bundle, &files.skills, &places, RoleSource::Global, None).unwrap();
+        let d = detail();
+        assert!(d.plan.files.iter().all(|f| f.state == Same) && d.plan.skills.iter().all(|f| f.state == Same));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A role's skill ships from the first place that has it: the

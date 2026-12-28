@@ -984,6 +984,7 @@ mira shop list                                   # name and URL, the official on
 mira shop add git@git.example.com:platform/teams.git
 mira shop remove platform-teams
 mira team browse                                 # every shop's teams; or one: mira team browse mirador-teams
+mira team show mirador-teams/omakase-claude      # what it may do, its members, cost, flow, README and plan
 mira team install mirador-teams/omakase-claude   # the plan; --yes installs it
 mira team install https://git.example.com/me/teams squad   # from a shop not added
 mira shop new acme-teams                         # a new shop, with its CI; --name --description --license --maintainer
@@ -1012,6 +1013,20 @@ or read shows its error and the others still print; the exit code is
 then 1. Over the socket: `{"cmd":"team_browse","shop":null}` answers
 `browsed`, an entry per shop with `name`, `url`, `commit` and `teams`,
 or `error`.
+
+`team show` (`<shop>/<team>`, or a URL and a team, as for `team
+install`) fetches the shop and prints, from the team's own folder at
+that commit, what you would want to read before installing it. First,
+per member, what its role allows: each command it may run without
+asking, a push or a merge first; a Codex profile, which can turn
+Codex's sandbox and approvals off; and the MCP servers, plugins and
+skills it keeps, with each shipped skill's files. Then the members with
+their harness and model, what the team's prompts cost (as `team cost`
+estimates it, from the team's own roles and the built-ins, nothing of
+yours), the flow a phase at a time, the README as plain text (an image
+shows only as its alt text), and the plan `team install` would show.
+`--json` prints `detail`, as `{"cmd":"shop_team","from":"mirador-teams","team":"omakase-claude"}`
+answers it, each role's full file in its member's `prompt`.
 
 `team install` fetches the shop, reads the team's own folder and checks
 that the index says what it does (the folder's files are what is

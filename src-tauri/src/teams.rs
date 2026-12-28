@@ -336,6 +336,21 @@ pub fn team_install(
     }))
 }
 
+/// What the Shop pane shows of team `team` of the shop `from` (a listed
+/// shop's name, or a URL), fetched now: its plan an install into
+/// `pane_id`'s places, as [`team_install`] without `yes`.
+pub fn shop_team(
+    state: &AppState,
+    from: &str,
+    team: &str,
+    pane_id: Option<String>,
+) -> Result<cmux_protocol::ShopTeamDetail, String> {
+    let shops = cmux_core::config::shops_in(&crate::settings::saved_config()?);
+    let places = places_of(state, pane_id.as_deref());
+    let warn_usd = state.config.lock().unwrap().team_cost_warn_usd;
+    cmux_core::shop_team::detail(&shops, from, team, &places, &mira_for_prompt(), warn_usd)
+}
+
 /// Installs `bundle`, then checks the team as starting it from `cwd`
 /// would, so a role it cannot start with (an effort its model does not
 /// take) is said now, not at the first start: that is the second value.
