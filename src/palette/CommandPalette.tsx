@@ -345,7 +345,9 @@ export function CommandPalette() {
           tooltip: t.remote ?? undefined,
           run: () => {
             const pane = focusedPane();
-            startHere(pane, { team: t.name }, `Start team ${t.name}`, (place) => startTeam(t.name, null, pane, place));
+            startHere(pane, { team: t.name }, `Start team ${t.name}`, (place, _on, skills) =>
+              startTeam(t.name, null, pane, place, skills),
+            );
           },
         })),
       ],
@@ -573,6 +575,55 @@ export function CommandPalette() {
       ],
     };
   }, [pending, chosen, pathCrumb, query, listed, listKey, begun]);
+  // A team start that would set up skills in the project, asked once its
+  // place is chosen (`startHere`): what Rust found of each, then add,
+  // start without, or cancel. The diffs are too long for a row; the CLI
+  // prints them.
+  const pendingSkills = useUiStore((s) => s.skills);
+  const skillsStep = useMemo<Step | null>(() => {
+    if (!pendingSkills) return null;
+    const { question: q, go } = pendingSkills;
+    const refused = q.problem ?? q.skills.find((s) => s.state === "refused")?.problem ?? null;
+    const differs = q.skills.some((s) => s.state === "differs");
+    const state = (s: (typeof q.skills)[number]) =>
+      s.state === "missing"
+        ? "new"
+        : s.state === "differs"
+          ? `differs: ${s.files.length} file${s.files.length === 1 ? "" : "s"}`
+          : `can't add: ${s.problem ?? ""}`;
+    return {
+      id: "skills",
+      title: "Skills",
+      hint: "",
+      group: "agents",
+      crumb: pendingSkills.label,
+      placeholder: "Add the skills to this project?",
+      empty: "No matching answer",
+      unranked: true,
+      entries: [
+        {
+          id: "skills:add",
+          title: "Add the skills",
+          hint: refused
+            ? `can't: ${refused}`
+            : `into ${q.project}/.claude/skills${differs ? " · `mira team start` prints the diffs" : ""}`,
+          tooltip: refused ?? undefined,
+          disabled: refused !== null,
+          run: () => go("add"),
+        },
+        { id: "skills:skip", title: "Start without them", run: () => go("skip") },
+        { id: "skills:cancel", title: "Cancel", hint: "start nothing", run: () => {} },
+        ...q.skills.map((s) => ({
+          id: `skills:skill:${s.name}`,
+          title: `Skill ${s.name}`,
+          hint: state(s),
+          tooltip: s.files.map((f) => f.file).join(", ") || undefined,
+          disabled: true,
+          run: () => {},
+        })),
+      ],
+    };
+  }, [pendingSkills]);
   // A choice's values, the one in effect marked, each written as it is
   // picked; and back to the default when the file sets it.
   const reset = (s: SettingRow) =>
@@ -646,6 +697,8 @@ export function CommandPalette() {
   const step =
     stepId === "setting"
       ? (choiceStep ?? typedSettingStep)
+      : stepId === "skills"
+      ? skillsStep
       : stepId === "where"
       ? whereStep
       : stepId === "path"
@@ -791,10 +844,11 @@ export function CommandPalette() {
     inputRef.current?.focus();
   };
   const back = () => {
-    // Back from Where is no choice at all: the start is dropped. Back
+    // Back from Where, or from Skills, is no choice at all: the start is
+    // dropped. Back
     // from Path is back to Where when it was asked; from a typed path,
     // back to Path.
-    if (step?.id === "where") return close();
+    if (step?.id === "where" || step?.id === "skills") return close();
     if (step?.id === "path") {
       if (pending?.first !== "where") return close();
       setChoice(null);
@@ -831,7 +885,7 @@ export function CommandPalette() {
     // Where's and Path's rows are a choice for one start, not commands to
     // run again.
     // Nor is a setting's new value: the next time, its value differs.
-    const once = ["where", "path", "path-typed", "setting"].includes(step?.id ?? "") || row.entry.id.startsWith("setting:");
+    const once = ["where", "path", "path-typed", "skills", "setting"].includes(step?.id ?? "") || row.entry.id.startsWith("setting:");
     if (!once) rememberRecent(row.entry.id.replace(/^deep:/, ""));
     close();
     row.entry.run();

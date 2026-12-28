@@ -1198,13 +1198,40 @@ export const roleHint = (r: AgentRole): string =>
 /** Starts a team in a tab of its own; `task` goes to its lead. `place`
  *  is the Where step's choice (null: here, in `paneId`'s directory): on a
  *  remote every member runs there; in a folder here, the team that folder
- *  sees, working there. */
+ *  sees, working there. `skills` answers `teamSkillsQuestion`: without
+ *  one when it is needed, the start is refused. */
 export const startTeam = (
   team: string,
   task: string | null,
   paneId: string | null,
   place: StartPlace | null = null,
-) => invoke<string>("start_team", { team, task, paneId, place });
+  skills: SkillsAnswer | null = null,
+) => invoke<string>("start_team", { team, task, paneId, place, skills });
+
+/** Whether a team start sets up the skills its team brings in the
+ *  project (`cmux_protocol::SkillsAnswer`). */
+export type SkillsAnswer = "add" | "skip";
+/** What a team start asks before it starts (`cmux_protocol::TeamSkillsQuestion`). */
+export interface TeamSkillsQuestion {
+  team: string;
+  /** The start's repository root, else its folder. */
+  project: string;
+  skills: SkillAsked[];
+  /** Why the team's copy of its skills cannot be read: no add then. */
+  problem: string | null;
+}
+export interface SkillAsked {
+  name: string;
+  state: "missing" | "differs" | "refused";
+  /** For `differs`: each file the project lacks or has otherwise. */
+  files: { file: string; missing: boolean; diff: string | null }[];
+  /** For `refused`: the link in the way. */
+  problem: string | null;
+}
+/** What starting `team` at `place` asks about its skills, or null when
+ *  nothing does (a remote start never does). */
+export const teamSkillsQuestion = (team: string, paneId: string | null, place: StartPlace | null) =>
+  invoke<TeamSkillsQuestion | null>("team_skills_question", { team, paneId, place });
 
 /** What a team tells its members, in estimated tokens, and the least that
  *  costs per turn (`cmux_protocol::TeamWeight`). A lower bound: the

@@ -672,6 +672,7 @@ mira team start squad "add OAuth"        # a tab of its own; the task goes to th
 mira team start squad --host prod --dir /srv/app "add OAuth"   # every member on prod (see section 8)
 mira team start squad --on prod --dir ~/api "add OAuth"   # a saved computer, in another directory there
 mira team start squad --cwd ../api "add OAuth"   # in another folder here, with the team it sees
+mira team start squad --skills add|skip "add OAuth"   # set up the skills it brings in the project, or start without
 mira team list                           # running teams: each member's state and pane
 mira team add reviewer [--name gate] [task…]  # another member, beside this pane; the task is its first message
 mira team restart [member…]              # bring back exited or closed members
@@ -695,6 +696,26 @@ relative folder is from where `mira` runs, as for any path you type; a
 folder that is not there is refused and opens nothing. It is a folder on
 this computer, so it goes with none of `--host`, `--dir` or `--on`; a
 directory on a saved computer is `--on <name> --dir <path>`.
+
+A team installed from a shop can bring skills (`skills/<skill>/` beside
+its team file). A start on this computer sets up the ones a member's
+role names in the project's `.claude/skills/`, where Claude Code finds
+them: the project is the start's repository root, else its folder. A
+skill there is open to every Claude Code session in the project, so the
+start asks first. Without `--skills`, it is refused before any pane
+opens, with each skill and what the project has of it: new, differs
+(each file, with a diff of a text one, from the project's to the
+team's), or refused (a link on the way, never written through). Then
+`--skills add` writes the team's files, replacing those that differ
+and deleting nothing, and `--skills skip` starts without them. The
+answer is remembered for the project and the team, and holds while the
+team's skills stay the same. A remembered add never replaces a skill
+that differs, which may be your own edits: that start asks again. A
+skill the team carries and no role names is never set up, and neither
+is a plugin's. A start on a remote sets up none. In the app, the
+palette asks the same after Path: Add the skills, Start without them,
+or Cancel. Over the socket, `"skills": "add"` or `"skip"` on
+`team_start`.
 
 `team cost` estimates, before a team starts, what its prompts cost — the
 team the calling pane's directory sees, refused as `team start` would
@@ -1004,8 +1025,9 @@ looks. The plan lists every file of them, scripts included, as new, the
 same or a conflict, and a conflict refuses the install as any other
 file's does; the files' executable bits are not carried. A plugin's
 skill is only required, as `plugin:skill` in `requiredSkills`: the user
-must have that plugin, and Mirador never copies or sets one up. The
-installed skills are not given to the team's agents yet. With
+must have that plugin, and Mirador never copies or sets one up. A
+start sets the installed skills up in the project, asking first (see
+`team start`). With
 `--yes`, once installed, a pin is written beside the team file,
 `<teams dir>/<team>.shop.json` (the installed name, after `--rename`):
 `{"url", "commit", "path", "version"}`, what a later update compares

@@ -64,8 +64,8 @@ export function EmptyWall({ tab }: { tab: TabSnapshot }) {
                 <button
                   className="empty-wall-link"
                   onClick={() =>
-                    startHere(pane, { team: t.name }, `Start team ${t.name}`, (place) =>
-                      startTeam(t.name, null, pane, place),
+                    startHere(pane, { team: t.name }, `Start team ${t.name}`, (place, _on, skills) =>
+                      startTeam(t.name, null, pane, place, skills),
                     )
                   }
                 >

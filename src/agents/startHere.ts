@@ -1,4 +1,4 @@
-import { Harness, StartPlace, startPlaces } from "../bindings";
+import { Harness, SkillsAnswer, StartPlace, startPlaces, teamSkillsQuestion } from "../bindings";
 import { reportFailure, useUiStore } from "../state/uiStore";
 
 /** What is started: a role, a plain harness, or a team. */
@@ -23,16 +23,30 @@ export interface StartWhat {
  * is the step's crumb and names a failure in the error bar. `run` starts
  * it at the place chosen (Rust resolves it: a host never comes from the
  * page), and `on` names that place when it is a remote ("on box"); a
- * failure it does not handle itself goes to the error bar.
+ * failure it does not handle itself goes to the error bar. A team whose
+ * start would set up skills in the project (`team_skills_question`, Rust's
+ * decision) is then asked in the palette's Skills step, and `run` gets
+ * the answer; otherwise it gets none.
  */
 export function startHere(
   pane: string | null,
   what: StartWhat,
   label: string,
-  run: (place: StartPlace, on: string | null) => Promise<unknown>,
+  run: (place: StartPlace, on: string | null, skills: SkillsAnswer | null) => Promise<unknown>,
 ) {
-  const start = (place: StartPlace, on: string | null = null) =>
-    void run(place, on).catch((e) => reportFailure(label, e));
+  const go = (place: StartPlace, on: string | null, skills: SkillsAnswer | null) =>
+    void run(place, on, skills).catch((e) => reportFailure(label, e));
+  const start = (place: StartPlace, on: string | null = null) => {
+    const team = what.team;
+    if (!team) return go(place, on, null);
+    teamSkillsQuestion(team, pane, place).then(
+      (question) =>
+        question
+          ? useUiStore.getState().askSkills({ label, question, go: (answer) => go(place, on, answer) })
+          : go(place, on, null),
+      (e) => reportFailure(label, e),
+    );
+  };
   startPlaces(pane, what.role ?? null, what.harness ?? null, what.team ?? null).then(
     (places) => {
       const remote = places.paneRemote !== null || places.computers.length > 0 || places.configProblem !== null;
