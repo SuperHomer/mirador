@@ -113,20 +113,26 @@ pub(crate) fn detail_in(
 
 /// What `role` may do that a person should read before installing it,
 /// only as its file says: each rule it allows without asking, the most
-/// far-reaching first (a push, a merge, any command, an edit), a Codex
+/// far-reaching first (any command, which takes in the rest, then a push,
+/// a merge, a command, an edit), a Codex
 /// profile, which can turn Codex's sandbox and approvals off, and the
 /// MCP servers, plugins and skills it keeps.
-fn risks(role: &AgentRole, skills: &[ShopSkillDetail]) -> Vec<String> {
+pub(crate) fn risks(role: &AgentRole, skills: &[ShopSkillDetail]) -> Vec<String> {
     let mut allowed: Vec<(u8, String)> = role
         .tools
         .iter()
         .flat_map(|t| &t.allow)
         .map(|rule| {
-            let bash = rule.strip_prefix("Bash").map(|r| r.trim_start_matches('(').trim_end_matches(')').trim());
+            // The Bash tool itself, not another whose name starts so
+            // (BashOutput).
+            let bash = match rule.as_str() {
+                "Bash" => Some(""),
+                _ => rule.strip_prefix("Bash(").and_then(|r| r.strip_suffix(')')).map(str::trim),
+            };
             let (rank, what) = match bash {
-                Some(command) if command.contains("git push") => (0, "may push without asking"),
-                Some(command) if command.contains("merge") => (1, "may merge without asking"),
-                Some("" | "*") => (2, "may run any command without asking"),
+                Some("" | "*") => (0, "may run any command without asking"),
+                Some(command) if command.contains("git push") => (1, "may push without asking"),
+                Some(command) if command.contains("merge") => (2, "may merge without asking"),
                 Some(_) => (3, "may run without asking"),
                 None if ["Edit", "Write", "MultiEdit", "NotebookEdit"].iter().any(|t| rule.starts_with(t)) => {
                     (4, "may edit files without asking")

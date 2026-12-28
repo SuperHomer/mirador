@@ -3161,6 +3161,17 @@ Then give the planner the task.
         assert!(boss.prompt.contains("You are boss."), "{}", boss.prompt);
         assert_eq!(d.members[1].name, "helper");
 
+        // Any command takes in a push; a tool merely named Bash… is not Bash.
+        let role = |allow: &str| AgentRole {
+            tools: Some(cmux_protocol::ToolRules { allow: allow.split(',').map(String::from).collect(), deny: vec![] }),
+            ..Default::default()
+        };
+        let lines = crate::shop_team::risks(&role("BashOutput,Bash(git push *),Bash"), &[]);
+        assert_eq!(
+            lines,
+            ["may run any command without asking: Bash", "may push without asking: Bash(git push *)", "allowed without asking: BashOutput"]
+        );
+
         // The README as blocks, its image only as its alt text.
         assert!(matches!(&d.readme[0], cmux_protocol::NoteBlock::Heading { level: 1, .. }));
         assert!(!d.readme.iter().any(|b| matches!(b, cmux_protocol::NoteBlock::Image { .. })));
