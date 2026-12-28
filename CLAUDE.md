@@ -356,9 +356,11 @@ inconsistency reviewers will notice.
   come back *idle*; relaunching must never re-run `npm test` or silently
   reopen an SSH session. A keypress does it. (Agent panes are the
   exception — see `agents::restore_pane`. So is the Shop pane, which
-  fetches on restore as when opened: its git runs with
-  `GIT_TERMINAL_PROMPT=0` and its ssh with `BatchMode=yes`, so a shop
-  that needs credentials fails instead of prompting.)
+  fetches on restore as when opened: git's and ssh's own prompts are
+  off (`GIT_TERMINAL_PROMPT=0`, `BatchMode=yes`), so a shop that needs
+  a password fails instead of asking. A credential helper or an ssh
+  agent that asks per use can still show its own dialog for a private
+  shop.)
 - **A terminal is drawn in one place.** The agent wall shows agents by
   *moving* each pane's xterm element into its tile (`lendTerminal` in
   `terminal/registry.ts`) and back when its own pane shows again — not a
