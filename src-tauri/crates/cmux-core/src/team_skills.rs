@@ -15,7 +15,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use cmux_protocol::RoleCatalog;
+use cmux_protocol::{RoleCatalog, RoleSource};
 use serde::{Deserialize, Serialize};
 
 use crate::roles::is_name;
@@ -164,8 +164,12 @@ fn plan_of(catalog: &RoleCatalog, team: &str, cwd: &Path) -> Result<(SkillsPlan,
         .filter(|s| is_name(s))
         .collect();
     let project = cwd.to_str().and_then(crate::git::find_repo_root).unwrap_or_else(|| cwd.to_path_buf());
-    let teams_dir = Path::new(&t.path).parent().unwrap_or(Path::new(""));
-    let carried = std::fs::symlink_metadata(teams_dir.join(team).join("skills")).is_ok();
+    // A built-in team's path names no file on disk: read against the
+    // process's directory, it could find any folder there.
+    let team_file = Path::new(&t.path);
+    let installed = t.source != RoleSource::Builtin && team_file.is_absolute();
+    let teams_dir = team_file.parent().unwrap_or(Path::new(""));
+    let carried = installed && std::fs::symlink_metadata(teams_dir.join(team).join("skills")).is_ok();
     let files: Vec<SkillFile> = if named.is_empty() || !carried {
         Vec::new()
     } else {
@@ -243,7 +247,9 @@ fn no_link_on_the_way(project: &Path, path: &Path) -> Result<(), String> {
 
 /// Writes `bytes` at `path` in `project`, the folders on the way made one
 /// at a time and checked, and the file replaced by a rename, which
-/// replaces a link rather than writing through it.
+/// replaces a link rather than writing through it. The temp file is made
+/// new: anything at its name, which a cloned repository could plant as a
+/// link, refuses the write and is left as it is.
 fn write_file(project: &Path, path: &Path, bytes: &[u8]) -> Result<(), String> {
     no_link_on_the_way(project, path)?;
     let dir = path.parent().expect("a file in a folder");
@@ -263,7 +269,12 @@ fn write_file(project: &Path, path: &Path, bytes: &[u8]) -> Result<(), String> {
     }
     let name = path.file_name().expect("a file name").to_string_lossy();
     let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path)).map_err(|e| {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::io::Write::write_all(&mut file, bytes).and_then(|()| std::fs::rename(&tmp, path)).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         format!("{}: {e}", path.display())
     })
@@ -383,6 +394,21 @@ mod tests {
         assert_eq!(start.plan.project, plain, "outside a repository, the folder itself");
     }
 
+    /// A built-in team's path is no file: nothing is read beside it.
+    #[test]
+    fn a_built_in_team_sets_up_nothing() {
+        let s = setup("builtin");
+        for change in [
+            (|t: &mut cmux_protocol::AgentTeam| t.source = RoleSource::Builtin) as fn(&mut cmux_protocol::AgentTeam),
+            |t| t.path = "teams/squad.md".into(),
+        ] {
+            let mut catalog = s.catalog();
+            change(catalog.teams.iter_mut().find(|t| t.name == "squad").unwrap());
+            let start = skills_for_start_in(&catalog, "squad", &s.project, &s.root.join("answers.json")).unwrap();
+            assert_eq!(start.plan.skills, Vec::new());
+        }
+    }
+
     #[test]
     fn a_skill_is_the_same_or_differs_file_by_file() {
         let s = setup("states");
@@ -441,6 +467,15 @@ mod tests {
         assert!(matches!(s.start().plan.skills[0].state, SkillState::Refused(_)));
         assert!(apply(&s.catalog(), "squad", &s.project, &["pdf".into()]).is_err());
         assert!(!elsewhere.join("SKILL.md").exists());
+
+        // A link at the temp file's name, which is known ahead.
+        std::fs::remove_file(s.skill().join("SKILL.md")).unwrap();
+        let planted = elsewhere.join("planted");
+        std::os::unix::fs::symlink(&planted, s.skill().join(format!(".SKILL.md.{}.tmp", std::process::id()))).unwrap();
+        assert!(apply(&s.catalog(), "squad", &s.project, &["pdf".into()]).is_err());
+        assert!(!planted.exists(), "written behind the planted link");
+        assert!(!s.skill().join("SKILL.md").exists());
+        assert!(std::fs::symlink_metadata(s.skill().join(format!(".SKILL.md.{}.tmp", std::process::id()))).is_ok(), "left as it is");
     }
 
     #[test]
