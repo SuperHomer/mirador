@@ -161,13 +161,19 @@ export function ShopPane({ paneId, focused, idle }: Props) {
                   <button onClick={() => setAdding(true)}>+ Add a shop…</button>
                 )}
               </div>
-              {(shops ?? [])
-                .filter((shop) => shop.error)
-                .map((shop) => (
+              {(shops ?? []).map((shop) =>
+                shop.error ? (
                   <p key={shop.name} className="shop-error" title={shop.url}>
                     <strong>{shop.name}</strong> {shop.error}
                   </p>
-                ))}
+                ) : (
+                  shop.teams.length === 0 && (
+                    <p key={shop.name} className="shop-note" title={shop.url}>
+                      {shop.name}: no teams yet
+                    </p>
+                  )
+                ),
+              )}
               {idle ? (
                 <div className="shop-idle">
                   <button className="primary" onClick={() => void wakeShop(paneId)}>
@@ -176,7 +182,7 @@ export function ShopPane({ paneId, focused, idle }: Props) {
                 </div>
               ) : shops === null ? (
                 !listError && <p className="editor-empty">Fetching the shops…</p>
-              ) : shops.every((shop) => shop.teams.length === 0) ? (
+              ) : shops.length === 0 ? (
                 <p className="shop-note">No teams yet</p>
               ) : (
                 <div className="shop-cards">
@@ -204,8 +210,7 @@ export function ShopPane({ paneId, focused, idle }: Props) {
 const harnessLabel = (h: string) => (HARNESS_LABEL as Record<string, string>)[h] ?? h;
 
 /** One team in the grid: what it is, whose it is, who is in it and on
- *  what. Its shop's `official` is missing from an older app's answer,
- *  which is the same as not official. */
+ *  what. */
 function TeamCard({ shop, team, onPick }: { shop: BrowsedShop; team: ShopTeam; onPick: () => void }) {
   const members = team.members.map((m) => (m.lead ? `${m.name} (lead)` : m.name)).join(", ");
   const runs = [team.harnesses.map(harnessLabel).join(", "), team.models.join(", ")].filter(Boolean).join(" · ");
