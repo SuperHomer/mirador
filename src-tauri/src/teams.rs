@@ -361,6 +361,7 @@ pub fn browse(shop: Option<String>) -> Result<Vec<cmux_protocol::BrowsedShop>, S
                 cmux_core::shop::browse(shop).unwrap_or_else(|error| cmux_protocol::BrowsedShop {
                     name: shop.name.clone(),
                     url: shop.url.clone(),
+                    official: cmux_core::shop::is_official(&shop.name),
                     commit: None,
                     teams: Vec::new(),
                     error: Some(error),

@@ -1822,6 +1822,8 @@ export interface ShopTeam {
 export interface BrowsedShop {
   name: string;
   url: string;
+  /** It is the official shop: reviewed there, never safe for it. */
+  official: boolean;
   commit: string | null;
   teams: ShopTeam[];
   error: string | null;

@@ -4941,6 +4941,7 @@ mod tests {
             cmux_protocol::BrowsedShop {
                 name: "mirador-teams".into(),
                 url: "https://github.com/SuperHomer/mirador-teams".into(),
+                official: true,
                 commit: Some("02e6eae0123456789abcdef0123456789abcdef0".into()),
                 teams: vec![team],
                 error: None,
@@ -4948,6 +4949,7 @@ mod tests {
             cmux_protocol::BrowsedShop {
                 name: "acme".into(),
                 url: "git@git.acme.example:teams.git".into(),
+                official: false,
                 commit: None,
                 teams: Vec::new(),
                 error: Some("fatal: Could not read from remote repository.\nThe host refused ssh: …".into()),

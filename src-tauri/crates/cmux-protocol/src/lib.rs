@@ -2641,6 +2641,9 @@ pub struct ShopTeam {
 pub struct BrowsedShop {
     pub name: String,
     pub url: String,
+    /// It is the official shop: reviewed there, never safe for it.
+    #[serde(default)]
+    pub official: bool,
     #[serde(default)]
     pub commit: Option<String>,
     #[serde(default)]

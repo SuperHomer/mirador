@@ -25,6 +25,13 @@ use crate::team_bundle::{Bundle, SkillFile, MAX_TEXT};
 pub const OFFICIAL_NAME: &str = "mirador-teams";
 pub const OFFICIAL_URL: &str = "https://github.com/SuperHomer/mirador-teams";
 
+/// The shop listed as `name` is the official one. The name decides:
+/// `config::shops_in` lists the official shop first and drops a saved
+/// one under its name, so no other URL is ever listed as it.
+pub fn is_official(name: &str) -> bool {
+    name == OFFICIAL_NAME
+}
+
 /// The shop format this Mirador reads: `miradorShop`, `miradorShopIndex`.
 const VERSION: u64 = 1;
 
@@ -407,7 +414,13 @@ fn browse_in(shop: &Shop, cache: &Path) -> Result<BrowsedShop, String> {
         .filter_map(|(_, name, text)| crate::roles::parse_role(&name, text).ok().map(|(role, _)| role))
         .collect();
     with_builtin_roles(&mut teams, &builtins);
-    Ok(BrowsedShop { name: shop.name.clone(), url: shop.url.clone(), commit: Some(commit), teams, error: None })
+    Ok(BrowsedShop {
+        name: shop.name.clone(),
+        url: shop.url.clone(),
+        official: is_official(&shop.name),
+        commit: Some(commit), teams,
+        error: None,
+    })
 }
 
 /// An index has no harness or model for a member on a built-in role, so
@@ -2448,6 +2461,7 @@ Then give the planner the task.
         let shop = Shop { name: "mirador-teams".into(), url: url(&origin) };
         let browsed = browse_in(&shop, &root.join("cache")).unwrap();
         assert_eq!((browsed.name.as_str(), browsed.error.as_deref()), ("mirador-teams", None));
+        assert!(browsed.official);
         assert_eq!(browsed.commit, Some(git(&origin, &["rev-parse", "HEAD"])));
         assert_eq!(browsed.teams.len(), 1);
         let planner = crate::builtin::of("roles").find(|(_, name, _)| name == "omakase-planner").unwrap();
@@ -2456,6 +2470,8 @@ Then give the planner the task.
         assert_eq!((members[0].harness.as_deref(), members[0].model.clone()), (Some("claude"), planner.model));
         assert_eq!((members[2].harness.as_deref(), members[2].model.as_deref()), (Some("claude"), Some("claude-fable-5-2")));
         assert_eq!(browsed.teams[0].models, ["claude-fable-5-2"], "nothing else recomputed");
+        let other = Shop { name: "acme".into(), url: url(&origin) };
+        assert!(!browse_in(&other, &root.join("cache")).unwrap().official, "the name decides, not the content");
         let _ = std::fs::remove_dir_all(&root);
     }
 

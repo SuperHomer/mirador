@@ -101,7 +101,7 @@ pub(crate) fn detail_in(
         })
         .collect();
     Ok(ShopTeamDetail {
-        official: shop.as_deref() == Some(crate::shop::OFFICIAL_NAME),
+        official: shop.as_deref().is_some_and(crate::shop::is_official),
         shop,
         url: url.into(),
         commit: fetched.commit.clone(),
