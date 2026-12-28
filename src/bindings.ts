@@ -836,6 +836,7 @@ export interface WorkspaceSnapshot {
   usagePanes: UsagePaneInfo[];
   gpuPanes: GpuPaneInfo[];
   computersPanes: ComputersPaneInfo[];
+  shopPanes: ShopPaneInfo[];
   agents: AgentInfo[];
   view: View;
   camera: Camera;
@@ -1335,6 +1336,11 @@ export interface ComputersPaneInfo {
   paneId: string;
 }
 
+/** The shop pane: at most one, showing the shops and their teams. */
+export interface ShopPaneInfo {
+  paneId: string;
+}
+
 /** The settings pane: at most one, showing mirador.json's settings. */
 export interface SettingsPaneInfo {
   paneId: string;
@@ -1799,6 +1805,78 @@ export interface Computer {
 }
 /** The computers mirador.json lists, or why it cannot be read. */
 export const listComputers = () => invoke<Computer[]>("list_computers");
+/** One team of a shop, as its index lists it (`cmux_protocol::ShopTeam`). */
+export interface ShopTeam {
+  name: string;
+  description: string;
+  version: string;
+  license: string;
+  path: string;
+  members: { name: string; role: string; harness?: string; model?: string; lead: boolean }[];
+  harnesses: string[];
+  models: string[];
+}
+/** A shop's teams at the commit fetched, or why it could not be read. */
+export interface BrowsedShop {
+  name: string;
+  url: string;
+  commit: string | null;
+  teams: ShopTeam[];
+  error: string | null;
+}
+/** A shop team's flow.json (`cmux_protocol::Flow`). */
+export interface Flow {
+  actors: { id: string; label: string }[];
+  edges: { id: string; from: string; to: string; label: string }[];
+  phases: { name: string; edges: string[]; loop?: string | null }[];
+  subagents: { member: string; description: string }[];
+}
+/** Everything the shop pane shows of one team (`cmux_protocol::ShopTeamDetail`). */
+export interface ShopTeamDetail {
+  shop: string | null;
+  /** The official shop: reviewed there, never safe for it. */
+  official: boolean;
+  url: string;
+  commit: string;
+  team: ShopTeam;
+  requiredSkills: string[];
+  members: ShopMemberDetail[];
+  cost: TeamWeight | null;
+  costProblem: string | null;
+  flow: Flow;
+  readme: NoteBlock[];
+  plan: TeamImportPlan;
+}
+export interface ShopMemberDetail {
+  name: string;
+  role: string;
+  builtin: boolean;
+  harness: Harness;
+  model: string | null;
+  effort: string | null;
+  /** What is risky in its role, most telling first. */
+  risks: string[];
+  allow: string[];
+  deny: string[];
+  /** Only these when set; null is whatever the person has. */
+  mcp: string[] | null;
+  plugins: string[] | null;
+  skills: { name: string; files: string[]; required: boolean }[] | null;
+  /** The role's file, in full. */
+  prompt: string;
+}
+/** Shows the shop pane, or opens one beside `paneId` or in a tab. */
+export const openShop = (paneId: string | null, tab: boolean) => invoke<string>("open_shop", { paneId, tab });
+/** Every shop's teams, each fetched now; a shop that cannot be read says why. */
+export const shopBrowse = () => invoke<BrowsedShop[]>("shop_browse");
+/** Adds the shop at `url`, as `mira shop add` does: its name. */
+export const shopAdd = (url: string) => invoke<string>("shop_add", { url });
+/** What the shop pane shows of team `team` of shop `from`. */
+export const shopTeamDetail = (from: string, team: string, paneId: string | null) =>
+  invoke<ShopTeamDetail>("shop_team_detail", { from, team, paneId });
+/** Installs it, as `mira team install --yes` does. */
+export const shopTeamInstall = (from: string, team: string, paneId: string | null) =>
+  invoke<{ plan: TeamImportPlan; problem: string | null }>("shop_team_install", { from, team, paneId });
 /** Shows the computers pane, or opens one beside `paneId` or in a tab. */
 export const openComputers = (paneId: string | null, tab: boolean) =>
   invoke<string>("open_computers", { paneId, tab });

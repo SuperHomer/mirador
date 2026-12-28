@@ -26,6 +26,7 @@ import {
   openUsage,
   openGpu,
   openComputers,
+  openShop,
   openWhatsNew,
   openInEditor,
   zoomPane,
@@ -351,6 +352,13 @@ export const actions: ActionDef[] = [
     run: () => void setWallView(focusedPane() ?? null, "tasks"),
   },
   {
+    id: "shop",
+    title: "Agents: Browse Shared Teams…",
+    group: "agents",
+    hint: "the shops' teams, read before you install one",
+    run: () => openShopPane(),
+  },
+  {
     id: "agent_editor",
     title: "Agents: Edit Roles, Ways & Teams",
     group: "agents",
@@ -617,6 +625,12 @@ export const actions: ActionDef[] = [
     },
   },
 ];
+
+/** The shops' teams: the one pane, wherever it is, or a new one where the
+ *  editor would open, as Computers does. */
+export function openShopPane() {
+  void openShop(focusedPane() ?? null, opensInTab("editor")).catch((e) => reportFailure("Browse shared teams", e));
+}
 
 /** mirador.json's computers: the one pane, wherever it is, or a new one
  *  where the editor would open, as Settings and Usage do; on a new draft

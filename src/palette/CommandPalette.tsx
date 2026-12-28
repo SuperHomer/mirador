@@ -26,7 +26,7 @@ import {
   setConfigValue,
 } from "../bindings";
 import { acceleratorsByAction, formatAccel } from "../keymap/accelerator";
-import { ActionGroup, actions, openComputersPane, openSettingsSearch } from "../keymap/actions";
+import { ActionGroup, actions, openComputersPane, openSettingsSearch, openShopPane } from "../keymap/actions";
 import { useConfigStore } from "../state/configStore";
 import { reportFailure, useUiStore } from "../state/uiStore";
 import { useWorkspaceStore, activeTab } from "../state/workspaceStore";
@@ -350,6 +350,8 @@ export function CommandPalette() {
             );
           },
         })),
+        // Last: a team someone else wrote, from a shop.
+        { id: "shop:browse", title: "Browse shared teams…", hint: "the shops' teams", run: () => openShopPane() },
       ],
     };
     // ~/.ssh/config aliases.

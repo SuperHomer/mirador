@@ -6892,6 +6892,169 @@ button.tb-line-row:hover {
   color: var(--danger);
 }
 
+/* The shop pane (src/shop): the shops' teams on the left, as the editor
+   lists files; the picked team's detail on the right, read top to bottom,
+   what it may do first. */
+.shop-main {
+  overflow-y: auto;
+}
+
+.shop-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 760px;
+  padding: 0 16px 24px;
+  font-size: 12px;
+}
+
+.shop-detail h3 {
+  margin: 14px 0 2px;
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--subtext);
+}
+
+.shop-description {
+  margin: 0;
+  color: var(--text);
+}
+
+.shop-trust {
+  margin: 0;
+  padding: 6px 10px;
+  border-left: 2px solid var(--warn);
+  background: var(--bg-alt);
+}
+
+.shop-note,
+.shop-quiet {
+  color: var(--subtext);
+}
+
+.shop-note {
+  margin: 0;
+}
+
+.shop-error {
+  margin: 4px 8px;
+  color: var(--danger);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.editor-list .shop-note {
+  margin: 4px 8px;
+  font-size: 12px;
+}
+
+.shop-add {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 8px;
+}
+
+.shop-add input {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+}
+
+.shop-add-buttons,
+.shop-confirm {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.shop-risks {
+  padding: 6px 10px;
+  border: 1px solid var(--surface);
+  border-radius: 6px;
+}
+
+.shop-risks-member,
+.shop-member-name {
+  font-weight: 600;
+}
+
+.shop-risks ul,
+.shop-flow ul,
+.shop-plan {
+  margin: 4px 0 0;
+  padding-left: 18px;
+}
+
+.shop-rules {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.shop-rule {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--surface);
+  overflow-wrap: anywhere;
+}
+
+.shop-rule.deny {
+  color: var(--subtext);
+}
+
+.shop-member summary {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  cursor: pointer;
+}
+
+.shop-member-role,
+.shop-member-runs {
+  color: var(--subtext);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.shop-prompt {
+  margin: 6px 0 8px;
+  padding: 8px 10px;
+  max-height: 320px;
+  overflow: auto;
+  white-space: pre-wrap;
+  background: var(--bg-alt);
+  border-radius: 6px;
+  font-size: 11px;
+}
+
+.shop-flow-name {
+  font-weight: 600;
+}
+
+.shop-plan li {
+  overflow-wrap: anywhere;
+}
+
+.shop-plan-state {
+  display: inline-block;
+  min-width: 56px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.shop-plan-conflict .shop-plan-state {
+  color: var(--danger);
+}
+
+.shop-install {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
 /* Team page (17a): members, fields, then the charter filling the rest. */
 .team-page {
   flex: 1;

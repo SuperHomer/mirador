@@ -17,6 +17,7 @@ import {
   UsagePaneInfo,
   GpuPaneInfo,
   ComputersPaneInfo,
+  ShopPaneInfo,
   WhatsNewPaneInfo,
   closePane,
   focusPane,
@@ -41,6 +42,7 @@ import { SettingsPane } from "../settings/SettingsPane";
 import { UsagePane } from "../usage/UsagePane";
 import { GpuPane } from "../gpu/GpuPane";
 import { ComputersPane } from "../computers/ComputersPane";
+import { ShopPane } from "../shop/ShopPane";
 import { PaneMenu } from "./PaneMenu";
 import { AgentWall } from "../agents/AgentWall";
 import { QueuedLabel } from "../agents/AgentStatusBar";
@@ -118,6 +120,7 @@ export function SplitLayer({
   usagePanes,
   gpuPanes,
   computersPanes,
+  shopPanes,
 }: {
   tab: TabSnapshot;
   /** Drawn as cards on the board. */
@@ -141,6 +144,7 @@ export function SplitLayer({
   usagePanes: UsagePaneInfo[];
   gpuPanes: GpuPaneInfo[];
   computersPanes: ComputersPaneInfo[];
+  shopPanes: ShopPaneInfo[];
 }) {
   // Live ratio overrides while a divider drag is in flight.
   const [overrides, setOverrides] = useState<Map<string, number[]>>(new Map());
@@ -292,6 +296,7 @@ export function SplitLayer({
         const usage = usagePanes.some((u) => u.paneId === p.paneId);
         const gpu = gpuPanes.some((g) => g.paneId === p.paneId);
         const computers = computersPanes.some((c) => c.paneId === p.paneId);
+        const shop = shopPanes.some((s) => s.paneId === p.paneId);
         const hide: React.CSSProperties = hidden
           ? { visibility: "hidden", pointerEvents: "none" }
           : {};
@@ -344,6 +349,8 @@ export function SplitLayer({
                 <GpuPane paneId={p.paneId} focused={focused} />
               ) : computers ? (
                 <ComputersPane paneId={p.paneId} focused={focused} />
+              ) : shop ? (
+                <ShopPane paneId={p.paneId} focused={focused} />
               ) : editor ? (
                 <AgentEditor
                   paneId={p.paneId}

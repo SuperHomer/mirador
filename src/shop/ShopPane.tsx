@@ -1,0 +1,413 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  BrowsedShop,
+  HARNESS_LABEL,
+  ShopMemberDetail,
+  ShopTeamDetail,
+  TeamImportPlan,
+  closePane,
+  focusPane,
+  shopAdd,
+  shopBrowse,
+  shopTeamDetail,
+  shopTeamInstall,
+} from "../bindings";
+import { BlockView } from "../notes/NoteBlocks";
+import { TeamWeightBlock } from "../agents/TeamPage";
+
+type Props = {
+  paneId: string;
+  focused: boolean;
+};
+
+/** The team picked on the left: its shop's name and its own. */
+type Picked = { shop: string; team: string };
+
+/** What a shop's README image stands as: Rust already turned each into
+ *  its alt text, so none reaches here. */
+const NoImage = ({ alt }: { alt: string; url: string }) => <span>{alt}</span>;
+
+/**
+ * The shops and their teams on the left, each shop fetched when the pane
+ * opens; on the right, for the team picked, what Rust says of it
+ * (`shop_team_detail`): where it comes from, what each member may do,
+ * who they are, its cost, its flow as text, its README, and the install's
+ * plan with an Install that asks once more. Everything decided is
+ * decided in Rust; this lays it out.
+ */
+export function ShopPane({ paneId, focused }: Props) {
+  const [shops, setShops] = useState<BrowsedShop[] | null>(null);
+  const [listError, setListError] = useState<string | null>(null);
+  const [picked, setPicked] = useState<Picked | null>(null);
+  const [detail, setDetail] = useState<ShopTeamDetail | null>(null);
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const [adding, setAdding] = useState(false);
+  const [url, setUrl] = useState("");
+  const [addError, setAddError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  // Only the latest read is shown: two in a row can come back in either order.
+  const latest = useRef(0);
+  const read = useCallback(async () => {
+    const n = ++latest.current;
+    setShops(null);
+    try {
+      const list = await shopBrowse();
+      if (n === latest.current) {
+        setShops(list);
+        setListError(null);
+      }
+    } catch (e) {
+      if (n === latest.current) setListError(String(e));
+    }
+  }, []);
+  useEffect(() => {
+    void read();
+  }, [read]);
+
+  const asked = useRef(0);
+  const pick = (p: Picked) => {
+    setPicked(p);
+    setDetail(null);
+    setDetailError(null);
+    const n = ++asked.current;
+    shopTeamDetail(p.shop, p.team, paneId).then(
+      (d) => n === asked.current && setDetail(d),
+      (e) => n === asked.current && setDetailError(String(e)),
+    );
+  };
+
+  const add = () => {
+    const typed = url.trim();
+    if (!typed) return;
+    setBusy(true);
+    setAddError(null);
+    shopAdd(typed)
+      .then(() => {
+        setUrl("");
+        setAdding(false);
+        return read();
+      })
+      .catch((e) => setAddError(String(e)))
+      .finally(() => setBusy(false));
+  };
+
+  return (
+    <div className={`pane agent-editor${focused ? " focused" : ""}`} onMouseDown={() => void focusPane(paneId)}>
+      <div className="graph-chrome">
+        <span className="graph-badge">Shop</span>
+        <span className="graph-repo">shared teams</span>
+        <button className="graph-refresh" title="Fetch every shop again" onClick={() => void read()}>
+          ⟳
+        </button>
+        <button className="graph-close" title="Close" onClick={() => void closePane(paneId)}>
+          ✕
+        </button>
+      </div>
+      {listError && <div className="editor-bar error">{listError}</div>}
+      <div className="editor-body">
+        <nav className="editor-list">
+          {shops === null && !listError && <p className="editor-empty">Fetching the shops…</p>}
+          {(shops ?? []).map((shop) => (
+            <section key={shop.name}>
+              <div className="editor-section" title={shop.url}>
+                <span>{shop.name}</span>
+              </div>
+              {shop.error && <p className="shop-error">{shop.error}</p>}
+              {!shop.error && shop.teams.length === 0 && <p className="shop-note">No teams yet</p>}
+              {shop.teams.map((t) => (
+                <button
+                  key={t.name}
+                  className={`editor-item${picked?.shop === shop.name && picked.team === t.name ? " selected" : ""}`}
+                  title={t.description}
+                  onClick={() => pick({ shop: shop.name, team: t.name })}
+                >
+                  <span className="editor-item-row">
+                    <span className="editor-item-name">{t.name}</span>
+                    <span className="editor-source">{t.version}</span>
+                  </span>
+                </button>
+              ))}
+            </section>
+          ))}
+          <section>
+            {adding ? (
+              <div className="shop-add">
+                <input
+                  value={url}
+                  autoFocus
+                  spellCheck={false}
+                  placeholder="https://, ssh:// or user@host:path"
+                  disabled={busy}
+                  onChange={(e) => setUrl(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") add();
+                    if (e.key === "Escape") setAdding(false);
+                  }}
+                />
+                <div className="shop-add-buttons">
+                  <button className="primary" disabled={busy || !url.trim()} onClick={add}>
+                    {busy ? "Fetching…" : "Add"}
+                  </button>
+                  <button disabled={busy} onClick={() => setAdding(false)}>
+                    Cancel
+                  </button>
+                </div>
+                {addError && <p className="shop-error">{addError}</p>}
+              </div>
+            ) : (
+              <button className="editor-item" onClick={() => setAdding(true)}>
+                + Add a shop…
+              </button>
+            )}
+          </section>
+        </nav>
+        <div className="editor-main shop-main">
+          {!picked ? (
+            <p className="editor-empty">
+              Pick a team to read what it may do before you install it. A team is prompts and permissions: it runs
+              with yours.
+            </p>
+          ) : detailError ? (
+            <div className="editor-bar error">{detailError}</div>
+          ) : !detail ? (
+            <p className="editor-empty">Fetching {picked.team}…</p>
+          ) : (
+            <TeamDetail detail={detail} paneId={paneId} from={picked.shop} />
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function TeamDetail({ detail: d, paneId, from }: { detail: ShopTeamDetail; paneId: string; from: string }) {
+  const lead = (name: string) => d.team.members.some((m) => m.name === name && m.lead);
+  return (
+    <div className="shop-detail">
+      <div className="editor-head">
+        <div className="editor-head-text">
+          <span className="editor-title">
+            {d.team.name} <span className="editor-kind">{d.team.version}</span>
+          </span>
+          <span className="editor-path">
+            {d.shop ?? d.url} at {d.commit.slice(0, 7)} · {d.team.license}
+          </span>
+        </div>
+      </div>
+      <p className="shop-description">{d.team.description}</p>
+      <p className="shop-trust">
+        {d.official
+          ? "In the official shop: reviewed, not safe. A team runs with your permissions."
+          : `From ${d.shop ? `a shop you added, ${d.shop}` : d.url}. A team runs with your permissions.`}
+      </p>
+
+      <h3>What it may do</h3>
+      <p className="shop-note">
+        The most far-reaching first, as a hint: every rule each role allows or denies is listed below it.
+      </p>
+      {d.members.map((m) => (
+        <MemberRisks key={m.name} member={m} />
+      ))}
+      {d.requiredSkills.length > 0 && (
+        <p className="shop-note">Skills you must have already: {d.requiredSkills.join(", ")}</p>
+      )}
+
+      <h3>Members</h3>
+      {d.members.map((m) => (
+        <MemberRow key={m.name} member={m} lead={lead(m.name)} />
+      ))}
+
+      <h3>Cost</h3>
+      {d.cost || d.costProblem ? (
+        <TeamWeightBlock weight={{ weight: d.cost, error: d.costProblem }} dirty={false} />
+      ) : null}
+
+      <h3>How it works</h3>
+      <FlowText detail={d} />
+
+      <h3>README</h3>
+      <article className="shop-readme whatsnew-notes">
+        {d.readme.map((block, i) => (
+          <BlockView key={i} block={block} depth={2} Image={NoImage} />
+        ))}
+      </article>
+
+      <h3>Install</h3>
+      <Install detail={d} paneId={paneId} from={from} />
+    </div>
+  );
+}
+
+/** A member's risks, then every rule as written, and what it keeps of
+ *  MCP servers, plugins and skills: absent is all of the person's, which
+ *  silence beside another member's "only" would hide. */
+function MemberRisks({ member: m }: { member: ShopMemberDetail }) {
+  const all = (what: string, names: string[] | null) =>
+    names === null ? `${what}: all of yours` : names.length === 0 ? `${what}: none` : null;
+  const skills = m.skills?.map((s) => s.name) ?? null;
+  const absent = [all("MCP servers", m.mcp), all("plugins", m.plugins), all("skills", skills)].filter(
+    (l): l is string => l !== null,
+  );
+  return (
+    <div className="shop-risks">
+      <div className="shop-risks-member">{m.name}</div>
+      <ul>
+        {m.risks.map((r) => (
+          <li key={r}>{r}</li>
+        ))}
+        {absent.map((l) => (
+          <li key={l} className="shop-quiet">
+            {l}
+          </li>
+        ))}
+        {m.allow.length === 0 && <li className="shop-quiet">allows nothing without asking beyond your own settings</li>}
+      </ul>
+      {(m.allow.length > 0 || m.deny.length > 0) && (
+        <div className="shop-rules">
+          {m.allow.map((r) => (
+            <code key={`a ${r}`} className="shop-rule allow">
+              allow {r}
+            </code>
+          ))}
+          {m.deny.map((r) => (
+            <code key={`d ${r}`} className="shop-rule deny">
+              deny {r}
+            </code>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** A member's line, and its role's file one click away, as plain text. */
+function MemberRow({ member: m, lead }: { member: ShopMemberDetail; lead: boolean }) {
+  const runs = [HARNESS_LABEL[m.harness], m.model, m.effort].filter(Boolean).join(" · ");
+  return (
+    <details className="shop-member">
+      <summary>
+        <span className="shop-member-name">{m.name}</span>
+        <span className="shop-member-role">
+          {m.role}
+          {m.builtin ? " (built in)" : ""}
+        </span>
+        <span className="shop-member-runs">{runs}</span>
+        {lead && <span className="editor-source">lead</span>}
+      </summary>
+      <pre className="shop-prompt">{m.prompt}</pre>
+    </details>
+  );
+}
+
+/** The flow as text, a phase at a time; C3 draws it. */
+function FlowText({ detail: d }: { detail: ShopTeamDetail }) {
+  const label = (id: string) => d.flow.actors.find((a) => a.id === id)?.label ?? id;
+  return (
+    <div className="shop-flow">
+      {d.flow.phases.map((phase) => (
+        <div key={phase.name} className="shop-flow-phase">
+          <div className="shop-flow-name">
+            {phase.name}
+            {phase.loop ? <span className="shop-quiet"> · repeats {phase.loop}</span> : null}
+          </div>
+          <ul>
+            {d.flow.edges
+              .filter((e) => phase.edges.includes(e.id))
+              .map((e) => (
+                <li key={e.id}>
+                  {label(e.from)} → {label(e.to)}: {e.label}
+                </li>
+              ))}
+          </ul>
+        </div>
+      ))}
+      {d.flow.subagents.length > 0 && (
+        <ul>
+          {d.flow.subagents.map((s) => (
+            <li key={`${s.member} ${s.description}`}>
+              {s.member} spawns {s.description}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+const STATE = { new: "new", same: "same", conflict: "conflict" } as const;
+
+/** The plan, then Install, which asks once more; a conflict refuses it,
+ *  as `team install` would. */
+function Install({ detail: d, paneId, from }: { detail: ShopTeamDetail; paneId: string; from: string }) {
+  const [asking, setAsking] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [done, setDone] = useState<{ plan: TeamImportPlan; problem: string | null } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const conflict =
+    d.plan.files.some((f) => f.state === "conflict") || d.plan.skills.some((f) => f.state === "conflict");
+  const install = () => {
+    setBusy(true);
+    setError(null);
+    shopTeamInstall(from, d.team.name, paneId)
+      .then(setDone, (e) => setError(String(e)))
+      .finally(() => {
+        setBusy(false);
+        setAsking(false);
+      });
+  };
+  return (
+    <div className="shop-install">
+      <ul className="shop-plan">
+        {d.plan.files.map((f) => (
+          <li key={f.path} className={`shop-plan-${f.state}`}>
+            <span className="shop-plan-state">{STATE[f.state]}</span> {f.kind} {f.name}{" "}
+            <span className="shop-quiet">{f.path}</span>
+          </li>
+        ))}
+        {d.plan.skills.map((f) => (
+          <li key={f.path} className={`shop-plan-${f.state}`}>
+            <span className="shop-plan-state">{STATE[f.state]}</span> skill {f.skill}/{f.file}{" "}
+            <span className="shop-quiet">{f.path}</span>
+          </li>
+        ))}
+      </ul>
+      {d.plan.builtins.length > 0 && (
+        <p className="shop-note">Ships with Mirador: {d.plan.builtins.map((b) => `${b.kind} ${b.name}`).join(", ")}</p>
+      )}
+      {d.plan.warnings.map((w) => (
+        <p key={w} className="shop-note">
+          Warning: {w}
+        </p>
+      ))}
+      {done ? (
+        <p className={done.problem ? "shop-error" : "shop-note"}>
+          Installed team {done.plan.team}: {done.plan.files.filter((f) => f.state === "new").length} file(s)
+          written.{done.problem ? ` It cannot start: ${done.problem}` : ""}
+        </p>
+      ) : conflict ? (
+        <p className="shop-error">
+          A file above is already there with another text. Install it beside them with mira team install --rename
+          &lt;prefix&gt;.
+        </p>
+      ) : asking ? (
+        <div className="shop-confirm">
+          <span>
+            Install {d.team.name} {d.team.version} from {d.shop ?? d.url} at {d.commit.slice(0, 7)}?
+          </span>
+          <button className="primary" disabled={busy} onClick={install}>
+            {busy ? "Installing…" : "Yes"}
+          </button>
+          <button disabled={busy} onClick={() => setAsking(false)}>
+            Cancel
+          </button>
+        </div>
+      ) : (
+        <button className="primary" onClick={() => setAsking(true)}>
+          Install…
+        </button>
+      )}
+      {error && <p className="shop-error">{error}</p>}
+    </div>
+  );
+}
