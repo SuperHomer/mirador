@@ -300,7 +300,9 @@ pub fn import_bundle(
 /// name, or a URL), fetched and checked, then imported as [`team_import`]
 /// imports. With `yes`, once installed, its pin is written beside it.
 /// Answers the import, the shop's name if listed, its URL, the commit and
-/// the team's version and license.
+/// the team's version and license. With `read`, the commit the person
+/// read the team at, a shop fetched at another one is refused.
+#[allow(clippy::too_many_arguments)]
 pub fn team_install(
     state: &AppState,
     from: &str,
@@ -309,11 +311,15 @@ pub fn team_install(
     rename: Option<&str>,
     yes: bool,
     pane_id: Option<String>,
+    read: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     let (shop, url) = cmux_core::shop::source(&cmux_core::config::shops_in(&crate::settings::saved_config()?), from)?;
     // The folder is read while the cache is held, so the pin's commit is
     // the one these files came from.
-    let (commit, files) = cmux_core::shop::fetched(&url, |f| Ok((f.commit.clone(), cmux_core::shop::team_in(&f.dir, team)?)))?;
+    let (commit, files) = cmux_core::shop::fetched(&url, |f| {
+        f.at(read)?;
+        Ok((f.commit.clone(), cmux_core::shop::team_in(&f.dir, team)?))
+    })?;
     let (plan, problem) = import_bundle(state, &files.bundle, &files.skills, repo, rename, yes, pane_id)?;
     if yes {
         let pin = cmux_core::shop::Pin {
@@ -386,6 +392,16 @@ pub fn open_shop(app: AppHandle, state: State<'_, AppState>, pane_id: Option<Str
     Ok(pane)
 }
 
+/// The person asked a restored shop pane to fetch: from now on it does,
+/// as one they opened.
+#[tauri::command]
+pub fn wake_shop(app: AppHandle, state: State<'_, AppState>, pane_id: String) {
+    if let Some(m) = state.meta.lock().unwrap().get_mut(&pane_id) {
+        m.shop_idle = false;
+    }
+    emit_workspace(&app);
+}
+
 /// Every shop's teams, for the shop pane: [`browse`] of them all, each
 /// fetched now, off the main thread.
 #[tauri::command(async)]
@@ -413,15 +429,17 @@ pub fn shop_team_detail(
 
 /// Installs team `team` of the shop `from`, as `mira team install --yes`
 /// does, for the shop pane once the person said yes there: answers what
-/// [`team_install`] answers.
+/// [`team_install`] answers. `commit` is the one the pane showed: a
+/// shop that has moved on since is refused, not installed unread.
 #[tauri::command(async)]
 pub fn shop_team_install(
     state: State<'_, AppState>,
     from: String,
     team: String,
+    commit: String,
     pane_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    team_install(&state, &from, &team, false, None, true, pane_id)
+    team_install(&state, &from, &team, false, None, true, pane_id, Some(&commit))
 }
 
 /// What the Shop pane shows of team `team` of the shop `from` (a listed

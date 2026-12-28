@@ -99,6 +99,7 @@ pub const APP_COMMANDS: &[&str] = &[
     "start_team",
     "team_skills_question",
     "open_shop",
+    "wake_shop",
     "shop_browse",
     "shop_add",
     "shop_team_detail",

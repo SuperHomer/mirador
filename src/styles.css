@@ -6949,6 +6949,10 @@ button.tb-line-row:hover {
   font-size: 12px;
 }
 
+.shop-idle {
+  padding: 8px;
+}
+
 .shop-add {
   display: flex;
   flex-direction: column;

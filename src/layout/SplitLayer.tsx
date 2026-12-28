@@ -296,7 +296,7 @@ export function SplitLayer({
         const usage = usagePanes.some((u) => u.paneId === p.paneId);
         const gpu = gpuPanes.some((g) => g.paneId === p.paneId);
         const computers = computersPanes.some((c) => c.paneId === p.paneId);
-        const shop = shopPanes.some((s) => s.paneId === p.paneId);
+        const shop = shopPanes.find((s) => s.paneId === p.paneId);
         const hide: React.CSSProperties = hidden
           ? { visibility: "hidden", pointerEvents: "none" }
           : {};
@@ -350,7 +350,7 @@ export function SplitLayer({
               ) : computers ? (
                 <ComputersPane paneId={p.paneId} focused={focused} />
               ) : shop ? (
-                <ShopPane paneId={p.paneId} focused={focused} />
+                <ShopPane paneId={p.paneId} focused={focused} idle={shop.idle} />
               ) : editor ? (
                 <AgentEditor
                   paneId={p.paneId}

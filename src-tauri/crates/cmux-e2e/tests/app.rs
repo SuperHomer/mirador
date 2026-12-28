@@ -1228,7 +1228,8 @@ fn there_is_one_computers_pane() {
 }
 
 /// The shop pane: `shop open --tab` opens it in a tab of its own, asked
-/// again it is the same pane, and the page draws it without going down.
+/// again it is the same pane, the page draws it without going down, and
+/// it comes back after a relaunch idle.
 /// Nothing is fetched: git in the sandbox takes no protocol but `file`,
 /// so the pane's browse of the official shop fails at once, offline.
 #[test]
@@ -1260,7 +1261,14 @@ fn there_is_one_shop_pane() {
     let (code, out, err) = sb.mira(Some(&first), &["shop", "open"]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(out.trim(), shop, "the open shop pane again");
+    assert_eq!(listed(&sb), std::slice::from_ref(&shop));
+    assert_eq!(sb.snapshot()["shopPanes"][0]["idle"], false, "one the person opened fetches");
+
+    // Back after a relaunch, idle: it fetches nothing until asked.
+    sb.quit();
+    sb.launch();
     assert_eq!(listed(&sb), [shop]);
+    assert_eq!(sb.snapshot()["shopPanes"][0]["idle"], true);
 }
 
 /// `mira usage` reads the accounts from the sandbox's own home, the

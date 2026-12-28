@@ -1339,6 +1339,8 @@ export interface ComputersPaneInfo {
 /** The shop pane: at most one, showing the shops and their teams. */
 export interface ShopPaneInfo {
   paneId: string;
+  /** Restored at launch: it fetches nothing until the person asks. */
+  idle: boolean;
 }
 
 /** The settings pane: at most one, showing mirador.json's settings. */
@@ -1867,6 +1869,8 @@ export interface ShopMemberDetail {
 }
 /** Shows the shop pane, or opens one beside `paneId` or in a tab. */
 export const openShop = (paneId: string | null, tab: boolean) => invoke<string>("open_shop", { paneId, tab });
+/** A restored shop pane asked to fetch: it does from now on. */
+export const wakeShop = (paneId: string) => invoke<void>("wake_shop", { paneId });
 /** Every shop's teams, each fetched now; a shop that cannot be read says why. */
 export const shopBrowse = () => invoke<BrowsedShop[]>("shop_browse");
 /** Adds the shop at `url`, as `mira shop add` does: its name. */
@@ -1874,9 +1878,10 @@ export const shopAdd = (url: string) => invoke<string>("shop_add", { url });
 /** What the shop pane shows of team `team` of shop `from`. */
 export const shopTeamDetail = (from: string, team: string, paneId: string | null) =>
   invoke<ShopTeamDetail>("shop_team_detail", { from, team, paneId });
-/** Installs it, as `mira team install --yes` does. */
-export const shopTeamInstall = (from: string, team: string, paneId: string | null) =>
-  invoke<{ plan: TeamImportPlan; problem: string | null }>("shop_team_install", { from, team, paneId });
+/** Installs it, as `mira team install --yes` does, at `commit`, the one
+ *  read: refused if the shop has moved on since. */
+export const shopTeamInstall = (from: string, team: string, commit: string, paneId: string | null) =>
+  invoke<{ plan: TeamImportPlan; problem: string | null }>("shop_team_install", { from, team, commit, paneId });
 /** Shows the computers pane, or opens one beside `paneId` or in a tab. */
 export const openComputers = (paneId: string | null, tab: boolean) =>
   invoke<string>("open_computers", { paneId, tab });

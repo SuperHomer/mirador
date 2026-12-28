@@ -94,6 +94,7 @@ permissions = [
   "allow-start-team",
   "allow-team-skills-question",
   "allow-open-shop",
+  "allow-wake-shop",
   "allow-shop-browse",
   "allow-shop-add",
   "allow-shop-team-detail",

@@ -327,6 +327,26 @@ pub struct Fetched {
     pub commit: String,
 }
 
+impl Fetched {
+    /// Refuses when this fetch is not at `read`, the commit the person
+    /// read the team at: what is installed is what was read. None, as
+    /// `mira team install` gives, takes whatever was fetched.
+    pub fn at(&self, read: Option<&str>) -> Result<(), String> {
+        match read {
+            Some(read) if read != self.commit => Err(format!(
+                "the shop changed since you read it (now at {}, read at {}): read it again",
+                short(&self.commit),
+                short(read)
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn short(commit: &str) -> &str {
+    &commit[..commit.len().min(7)]
+}
+
 /// Fetches the shop at `url` into the app's cache, replacing what an
 /// earlier fetch left there, and answers what `read` makes of it. The
 /// cache is held until `read` is done, so what it reads is the commit
@@ -2104,6 +2124,18 @@ mod tests {
 
     fn url(path: &Path) -> String {
         path.to_string_lossy().into_owned()
+    }
+
+    /// An install from the shop pane is of the commit read there.
+    #[test]
+    fn an_install_is_of_the_commit_read() {
+        let fetched = Fetched { dir: PathBuf::new(), commit: "1111111aaaa".into() };
+        assert_eq!(fetched.at(None), Ok(()));
+        assert_eq!(fetched.at(Some("1111111aaaa")), Ok(()));
+        assert_eq!(
+            fetched.at(Some("2222222bbbb")).unwrap_err(),
+            "the shop changed since you read it (now at 1111111, read at 2222222): read it again"
+        );
     }
 
     #[test]

@@ -3194,6 +3194,9 @@ pub struct GpuPane {
 #[serde(rename_all = "camelCase")]
 pub struct ShopPane {
     pub pane_id: String,
+    /// Restored at launch: it fetches nothing until the person asks.
+    #[serde(default)]
+    pub idle: bool,
 }
 
 /// A pane showing the computers saved in mirador.json.

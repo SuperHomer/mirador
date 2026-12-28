@@ -354,7 +354,8 @@ inconsistency reviewers will notice.
   in-place update the disk and the process disagree about the version.
 - **Restored panes must not act on their own.** Command panes and SSH panes
   come back *idle*; relaunching must never re-run `npm test` or silently
-  reopen an SSH session. A keypress does it. (Agent panes are the
+  reopen an SSH session. A keypress does it. So does the Shop pane, until
+  a click: its fetch can open ssh or a credential prompt. (Agent panes are the
   exception — see `agents::restore_pane`.)
 - **A terminal is drawn in one place.** The agent wall shows agents by
   *moving* each pane's xterm element into its tile (`lendTerminal` in

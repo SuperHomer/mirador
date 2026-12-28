@@ -183,6 +183,10 @@ pub struct PaneMeta {
     /// Shop pane: the shops of mirador.json and their teams, one list, so
     /// at most one such pane is open.
     pub shop: bool,
+    /// A shop pane restored at launch, which fetches nothing until a
+    /// keypress or click says to: a fetch can open an ssh connection or
+    /// raise a credential prompt. Never saved; set by the restore.
+    pub shop_idle: bool,
     /// Remote pane: the ssh host spec its PTY connects to (`ssh -tt <spec>`).
     pub remote_host: Option<String>,
     /// Remote agent pane: the command line its `ssh -tt` runs on
