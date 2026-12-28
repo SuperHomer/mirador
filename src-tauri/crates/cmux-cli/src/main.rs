@@ -3360,7 +3360,14 @@ fn team_publish(
     }
     println!("  cd {} && git switch {back} && git pull upstream {back}", cd_word(dir));
     println!("  (on GitHub, gh repo sync updates your fork from the shop; then git pull)");
-    if no_push {
+    // Skills from the person's own folders were never read for a shop:
+    // they are read in the clone first, so never pushed unasked.
+    if !skills.outside.is_empty() {
+        let dirs: Vec<String> = skills.outside.iter().map(|d| d.display().to_string()).collect();
+        println!("Not pushed: skills came from {}.", dirs.join(", "));
+        println!("Read {}/skills/ in the clone before you push it.", done.published.folder);
+    }
+    if no_push || !skills.outside.is_empty() {
         println!("Next: cd {} && git push -u origin {}", cd_word(dir), done.branch);
         return Ok(());
     }

@@ -1108,10 +1108,17 @@ project's `.claude/skills/` (the repository root of the folder you run
 publish in, else that folder), then each Claude Code account's
 `skills/`. Publish says where each came from. A skill folder may be a
 link; inside it, files must be plain files with plain names, hidden ones
-are left out, and the shop's size caps apply. A skill found nowhere is
-refused, with the places looked. `teams/<team>/skills/` then holds
-exactly the skills shipped: one no role names any more is removed (it
-stays in git's history). The team is checked as `shop check` checks it
+and `__pycache__` and `node_modules` folders are left out, the shop's
+size caps apply, and no file may hold a path of one computer. A skill
+found nowhere is refused, with the places looked. `teams/<team>/skills/`
+then holds exactly the skills shipped: one no role names any more is
+removed (it stays in git's history). `requiredSkills` only grows: a
+plugin's skill no role names any more stays in team.json until you take
+it out by hand. When any skill came from somewhere other than the
+installed team's own copy (this project's or an account's), publish
+stops after the commit, as `--no-push` does, and says to read
+`teams/<team>/skills/` in the clone before you push it: those are your
+own files, never read for a shop before. The team is checked as `shop check` checks it
 before anything is written, and the index is written after.
 
 The clone must be a git work tree with nothing uncommitted. Publish

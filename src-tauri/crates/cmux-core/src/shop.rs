@@ -497,7 +497,7 @@ pub(crate) fn skill_files(dir: &Path, folder: &str) -> Result<Vec<SkillFile>, Ve
             problems.push(e);
             continue;
         }
-        total += walk_skill(dir, &at, &skill, &mut files, &mut problems);
+        total += walk_skill(dir, &at, &skill, &[], &mut files, &mut problems);
     }
     if total > MAX_SHOP_BYTES {
         problems.push(format!("{skills}: larger than {} MB in all", MAX_SHOP_BYTES / 1024 / 1024));
@@ -513,7 +513,15 @@ pub(crate) fn skill_files(dir: &Path, folder: &str) -> Result<Vec<SkillFile>, Ve
 /// Every file of skill `skill`, the folder `at` in `dir`, into `files`,
 /// as [`skill_files`] takes them, and what is wrong into `problems`:
 /// their bytes in all. `at` itself is read as it is, a link or not.
-fn walk_skill(dir: &Path, at: &str, skill: &str, files: &mut Vec<SkillFile>, problems: &mut Vec<String>) -> u64 {
+/// Folders named in `leave_out` are not read.
+fn walk_skill(
+    dir: &Path,
+    at: &str,
+    skill: &str,
+    leave_out: &[&str],
+    files: &mut Vec<SkillFile>,
+    problems: &mut Vec<String>,
+) -> u64 {
     let mut total = 0;
     if !std::fs::symlink_metadata(dir.join(at).join("SKILL.md")).is_ok_and(|m| m.is_file()) {
         problems.push(format!("{at}: no SKILL.md in it"));
@@ -530,7 +538,9 @@ fn walk_skill(dir: &Path, at: &str, skill: &str, files: &mut Vec<SkillFile>, pro
             } else if meta.file_type().is_symlink() {
                 problems.push(format!("{path}: a link, which a skill cannot carry"));
             } else if meta.is_dir() {
-                pending.push(file);
+                if !leave_out.contains(&name.as_str()) {
+                    pending.push(file);
+                }
             } else if !meta.is_file() {
                 problems.push(format!("{path}: not a file"));
             } else if meta.len() > MAX_TEXT as u64 {
@@ -832,6 +842,10 @@ pub struct ShippedSkills {
     /// A plugin's (`plugin:skill`), and Mirador's own: every Mirador
     /// has those.
     pub required: Vec<String>,
+    /// The folders of the skills shipped from elsewhere than the
+    /// installed team's own copy: the person's own, never read for a
+    /// shop before, so read in the clone before they are pushed.
+    pub outside: Vec<PathBuf>,
 }
 
 /// Where `mira team publish` looks for a skill a role names, in order.
@@ -868,6 +882,10 @@ impl SkillSources {
     }
 }
 
+/// What a script's run leaves in a skill one keeps by hand, never part
+/// of it: left out of what is published.
+const BUILT: &[&str] = &["__pycache__", "node_modules"];
+
 /// The skills `bundle`'s roles name: a plugin's and Mirador's own
 /// required, each other read from the first of `sources` that has it. A
 /// person's own files, so a skill folder may be a link (people link
@@ -903,7 +921,10 @@ pub fn skills_to_publish(bundle: &Bundle, sources: &SkillSources) -> Result<Ship
             ));
             continue;
         };
-        total += walk_skill(Path::new(""), &found.to_string_lossy(), &skill, &mut shipped.files, &mut problems);
+        total += walk_skill(Path::new(""), &found.to_string_lossy(), &skill, BUILT, &mut shipped.files, &mut problems);
+        if !sources.team.as_ref().is_some_and(|team| found.starts_with(team)) {
+            shipped.outside.push(found.clone());
+        }
         shipped.from.push((skill, found.clone()));
     }
     if total > MAX_SHOP_BYTES {
@@ -977,7 +998,11 @@ pub fn publish_team(
         // As committed: Git on Windows checks the file out with CRLF.
         let same_bundle = std::fs::read_to_string(dir.join(&bundle_file)).is_ok_and(|t| t.replace("\r\n", "\n") == bundle_text);
         let required = merged(&meta.required_skills, &skills.required);
-        let same_skills = required == meta.required_skills && skill_files(dir, &folder).is_ok_and(|on_disk| on_disk == skills.files);
+        let same_skills = required == meta.required_skills
+            && skill_files(dir, &folder).is_ok_and(|on_disk| {
+                on_disk.len() == skills.files.len()
+                    && on_disk.iter().zip(&skills.files).all(|(a, b)| (&a.skill, &a.file) == (&b.skill, &b.file) && same_bytes(&a.bytes, &b.bytes))
+            });
         if same_bundle && same_skills && description.is_none_or(|d| d == meta.description) {
             return Err(format!("nothing to publish: {folder} is already this export"));
         }
@@ -1042,6 +1067,13 @@ pub fn publish_team(
     Ok(Published { folder, old_version, version: meta.version, written, removed })
 }
 
+/// Whether a skill file in the clone, `there`, is `shipped`: a text one
+/// as committed, since Git on Windows checks it out with CRLF.
+fn same_bytes(there: &[u8], shipped: &[u8]) -> bool {
+    let lf = |b: &[u8]| std::str::from_utf8(b).ok().map(|t| t.replace("\r\n", "\n"));
+    there == shipped || lf(there).is_some_and(|t| Some(t) == lf(shipped))
+}
+
 /// `old` and `new` together, sorted, each once.
 fn merged(old: &[String], new: &[String]) -> Vec<String> {
     old.iter().chain(new).cloned().collect::<BTreeSet<_>>().into_iter().collect()
@@ -1079,7 +1111,7 @@ fn ship_skills(dir: &Path, skills_dir: &str, files: &[SkillFile], written: &mut 
     }
     for (file, bytes) in wanted {
         let path = dir.join(&file);
-        if std::fs::read(&path).is_ok_and(|there| there == bytes) {
+        if std::fs::read(&path).is_ok_and(|there| same_bytes(&there, bytes)) {
             continue;
         }
         let parent = path.parent().expect("a file in a folder");
@@ -1392,6 +1424,11 @@ fn bundle_problems(dir: &Path, folder: &str, bundle: &Bundle, meta: &TeamMeta, s
         if let Some(path) = machine_path(&file.text) {
             let kind = crate::team_bundle::word(file.kind);
             problems.push(format!("{bundle_file}: {kind} `{}` holds `{path}`, a path of one computer", file.name));
+        }
+    }
+    for f in skills {
+        if let Some(path) = std::str::from_utf8(&f.bytes).ok().and_then(machine_path) {
+            problems.push(format!("{folder}/skills/{}/{}: holds `{path}`, a path of one computer", f.skill, f.file));
         }
     }
     let carried: BTreeSet<String> = skills.iter().map(|f| f.skill.clone()).collect();
@@ -3115,15 +3152,30 @@ Then give the planner the task.
         };
 
         skill(&account.join("skills"), "pdf", "# pdf, the account's\n");
+        // What running its scripts left behind is no part of it.
+        std::fs::create_dir_all(account.join("skills/pdf/__pycache__")).unwrap();
+        std::fs::write(account.join("skills/pdf/__pycache__/fill.pyc"), b"\x00").unwrap();
+        std::fs::create_dir_all(account.join("skills/pdf/node_modules/x")).unwrap();
+        std::fs::write(account.join("skills/pdf/node_modules/x/index.js"), "x").unwrap();
         let bundle = pair(&[("boss", true)], "skills: [pdf, anthropic-skills:xlsx, mira]\n");
         let shipped = skills_to_publish(&bundle, &sources).unwrap();
         assert_eq!(shipped.required, ["anthropic-skills:xlsx", "mira"]);
         assert_eq!(shipped.from, [("pdf".to_string(), account.join("skills").join("pdf"))]);
+        assert_eq!(shipped.files.iter().map(|f| f.file.as_str()).collect::<Vec<_>>(), ["SKILL.md"]);
+        assert_eq!(shipped.outside, [account.join("skills").join("pdf")], "the person's own: read before a push");
         let done = publish_team(&dir, &bundle, &shipped, Bump::Patch, Some("A pair")).unwrap();
         assert!(done.written.contains(&"teams/pair/skills/pdf/SKILL.md".to_string()), "{:?}", done.written);
         assert_eq!(text("teams/pair/skills/pdf/SKILL.md"), "# pdf, the account's\n");
         assert_eq!(parse_team_meta(&text("teams/pair/team.json")).unwrap().required_skills, ["anthropic-skills:xlsx", "mira"]);
         passes(&dir);
+
+        // Checked out on Windows, the skill is the same text.
+        std::fs::write(dir.join("teams/pair/skills/pdf/SKILL.md"), "# pdf, the account's\r\n").unwrap();
+        let e = publish_team(&dir, &bundle, &shipped, Bump::Patch, None).unwrap_err();
+        assert_eq!(e, "nothing to publish: teams/pair is already this export");
+        let done = publish_team(&dir, &bundle, &shipped, Bump::Patch, Some("A better pair")).unwrap();
+        assert!(!done.written.iter().any(|f| f.ends_with("SKILL.md")), "{:?}", done.written);
+        assert_eq!(text("teams/pair/skills/pdf/SKILL.md"), "# pdf, the account's\r\n");
 
         // The installed team's copy comes first; its hidden file is left behind.
         skill(&project.join(".claude/skills"), "pdf", "# pdf, the project's\n");
@@ -3131,9 +3183,11 @@ Then give the planner the task.
         std::fs::write(installed.join("skills/pdf/.DS_Store"), "finder").unwrap();
         let shipped = skills_to_publish(&bundle, &sources).unwrap();
         assert_eq!(shipped.from[0].1, installed.join("skills").join("pdf"));
+        assert_eq!(shipped.outside, Vec::<PathBuf>::new(), "what the team brought was read for its shop");
         assert_eq!(shipped.files.iter().map(|f| f.file.as_str()).collect::<Vec<_>>(), ["SKILL.md"]);
         std::fs::remove_dir_all(&installed).unwrap();
-        assert_eq!(skills_to_publish(&bundle, &sources).unwrap().from[0].1, project.join(".claude/skills/pdf"));
+        let shipped = skills_to_publish(&bundle, &sources).unwrap();
+        assert_eq!((&shipped.from[0].1, &shipped.outside[..]), (&project.join(".claude/skills/pdf"), &[project.join(".claude/skills/pdf")][..]));
 
         // An update that no longer names pdf removes it from the shop.
         let dropped = pair(&[("boss", true)], "skills: [mira]\n");
@@ -3148,6 +3202,17 @@ Then give the planner the task.
         let e = skills_to_publish(&lost, &sources).unwrap_err();
         assert!(e.contains("skill `charts` is in none of") && e.contains(&*account.join("skills").join("charts").to_string_lossy()), "{e}");
         assert!(e.contains("`<plugin>:charts`"), "{e}");
+        // A path of one computer in a skill, refused as in a role; and
+        // shop check finds it too.
+        skill(&account.join("skills"), "notes", "Run /Users/ana/bin/tool first.\n");
+        let mine = pair(&[("boss", true)], "skills: [notes]\n");
+        let e = publish_team(&dir, &mine, &skills_to_publish(&mine, &sources).unwrap(), Bump::Patch, None).unwrap_err();
+        assert!(e.contains("teams/pair/skills/notes/SKILL.md: holds `/Users/ana/bin/tool`"), "{e}");
+        assert!(!dir.join("teams/pair/skills").exists(), "nothing written");
+        std::fs::create_dir_all(dir.join("teams/pair/skills/notes")).unwrap();
+        std::fs::write(dir.join("teams/pair/skills/notes/SKILL.md"), "see /home/ana/x\n").unwrap();
+        assert!(check_shop(&dir, false, None).problems.iter().any(|p| p.contains("notes/SKILL.md: holds `/home/ana/x`")));
+        std::fs::remove_dir_all(dir.join("teams/pair/skills")).unwrap();
         // Too large to ship.
         skill(&account.join("skills"), "big", &"x".repeat(MAX_TEXT + 1));
         let e = skills_to_publish(&pair(&[("boss", true)], "skills: [big]\n"), &sources).unwrap_err();
