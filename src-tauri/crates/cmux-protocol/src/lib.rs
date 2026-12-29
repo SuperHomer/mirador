@@ -2337,8 +2337,8 @@ pub struct SkillAsked {
     pub files: Vec<SkillFileAsked>,
     /// For `refused`: the link or the entry in the way.
     pub problem: Option<String>,
-    /// For `missing`: a Claude Code account's own skills have one by
-    /// this name, so a member naming it starts without the team's.
+    /// For `missing`: the members' Claude Code loads one by this name
+    /// anyway (a launch's probe lists it), so a member naming it starts.
     #[serde(default)]
     pub yours: bool,
 }

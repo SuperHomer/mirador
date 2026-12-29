@@ -91,7 +91,21 @@ pub fn team_skills_question(
     };
     let Some(cwd) = start_cwd(&state, pane_id.as_deref(), folder)? else { return Ok(None) };
     let catalog = cmux_core::roles::catalog(Some(std::path::Path::new(&cwd)));
-    Ok(cmux_core::team_skills::question(&catalog, &team, std::path::Path::new(&cwd)))
+    Ok(cmux_core::team_skills::question(&catalog, &team, std::path::Path::new(&cwd), || skills_seen(&cwd)))
+}
+
+/// The skills a member's Claude Code would load in `cwd`, asked as its
+/// launch asks before checking a role against them
+/// (`commands::prepare_launch`): so a skill in some account's folder that
+/// the members' account does not load is not taken for theirs. None
+/// when Claude Code cannot say: a skip is then not remembered, rather
+/// than the start refused.
+fn skills_seen(cwd: &str) -> Vec<String> {
+    #[cfg(unix)]
+    let path = cmux_core::pty::shell::interactive_path();
+    #[cfg(not(unix))]
+    let path: Option<&str> = None;
+    cmux_core::role_limits::probe(Some(std::path::Path::new(cwd)), path).map(|i| i.skills).unwrap_or_default()
 }
 
 /// Where a team starts on this computer: `folder`, checked, else
@@ -145,7 +159,7 @@ pub fn start_team_from(
     // Before the launches: a role's list of skills is checked against what
     // Claude Code sees, which must include the skills set up here.
     if let (None, Some(cwd)) = (&remote, &cwd) {
-        cmux_core::team_skills::decide(&catalog, &team, std::path::Path::new(cwd), skills)?;
+        cmux_core::team_skills::decide(&catalog, &team, std::path::Path::new(cwd), skills, || skills_seen(cwd))?;
     }
     let seats = cmux_core::teams::seats(def);
     if remote.is_some() {

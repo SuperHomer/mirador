@@ -1227,7 +1227,7 @@ export interface SkillAsked {
   files: { file: string; missing: boolean; diff: string | null }[];
   /** For `refused`: the link in the way. */
   problem: string | null;
-  /** For `missing`: an account's own skills have one by this name. */
+  /** For `missing`: the members' Claude Code loads one by this name anyway. */
   yours: boolean;
 }
 /** What starting `team` at `place` asks about its skills, or null when

@@ -173,16 +173,13 @@ pub fn settings(role: &AgentRole, inventory: Option<&Inventory>, mira: &MiraRule
     }
     if let Some(wanted) = &role.skills {
         let inventory = inventory.ok_or("no inventory of skills")?;
-        // `pdf` names `anthropic-skills:pdf` too: the qualified name is the
-        // account's, and a role shared through a repository cannot know it.
-        let named = |skill: &str, w: &str| skill == w || skill.rsplit_once(':').is_some_and(|(_, bare)| bare == w);
-        if let Some(missing) = wanted.iter().find(|w| !inventory.skills.iter().any(|s| named(s, w))) {
+        if let Some(missing) = wanted.iter().find(|w| !inventory.skills.iter().any(|s| names_skill(s, w))) {
             return Err(unknown("skill", missing, inventory.skills.iter().map(String::as_str)));
         }
         let hidden: Map<String, Value> = inventory
             .skills
             .iter()
-            .filter(|s| !wanted.iter().any(|w| named(s, w)))
+            .filter(|s| !wanted.iter().any(|w| names_skill(s, w)))
             .map(|s| (s.clone(), Value::from("user-invocable-only")))
             .collect();
         out.insert("skillOverrides".into(), Value::Object(hidden));
@@ -233,6 +230,13 @@ fn unknown<'a>(kind: &str, name: &str, have: impl Iterator<Item = &'a str>) -> S
     have.dedup();
     let list = if have.is_empty() { "none".to_string() } else { have.join(", ") };
     format!("no {kind} `{name}` here (Claude Code has: {list})")
+}
+
+/// Whether `skill`, as Claude Code lists it, is the one a role names
+/// `wanted`. `pdf` names `anthropic-skills:pdf` too: the qualified name
+/// is the account's, and a role shared through a repository cannot know it.
+pub fn names_skill(skill: &str, wanted: &str) -> bool {
+    skill == wanted || skill.rsplit_once(':').is_some_and(|(_, bare)| bare == wanted)
 }
 
 /// Asks the Claude Code on `path` (the PATH to find it on; the app's own
