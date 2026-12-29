@@ -706,18 +706,23 @@ start asks first. Without `--skills`, it is refused before any pane
 opens, with each skill and what the project has of it: new, differs
 (each file, with a diff of a text one, from the project's to the
 team's), or refused (a link on the way, never written through). Then
-`--skills add` writes the team's files, replacing those that differ
-and deleting nothing, and `--skills skip` starts without them. The
-answer is remembered for the project and the team, and holds while the
-team's skills stay the same. A remembered add is not taken while a
-skill differs, which may be your own edits, or is refused: that start
-asks again. An add is refused when a skill is refused or the team's own
-copy of its skills cannot be read; a skip still starts. A skill the
-team carries and no role names is never set up, and neither is a
-plugin's. A start on a remote sets up none. In the app, the
-palette asks the same after Path: Add the skills, Start without them,
-or Cancel. Over the socket, `"skills": "add"` or `"skip"` on
-`team_start`.
+`--skills add` writes the team's files, replacing those that differ and
+deleting nothing, and `--skills skip` starts without them. An answer is
+remembered for the project and the team, and holds while the team's
+skills stay the same. An add always is. A skip is only when the members'
+Claude Code already sees every skill the project lacks, asked as their
+launch asks it: a member whose role names a skill it cannot see does not
+start, and the question says so. A remembered skip is asked again once
+a skill they cannot see goes missing, and a remembered add while a skill
+differs, which may be your own edits, or is refused. An add is refused when a skill is
+refused or the team's own copy of its skills cannot be read; a skip
+still starts. A skill the team carries and no role names is never set
+up, and neither is a plugin's. Nothing is set up in your own skills:
+when the project is the home folder or a Claude Code account's folder,
+an add is refused and says to start the team in a project. A start on a
+remote sets up none. In the app, the palette asks the same after Path:
+Add the skills, Start without them, or Cancel. Over the socket,
+`"skills": "add"` or `"skip"` on `team_start`.
 
 `team cost` estimates, before a team starts, what its prompts cost — the
 team the calling pane's directory sees, refused as `team start` would
@@ -1023,7 +1028,8 @@ A team is prompts and permissions: "in the official shop" means reviewed, not sa
 A team's skills, its `skills/<skill>/` folders, install with it in
 `<teams dir>/<team>/skills/<skill>/`, beside the team file (the
 installed name, after `--rename`), where nothing that reads `teams/`
-looks. The plan lists every file of them, scripts included, as new, the
+looks; deleting the team in the agent editor deletes that folder too.
+The plan lists every file of them, scripts included, as new, the
 same or a conflict, and a conflict refuses the install as any other
 file's does; the files' executable bits are not carried. A plugin's
 skill is only required, as `plugin:skill` in `requiredSkills`: the user
@@ -1061,11 +1067,13 @@ checks, without writing anything; that `team.json` parses and
 skill a role names is in `skills/<skill>/SKILL.md` or the team's
 `requiredSkills`, and each skill shipped is named, has a plain name (a
 plugin's skill is never shipped), and holds only files and folders with
-plain names, no link and no file over 1 MB; and that no file of the
-team, its skills' included, carries a path of one computer (`/Users/…`,
-`/home/…`, `C:\Users\…`, inside an `.app`). And that `index.json` is what the team
-folders give, to the byte: `--write` writes it when it is the only
-problem, and leaves it as it is when anything else is wrong.
+plain names, no link and no file over 1 MB, and 5 MB in all; that the
+shop's files are 20 MB in all at most, since a fetch refuses a larger
+shop; and that no file of the team, its skills' included, carries a
+path of one computer (`/Users/…`, `/home/…`, `C:\Users\…`, inside an
+`.app`). And that `index.json` is what the team folders give, to the
+byte: `--write` writes it when it is the only problem, and leaves it as
+it is when anything else is wrong.
 
 With `--base <ref>`, a team folder that differs from the ref, a file not
 yet added counted, must have raised its `version` from what it was
@@ -1112,9 +1120,9 @@ project's `.claude/skills/` (the repository root of the folder you run
 publish in, else that folder), then each Claude Code account's
 `skills/`. Publish says where each came from. A skill folder may be a
 link; inside it, files must be plain files with plain names, hidden ones
-and `__pycache__` and `node_modules` folders are left out, the shop's
-size caps apply, and no file may hold a path of one computer. A skill
-found nowhere is refused, with the places looked. `teams/<team>/skills/`
+and `__pycache__` and `node_modules` folders are left out, the size
+caps `shop check` names apply to the shop as it would be after, and no
+file may hold a path of one computer. A skill found nowhere is refused, with the places looked. `teams/<team>/skills/`
 then holds exactly the skills shipped: one no role names any more is
 removed (it stays in git's history). `requiredSkills` only grows: a
 plugin's skill no role names any more stays in team.json until you take
