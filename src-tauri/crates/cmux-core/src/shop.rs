@@ -2969,7 +2969,9 @@ Then give the planner the task.
 
         let plan = install(None).unwrap();
         assert_eq!(states(&plan), [New, New]);
-        let installed = config.join("teams/omakase-claude/skills/pdf");
+        // One component a join: compared as a string, `a/b` in a join
+        // keeps its slash on Windows, where the plan's path has `\`.
+        let installed = ["teams", "omakase-claude", "skills", "pdf"].iter().fold(config.clone(), |p, c| p.join(c));
         assert_eq!(plan.skills[1].path, installed.join("scripts").join("fill.sh").to_string_lossy());
         assert_eq!(std::fs::read(installed.join("SKILL.md")).unwrap(), b"# pdf\n");
         assert_eq!(std::fs::read(installed.join("scripts/fill.sh")).unwrap(), script);
