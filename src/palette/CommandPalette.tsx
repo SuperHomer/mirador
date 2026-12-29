@@ -585,6 +585,7 @@ export function CommandPalette() {
     const { question: q, go } = pendingSkills;
     const refused = q.problem ?? q.skills.find((s) => s.state === "refused")?.problem ?? null;
     const differs = q.skills.some((s) => s.state === "differs");
+    const missing = q.skills.some((s) => s.state === "missing" && !s.yours);
     const state = (s: (typeof q.skills)[number]) =>
       s.state === "missing"
         ? "new"
@@ -611,7 +612,14 @@ export function CommandPalette() {
           disabled: refused !== null,
           run: () => go("add"),
         },
-        { id: "skills:skip", title: "Start without them", run: () => go("skip") },
+        {
+          id: "skills:skip",
+          title: "Start without them",
+          // Rust refuses a role naming a skill Claude Code cannot see, so
+          // a skip is remembered only once none is missing.
+          hint: missing ? "a member whose role names a skill you don't have elsewhere won't start" : "",
+          run: () => go("skip"),
+        },
         { id: "skills:cancel", title: "Cancel", hint: "start nothing", run: () => {} },
         ...q.skills.map((s) => ({
           id: `skills:skill:${s.name}`,

@@ -2321,8 +2321,10 @@ pub struct TeamSkillsQuestion {
     /// The start's repository root, else its folder.
     pub project: String,
     pub skills: Vec<SkillAsked>,
-    /// Why the team's own copy of its skills cannot be read: adding them
-    /// is refused, starting without them is not.
+    /// Why its skills cannot be added: the team's own copy cannot be read,
+    /// or the project's `.claude/skills` are the person's own (the home,
+    /// a Claude Code account's). Adding them is refused, starting without
+    /// them is not.
     pub problem: Option<String>,
 }
 
@@ -2335,6 +2337,10 @@ pub struct SkillAsked {
     pub files: Vec<SkillFileAsked>,
     /// For `refused`: the link or the entry in the way.
     pub problem: Option<String>,
+    /// For `missing`: a Claude Code account's own skills have one by
+    /// this name, so a member naming it starts without the team's.
+    #[serde(default)]
+    pub yours: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

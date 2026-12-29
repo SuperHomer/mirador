@@ -5,12 +5,18 @@
 //!
 //! Only a named skill is offered: one in `.claude/skills/` is open to
 //! every Claude Code session in the project, not just the team's. A
-//! plugin's skill (`plugin:skill`) and `requiredSkills` are never set up;
-//! Claude Code says at launch when it cannot see a skill a role names.
-//! Nothing is deleted, and nothing is written through a link.
+//! plugin's skill (`plugin:skill`) and `requiredSkills` are never set up.
+//! A member whose role names a skill Claude Code cannot see does not
+//! start: its settings are refused (`role_limits::settings`). Nothing is
+//! deleted, and nothing is written through a link. Nor is anything set
+//! up in the home or a Claude Code account's folder, where
+//! `.claude/skills` is the person's own, every project's.
 //!
-//! The person's answer, add or skip, is remembered per project and team,
-//! for as long as the team's skills are the ones answered about.
+//! The person's answer is remembered per project and team, for as long
+//! as the team's skills are the ones answered about. An add always is.
+//! A skip is only once each skill is in the project or in an account's
+//! own skills: before that, a member naming one cannot start, and a
+//! remembered skip would fail every later start the same way unasked.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -79,13 +85,37 @@ fn answers_path() -> PathBuf {
     crate::session::data_dir().join("team-skills.json")
 }
 
-/// The skills team `team` of `catalog` would set up for a start in `cwd`.
-pub fn skills_for_start(catalog: &RoleCatalog, team: &str, cwd: &Path) -> Result<SkillsForStart, String> {
-    skills_for_start_in(catalog, team, cwd, &answers_path())
+/// Each Claude Code account's folder, whose `skills` are the person's
+/// own, for every project. The first is always `~/.claude`, so the home
+/// is one too, as the project holding it.
+fn personal_dirs() -> Vec<PathBuf> {
+    crate::claude_integration::accounts()
 }
 
-fn skills_for_start_in(catalog: &RoleCatalog, team: &str, cwd: &Path, answers: &Path) -> Result<SkillsForStart, String> {
-    let (plan, _) = plan_of(catalog, team, cwd)?;
+/// An account of `personal` has a skill by this name of its own.
+fn is_yours(name: &str, personal: &[PathBuf]) -> bool {
+    personal.iter().any(|p| p.join("skills").join(name).is_dir())
+}
+
+/// `project` is one of `personal`, or holds one as its `.claude`.
+fn is_personal(project: &Path, personal: &[PathBuf]) -> bool {
+    let same = |a: &Path, b: &Path| a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b);
+    personal.iter().any(|p| same(project, p) || same(&project.join(".claude"), p))
+}
+
+/// The skills team `team` of `catalog` would set up for a start in `cwd`.
+pub fn skills_for_start(catalog: &RoleCatalog, team: &str, cwd: &Path) -> Result<SkillsForStart, String> {
+    skills_for_start_in(catalog, team, cwd, &answers_path(), &personal_dirs())
+}
+
+fn skills_for_start_in(
+    catalog: &RoleCatalog,
+    team: &str,
+    cwd: &Path,
+    answers: &Path,
+    personal: &[PathBuf],
+) -> Result<SkillsForStart, String> {
+    let (plan, _) = plan_of(catalog, team, cwd, personal)?;
     let remembered = read_answers(answers)
         .into_iter()
         .find(|a| a.project == plan.project && a.team == plan.team && a.fingerprint == plan.fingerprint)
@@ -99,11 +129,11 @@ fn skills_for_start_in(catalog: &RoleCatalog, team: &str, cwd: &Path, answers: &
 /// differs from the team's: that may be the person's own edits, which an
 /// add would replace.
 pub fn question(catalog: &RoleCatalog, team: &str, cwd: &Path) -> Option<TeamSkillsQuestion> {
-    question_in(catalog, team, cwd, &answers_path())
+    question_in(catalog, team, cwd, &answers_path(), &personal_dirs())
 }
 
-fn question_in(catalog: &RoleCatalog, team: &str, cwd: &Path, answers: &Path) -> Option<TeamSkillsQuestion> {
-    match needed(catalog, team, cwd, answers) {
+fn question_in(catalog: &RoleCatalog, team: &str, cwd: &Path, answers: &Path, personal: &[PathBuf]) -> Option<TeamSkillsQuestion> {
+    match needed(catalog, team, cwd, answers, personal) {
         Need::Ask(question) => Some(question),
         Need::Nothing | Need::Answered(_) => None,
     }
@@ -115,17 +145,24 @@ fn question_in(catalog: &RoleCatalog, team: &str, cwd: &Path, answers: &Path) ->
 /// answer and has none; and refused when adding them meets a link or a
 /// team copy that cannot be read. Run before the start opens a pane.
 pub fn decide(catalog: &RoleCatalog, team: &str, cwd: &Path, given: Option<Answer>) -> Result<(), String> {
-    decide_in(catalog, team, cwd, given, &answers_path())
+    decide_in(catalog, team, cwd, given, &answers_path(), &personal_dirs())
 }
 
-fn decide_in(catalog: &RoleCatalog, team: &str, cwd: &Path, given: Option<Answer>, answers: &Path) -> Result<(), String> {
-    let answer = match (needed(catalog, team, cwd, answers), given) {
+fn decide_in(
+    catalog: &RoleCatalog,
+    team: &str,
+    cwd: &Path,
+    given: Option<Answer>,
+    answers: &Path,
+    personal: &[PathBuf],
+) -> Result<(), String> {
+    let answer = match (needed(catalog, team, cwd, answers, personal), given) {
         (Need::Nothing, _) => return Ok(()),
         (_, Some(given)) => given,
         (Need::Answered(remembered), None) => remembered,
         (Need::Ask(question), None) => return Err(question_text(&question)),
     };
-    let (plan, _) = match (plan_of(catalog, team, cwd), answer) {
+    let (plan, _) = match (plan_of(catalog, team, cwd, personal), answer) {
         (Ok(plan), _) => plan,
         (Err(_), Answer::Skip) => return Ok(()),
         (Err(e), Answer::Add) => return Err(format!("team `{team}`'s skills cannot be added: {e}")),
@@ -143,7 +180,13 @@ fn decide_in(catalog: &RoleCatalog, team: &str, cwd: &Path, given: Option<Answer
             return Err(format!("team `{team}`'s skills cannot be added: {}", refused.join("; ")));
         }
         let chosen: Vec<String> = plan.skills.iter().filter(|s| s.state != SkillState::Same).map(|s| s.name.clone()).collect();
-        apply(catalog, team, cwd, &chosen)?;
+        apply_in(catalog, team, cwd, &chosen, personal)?;
+    }
+    // A skill new to the project fails the start of a member naming it,
+    // unless the person has it elsewhere: remembered, a skip would fail
+    // every later start that way without asking again.
+    if answer == Answer::Skip && plan.skills.iter().any(|s| s.state == SkillState::Missing && !is_yours(&s.name, personal)) {
+        return Ok(());
     }
     remember_in(&plan, answer, answers)
 }
@@ -156,8 +199,8 @@ enum Need {
     Ask(TeamSkillsQuestion),
 }
 
-fn needed(catalog: &RoleCatalog, team: &str, cwd: &Path, answers: &Path) -> Need {
-    let start = match skills_for_start_in(catalog, team, cwd, answers) {
+fn needed(catalog: &RoleCatalog, team: &str, cwd: &Path, answers: &Path, personal: &[PathBuf]) -> Need {
+    let start = match skills_for_start_in(catalog, team, cwd, answers, personal) {
         Ok(start) => start,
         Err(e) => {
             let project = cwd.to_str().and_then(crate::git::find_repo_root).unwrap_or_else(|| cwd.to_path_buf());
@@ -174,10 +217,12 @@ fn needed(catalog: &RoleCatalog, team: &str, cwd: &Path, answers: &Path) -> Need
         .skills
         .iter()
         .filter_map(|s| {
-            let asked = |state, files, problem| SkillAsked { name: s.name.clone(), state, files, problem };
+            let asked = |state, files, problem| SkillAsked { name: s.name.clone(), state, files, problem, yours: false };
             match &s.state {
                 SkillState::Same => None,
-                SkillState::Missing => Some(asked(SkillAskedState::Missing, Vec::new(), None)),
+                SkillState::Missing => {
+                    Some(SkillAsked { yours: is_yours(&s.name, personal), ..asked(SkillAskedState::Missing, Vec::new(), None) })
+                }
                 SkillState::Refused(why) => Some(asked(SkillAskedState::Refused, Vec::new(), Some(why.clone()))),
                 SkillState::Differs(files) => Some(asked(
                     SkillAskedState::Differs,
@@ -193,6 +238,9 @@ fn needed(catalog: &RoleCatalog, team: &str, cwd: &Path, answers: &Path) -> Need
     // A remembered add would replace the person's edits, or be refused
     // for a link: asked again, so a skip stays at hand.
     let unsafe_add = asked.iter().any(|s| matches!(s.state, SkillAskedState::Differs | SkillAskedState::Refused));
+    // A skip remembered while every skill was there, and one gone since:
+    // a member naming it may not start now, so asked again.
+    let missing = asked.iter().any(won_t_start);
     let question = TeamSkillsQuestion {
         team: team.into(),
         project: start.plan.project.to_string_lossy().into_owned(),
@@ -201,9 +249,16 @@ fn needed(catalog: &RoleCatalog, team: &str, cwd: &Path, answers: &Path) -> Need
     };
     match start.remembered {
         Some(Answer::Add) if unsafe_add => Need::Ask(question),
+        Some(Answer::Skip) if missing => Need::Ask(question),
         Some(remembered) => Need::Answered(remembered),
         None => Need::Ask(question),
     }
+}
+
+/// A skill new to the project and not the person's own: a member whose
+/// role names it fails to start without it.
+fn won_t_start(s: &SkillAsked) -> bool {
+    s.state == SkillAskedState::Missing && !s.yours
 }
 
 /// The question as a start's refusal says it: each skill and what the
@@ -211,7 +266,7 @@ fn needed(catalog: &RoleCatalog, team: &str, cwd: &Path, answers: &Path) -> Need
 pub fn question_text(q: &TeamSkillsQuestion) -> String {
     let mut out = vec![format!("team `{}` brings skills for {}/.claude/skills:", q.team, q.project)];
     if let Some(problem) = &q.problem {
-        out.push(format!("  its skills cannot be read: {problem}"));
+        out.push(format!("  they cannot be added: {problem}"));
     }
     for s in &q.skills {
         match s.state {
@@ -234,9 +289,12 @@ pub fn question_text(q: &TeamSkillsQuestion) -> String {
     }
     out.push(
         "Start it again with --skills add to set them up in the project (the team's files replace those that differ), \
-         or --skills skip to start without them. The answer is remembered."
+         or --skills skip to start without them. An add is remembered, and a skip once each skill is in the project or your own skills."
             .into(),
     );
+    if q.skills.iter().any(won_t_start) {
+        out.push("Without them, a member whose role names a skill you don't have elsewhere won't start.".into());
+    }
     out.join("\n")
 }
 
@@ -245,7 +303,11 @@ pub fn question_text(q: &TeamSkillsQuestion) -> String {
 /// added, a differing one replaced, nothing removed. Answers the paths
 /// written.
 pub fn apply(catalog: &RoleCatalog, team: &str, cwd: &Path, chosen: &[String]) -> Result<Vec<PathBuf>, String> {
-    let (plan, files) = plan_of(catalog, team, cwd)?;
+    apply_in(catalog, team, cwd, chosen, &personal_dirs())
+}
+
+fn apply_in(catalog: &RoleCatalog, team: &str, cwd: &Path, chosen: &[String], personal: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let (plan, files) = plan_of(catalog, team, cwd, personal)?;
     let mut written = Vec::new();
     for name in chosen {
         let Some(skill) = plan.skills.iter().find(|s| &s.name == name) else {
@@ -294,8 +356,9 @@ fn read_answers(path: &Path) -> Vec<Remembered> {
     std::fs::read_to_string(path).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
 }
 
-/// The plan, and the team's files of the skills it offers.
-fn plan_of(catalog: &RoleCatalog, team: &str, cwd: &Path) -> Result<(SkillsPlan, Vec<SkillFile>), String> {
+/// The plan, and the team's files of the skills it offers. Refused when
+/// there are some and the project is one of `personal`.
+fn plan_of(catalog: &RoleCatalog, team: &str, cwd: &Path, personal: &[PathBuf]) -> Result<(SkillsPlan, Vec<SkillFile>), String> {
     let t = catalog.teams.iter().find(|t| t.name == team).ok_or_else(|| format!("no team `{team}`"))?;
     let named: BTreeSet<&str> = t
         .members
@@ -321,6 +384,12 @@ fn plan_of(catalog: &RoleCatalog, team: &str, cwd: &Path) -> Result<(SkillsPlan,
             .filter(|f| named.contains(f.skill.as_str()))
             .collect()
     };
+    if !files.is_empty() && is_personal(&project, personal) {
+        return Err(format!(
+            "{}/.claude/skills holds your own skills, for every project: start the team in a project to set its skills up there",
+            project.display()
+        ));
+    }
     let names: BTreeSet<&str> = files.iter().map(|f| f.skill.as_str()).collect();
     let skills = names
         .into_iter()
@@ -507,7 +576,7 @@ mod tests {
             crate::roles::catalog_in(None, &self.global, &[])
         }
         fn start(&self) -> SkillsForStart {
-            skills_for_start_in(&self.catalog(), "squad", &self.project.join("src/deep"), &self.root.join("answers.json")).unwrap()
+            skills_for_start_in(&self.catalog(), "squad", &self.project.join("src/deep"), &self.root.join("answers.json"), &[]).unwrap()
         }
         fn skill(&self) -> PathBuf {
             self.project.join(".claude/skills/pdf")
@@ -532,7 +601,7 @@ mod tests {
 
         let plain = s.root.join("plain");
         std::fs::create_dir_all(&plain).unwrap();
-        let start = skills_for_start_in(&s.catalog(), "squad", &plain, &s.root.join("answers.json")).unwrap();
+        let start = skills_for_start_in(&s.catalog(), "squad", &plain, &s.root.join("answers.json"), &[]).unwrap();
         assert_eq!(start.plan.project, plain, "outside a repository, the folder itself");
     }
 
@@ -546,7 +615,7 @@ mod tests {
         ] {
             let mut catalog = s.catalog();
             change(catalog.teams.iter_mut().find(|t| t.name == "squad").unwrap());
-            let start = skills_for_start_in(&catalog, "squad", &s.project, &s.root.join("answers.json")).unwrap();
+            let start = skills_for_start_in(&catalog, "squad", &s.project, &s.root.join("answers.json"), &[]).unwrap();
             assert_eq!(start.plan.skills, Vec::new());
         }
     }
@@ -626,8 +695,8 @@ mod tests {
     fn a_start_asks_then_goes_by_the_answer() {
         let s = setup("decide");
         let answers = s.root.join("answers.json");
-        let decide = |given| decide_in(&s.catalog(), "squad", &s.project, given, &answers);
-        let asked = || question_in(&s.catalog(), "squad", &s.project, &answers);
+        let decide = |given| decide_in(&s.catalog(), "squad", &s.project, given, &answers, &[]);
+        let asked = || question_in(&s.catalog(), "squad", &s.project, &answers, &[]);
 
         let err = decide(None).unwrap_err();
         assert!(err.contains("  pdf: new") && err.contains("--skills add") && err.contains("--skills skip"), "{err}");
@@ -635,10 +704,13 @@ mod tests {
         let q = asked().unwrap();
         assert_eq!((q.skills.len(), q.skills[0].state, q.project.as_str()), (1, SkillAskedState::Missing, &*s.project.to_string_lossy()));
 
+        // A skip while pdf is new to the project starts this once, and is
+        // asked again: a member naming it may not start without it.
         decide(Some(Answer::Skip)).unwrap();
         assert!(!s.project.join(".claude").exists());
-        assert_eq!(asked(), None, "skip is remembered");
-        decide(None).unwrap();
+        assert!(asked().is_some(), "a skip with a skill missing is not remembered");
+        let err = decide(None).unwrap_err();
+        assert!(err.contains("a member whose role names a skill you don't have elsewhere won't start"), "{err}");
 
         decide(Some(Answer::Add)).unwrap();
         assert!(s.skill().join("scripts/fill.sh").exists());
@@ -655,8 +727,36 @@ mod tests {
         // A remembered skip holds over it.
         decide(Some(Answer::Skip)).unwrap();
         assert_eq!(asked(), None);
+        // Until the skill is gone from the project: then it is asked again.
+        let kept = s.root.join("kept-pdf");
+        std::fs::rename(s.skill(), &kept).unwrap();
+        assert_eq!(asked().map(|q| q.skills[0].state), Some(SkillAskedState::Missing), "a remembered skip with a skill gone");
+        std::fs::rename(&kept, s.skill()).unwrap();
+        assert_eq!(asked(), None, "back, the skip holds again");
         decide(Some(Answer::Add)).unwrap();
         assert_eq!(std::fs::read_to_string(s.skill().join("SKILL.md")).unwrap(), "# pdf\nRead PDFs.\n");
+    }
+
+    /// A skill the project lacks but an account has of its own: the
+    /// member starts, so a skip is remembered and stays, unwarned.
+    #[test]
+    fn a_skill_of_the_persons_own_lets_a_skip_be_remembered() {
+        let s = setup("yours");
+        let answers = s.root.join("answers.json");
+        let account = s.root.join("account");
+        std::fs::create_dir_all(account.join("skills/pdf")).unwrap();
+        let personal = [account];
+        let decide = |given| decide_in(&s.catalog(), "squad", &s.project, given, &answers, &personal);
+        let asked = || question_in(&s.catalog(), "squad", &s.project, &answers, &personal);
+
+        let q = asked().expect("still offered for an add");
+        assert_eq!((q.skills[0].state, q.skills[0].yours), (SkillAskedState::Missing, true));
+        let err = decide(None).unwrap_err();
+        assert!(err.contains("  pdf: new") && !err.contains("won't start"), "{err}");
+        decide(Some(Answer::Skip)).unwrap();
+        assert_eq!(asked(), None, "the skip is remembered, and holds");
+        decide(None).unwrap();
+        assert!(!s.project.join(".claude").exists());
     }
 
     #[cfg(unix)]
@@ -667,7 +767,7 @@ mod tests {
         let elsewhere = s.root.join("elsewhere");
         std::fs::create_dir_all(&elsewhere).unwrap();
         std::os::unix::fs::symlink(&elsewhere, s.project.join(".claude")).unwrap();
-        let decide = |given| decide_in(&s.catalog(), "squad", &s.project, given, &answers);
+        let decide = |given| decide_in(&s.catalog(), "squad", &s.project, given, &answers, &[]);
         assert!(decide(None).unwrap_err().contains("pdf: refused"));
         let err = decide(Some(Answer::Add)).unwrap_err();
         assert!(err.contains("cannot be added: skill `pdf`") && err.contains("a link"), "{err}");
@@ -677,11 +777,11 @@ mod tests {
         // A remembered add, and then a link: asked again, not refused.
         let s = setup("decide-link-later");
         let answers = s.root.join("answers.json");
-        let decide = |given| decide_in(&s.catalog(), "squad", &s.project, given, &answers);
+        let decide = |given| decide_in(&s.catalog(), "squad", &s.project, given, &answers, &[]);
         decide(Some(Answer::Add)).unwrap();
         std::fs::rename(s.project.join(".claude"), s.root.join("moved")).unwrap();
         std::os::unix::fs::symlink(s.root.join("moved"), s.project.join(".claude")).unwrap();
-        let q = question_in(&s.catalog(), "squad", &s.project, &answers).expect("asked again");
+        let q = question_in(&s.catalog(), "squad", &s.project, &answers, &[]).expect("asked again");
         assert_eq!(q.skills[0].state, SkillAskedState::Refused);
         assert!(decide(None).unwrap_err().contains("pdf: refused"));
 
@@ -689,8 +789,8 @@ mod tests {
         let s = setup("decide-unreadable");
         let answers = s.root.join("answers.json");
         std::os::unix::fs::symlink("/etc/hosts", s.global.join("teams/squad/skills/pdf/hosts")).unwrap();
-        let decide = |given| decide_in(&s.catalog(), "squad", &s.project, given, &answers);
-        assert!(decide(None).unwrap_err().contains("its skills cannot be read"));
+        let decide = |given| decide_in(&s.catalog(), "squad", &s.project, given, &answers, &[]);
+        assert!(decide(None).unwrap_err().contains("they cannot be added: team `squad`'s skills"));
         assert!(decide(Some(Answer::Add)).unwrap_err().contains("cannot be added"));
         decide(Some(Answer::Skip)).unwrap();
     }
@@ -707,12 +807,40 @@ mod tests {
         // Another project has its own answer.
         let plain = s.root.join("plain");
         std::fs::create_dir_all(&plain).unwrap();
-        assert_eq!(skills_for_start_in(&s.catalog(), "squad", &plain, &answers).unwrap().remembered, None);
+        assert_eq!(skills_for_start_in(&s.catalog(), "squad", &plain, &answers, &[]).unwrap().remembered, None);
         // A carried skill no role names is not what was answered about.
         std::fs::write(s.global.join("teams/squad/skills/unnamed/SKILL.md"), "# changed\n").unwrap();
         assert_eq!(s.start().remembered, Some(Answer::Add));
         // An update that changes the team's skills asks again.
         std::fs::write(s.global.join("teams/squad/skills/pdf/SKILL.md"), "# pdf\nv2\n").unwrap();
         assert_eq!(s.start().remembered, None);
+    }
+
+    /// Started in the home, or a folder whose `.claude` is a Claude Code
+    /// account's, the project's `.claude/skills` are the person's own:
+    /// nothing is set up there, and the start says why.
+    #[test]
+    fn nothing_is_set_up_in_the_persons_own_skills() {
+        let s = setup("personal");
+        let answers = s.root.join("answers.json");
+        // The project stands in for the home, then for a folder holding an
+        // account (CLAUDE_CONFIG_DIR=<project>/.claude).
+        for personal in [s.project.clone(), s.project.join(".claude")] {
+            let personal = [personal];
+            let decide = |given| decide_in(&s.catalog(), "squad", &s.project, given, &answers, &personal);
+            let q = question_in(&s.catalog(), "squad", &s.project, &answers, &personal).expect("asked, to say why");
+            let problem = q.problem.unwrap();
+            assert!(problem.contains("holds your own skills") && problem.contains("start the team in a project"), "{problem}");
+            assert!(decide(Some(Answer::Add)).unwrap_err().contains("holds your own skills"));
+            decide(Some(Answer::Skip)).unwrap();
+            assert!(!s.project.join(".claude").exists(), "nothing written");
+            assert!(apply_in(&s.catalog(), "squad", &s.project, &["pdf".into()], &personal).is_err());
+        }
+        // A folder inside it is its own project.
+        let inner = s.project.join("src");
+        let personal = [s.project.clone()];
+        std::fs::remove_dir_all(s.project.join(".git")).unwrap();
+        let start = skills_for_start_in(&s.catalog(), "squad", &inner, &answers, &personal).unwrap();
+        assert_eq!(start.plan.project, inner);
     }
 }

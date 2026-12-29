@@ -347,6 +347,21 @@ fn versioned(file: &str, key: &str, text: &str) -> Result<serde_json::Value, Str
 /// server sends, so this is not a limit on the transfer.
 pub const MAX_SHOP_BYTES: u64 = 20 * 1024 * 1024;
 
+/// The most one team's skills may weigh in all. Well under
+/// [`MAX_SHOP_BYTES`]: every fetch of the shop downloads every team's
+/// skills, so one team allowed the shop's whole cap would make the next
+/// change anywhere in the shop push it over, and every fetch of it,
+/// for every team in it, would fail.
+pub const MAX_TEAM_SKILLS_BYTES: u64 = 5 * 1024 * 1024;
+
+/// What is wrong with a shop whose files, `.git` aside, weigh `bytes`:
+/// over [`MAX_SHOP_BYTES`], every fetch of it is refused.
+fn shop_size_problem(bytes: u64) -> Option<String> {
+    (bytes > MAX_SHOP_BYTES).then(|| {
+        format!("the shop's files are larger than {} MB in all: a fetch of it would be refused", MAX_SHOP_BYTES / 1024 / 1024)
+    })
+}
+
 /// A shop as fetched: its files in the app's cache, at a commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fetched {
@@ -475,7 +490,7 @@ pub fn team_in(dir: &Path, team: &str) -> Result<ShopTeamFiles, String> {
 /// anything but a folder or a file, a link most of all, since an install
 /// would copy what it points at; a name that is not one, which a plugin's
 /// `plugin:skill` never is, since a shop never ships a plugin's skill; a
-/// file over [`MAX_TEXT`], and skills over [`MAX_SHOP_BYTES`] in all.
+/// file over [`MAX_TEXT`], and skills over [`MAX_TEAM_SKILLS_BYTES`] in all.
 pub(crate) fn skill_files(dir: &Path, folder: &str) -> Result<Vec<SkillFile>, Vec<String>> {
     let skills = format!("{folder}/skills");
     if std::fs::symlink_metadata(dir.join(&skills)).is_err() {
@@ -499,8 +514,8 @@ pub(crate) fn skill_files(dir: &Path, folder: &str) -> Result<Vec<SkillFile>, Ve
         }
         total += walk_skill(dir, &at, &skill, &[], &mut files, &mut problems);
     }
-    if total > MAX_SHOP_BYTES {
-        problems.push(format!("{skills}: larger than {} MB in all", MAX_SHOP_BYTES / 1024 / 1024));
+    if total > MAX_TEAM_SKILLS_BYTES {
+        problems.push(format!("{skills}: larger than {} MB in all", MAX_TEAM_SKILLS_BYTES / 1024 / 1024));
     }
     files.sort_by(|a, b| (&a.skill, &a.file).cmp(&(&b.skill, &b.file)));
     if problems.is_empty() {
@@ -698,6 +713,10 @@ pub fn check_shop(dir: &Path, write: bool, base: Option<&str>) -> ShopCheck {
         }
     }
     folders.sort();
+    match tree_bytes(dir, true) {
+        Ok(bytes) => problems.extend(shop_size_problem(bytes)),
+        Err(e) => problems.push(format!("could not read the shop: {e}")),
+    }
     let mut entries = Vec::new();
     for team in &folders {
         let folder = format!("teams/{team}");
@@ -927,8 +946,8 @@ pub fn skills_to_publish(bundle: &Bundle, sources: &SkillSources) -> Result<Ship
         }
         shipped.from.push((skill, found.clone()));
     }
-    if total > MAX_SHOP_BYTES {
-        problems.push(format!("the skills are larger than {} MB in all", MAX_SHOP_BYTES / 1024 / 1024));
+    if total > MAX_TEAM_SKILLS_BYTES {
+        problems.push(format!("the skills are larger than {} MB in all", MAX_TEAM_SKILLS_BYTES / 1024 / 1024));
     }
     shipped.files.sort_by(|a, b| (&a.skill, &a.file).cmp(&(&b.skill, &b.file)));
     match problems.is_empty() {
@@ -1039,7 +1058,14 @@ pub fn publish_team(
     // written: a refused publish leaves the shop as it was.
     let texts = Texts { bundle: Ok(bundle_text), meta: Ok(files[1].1.clone()), flow };
     let (bundle, meta, _) = folder_of(&folder, &bundle.team, &shop.license, texts).map_err(|p| p.join("\n"))?;
-    let problems = bundle_problems(dir, &folder, &bundle, &meta, &skills.files);
+    let mut problems = bundle_problems(dir, &folder, &bundle, &meta, &skills.files);
+    // The shop as it will be: what is there, less the files and skills
+    // this replaces, plus what it writes (index.json's change aside).
+    let size = |file: &String| std::fs::symlink_metadata(dir.join(file)).map_or(0, |m| m.len());
+    let replaced = files.iter().map(|(file, _)| size(file)).sum::<u64>() + tree_bytes(&dir.join(&skills_dir), false).unwrap_or(0);
+    let added = files.iter().map(|(_, text)| text.len() as u64).sum::<u64>() + skills.files.iter().map(|f| f.bytes.len() as u64).sum::<u64>();
+    let now = tree_bytes(dir, true).map_err(|e| format!("could not read the shop: {e}"))?;
+    problems.extend(shop_size_problem(now.saturating_sub(replaced) + added));
     if !problems.is_empty() {
         return Err(problems.join("\n"));
     }
@@ -3229,6 +3255,47 @@ Then give the planner the task.
             let e = skills_to_publish(&pair(&[("boss", true)], "skills: [linked]\n"), &sources).unwrap_err();
             assert!(e.contains("hosts: a link"), "{e}");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// One team's skills are capped well under the shop's own cap, and a
+    /// shop over that cap fails its check, before a publish writes it.
+    #[test]
+    fn a_teams_skills_and_a_whole_shop_are_capped() {
+        let dir = shop_for("caps");
+        let root = dir.parent().unwrap().to_path_buf();
+        // Six files of 1 MB each: each under its own cap, together over a team's.
+        let heavy = |at: &Path| {
+            std::fs::create_dir_all(at).unwrap();
+            std::fs::write(at.join("SKILL.md"), "# heavy\n").unwrap();
+            for i in 0..6 {
+                std::fs::write(at.join(format!("part{i}.txt")), "x".repeat(MAX_TEXT)).unwrap();
+            }
+        };
+        heavy(&dir.join("teams/pair/skills/heavy"));
+        // A count, not the files: their 6 MB would fill a failure's output.
+        let e = skill_files(&dir, "teams/pair").map(|files| files.len()).unwrap_err();
+        assert!(e.iter().any(|p| p == "teams/pair/skills: larger than 5 MB in all"), "{e:?}");
+        let account = root.join("account");
+        heavy(&account.join("skills/heavy"));
+        let sources = SkillSources { team: None, project: None, accounts: vec![account] };
+        let e = skills_to_publish(&pair(&[("boss", true)], "skills: [heavy]\n"), &sources).map(|s| s.files.len()).unwrap_err();
+        assert!(e.contains("the skills are larger than 5 MB in all"), "{e}");
+        std::fs::remove_dir_all(dir.join("teams/pair")).unwrap();
+
+        // A shop whose files would make every fetch of it fail.
+        let filler = |bytes: u64| std::fs::File::create(dir.join("filler.bin")).unwrap().set_len(bytes).unwrap();
+        filler(MAX_SHOP_BYTES + 1);
+        let problems = check_shop(&dir, false, None).problems;
+        assert!(problems.iter().any(|p| p.contains("larger than 20 MB in all")), "{problems:?}");
+        // Under it now, over it once published: refused before a file is written.
+        filler(MAX_SHOP_BYTES - 64 * 1024);
+        assert_eq!(check_shop(&dir, false, None).problems, Vec::<String>::new());
+        let skill = SkillFile { skill: "notes".into(), file: "SKILL.md".into(), bytes: vec![b'x'; 100 * 1024] };
+        let shipped = ShippedSkills { files: vec![skill], ..ShippedSkills::default() };
+        let e = publish_team(&dir, &pair(&[("boss", true)], "skills: [notes]\n"), &shipped, Bump::Patch, Some("A pair")).unwrap_err();
+        assert!(e.contains("larger than 20 MB in all"), "{e}");
+        assert!(!dir.join("teams/pair").exists(), "written");
         let _ = std::fs::remove_dir_all(&root);
     }
 

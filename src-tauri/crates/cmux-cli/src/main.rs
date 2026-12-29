@@ -460,8 +460,11 @@ enum TeamAction {
         cwd: Option<String>,
         /// When the team brings skills its roles use: `add` sets them up
         /// in the project's .claude/skills/ (replacing files of theirs
-        /// that differ), `skip` starts without them. Asked, with what each
-        /// would change, when needed and not given; remembered.
+        /// that differ), `skip` starts without them, and a member whose role
+        /// names a skill you have nowhere else won't start. Asked, with what
+        /// each would change, when needed and not given; an add is
+        /// remembered, a skip once each skill is in the project or your
+        /// own skills.
         #[arg(long, value_parser = ["add", "skip"])]
         skills: Option<String>,
         #[arg(trailing_var_arg = true)]
