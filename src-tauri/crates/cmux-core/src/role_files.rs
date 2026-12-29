@@ -160,10 +160,30 @@ impl Places {
         Ok(path)
     }
 
-    /// Deletes the file at `path`.
+    /// Deletes the file at `path`, and a team's its skills: the
+    /// `<team>/skills` folder beside it that `team install` wrote. Left
+    /// behind, a reinstall of the team would conflict on files nothing
+    /// shows. Nothing is deleted through a link: one there, at `<team>`
+    /// or its `skills`, refuses the delete before anything goes.
     pub fn delete(&self, path: &Path) -> Result<(), String> {
-        self.check_path(path)?;
-        std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))
+        let (kind, _) = self.check_path(path)?;
+        let skills = match (kind, path.parent(), path.file_stem()) {
+            (Kind::Team, Some(dir), Some(team)) => {
+                let folder = dir.join(team);
+                for at in [&folder, &folder.join("skills")] {
+                    if std::fs::symlink_metadata(at).is_ok_and(|m| !m.is_dir()) {
+                        return Err(format!("{}: not a folder, and a team's skills are never deleted through a link", at.display()));
+                    }
+                }
+                Some(folder.join("skills")).filter(|s| s.exists())
+            }
+            _ => None,
+        };
+        std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        match skills {
+            Some(skills) => std::fs::remove_dir_all(&skills).map_err(|e| format!("{}: {e}", skills.display())),
+            None => Ok(()),
+        }
     }
 }
 
@@ -255,6 +275,48 @@ mod tests {
         p.delete(&path).unwrap();
         assert!(!path.exists());
         assert!(p.save(Kind::Role, RoleSource::Repo, "reviewer", "x", false).unwrap_err().contains("is gone"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Deleting a team takes its installed skills with it, and nothing
+    /// else beside it; a link there refuses the delete.
+    #[test]
+    fn deleting_a_team_deletes_its_skills() {
+        let (root, p) = places("delete-skills");
+        let team = p.save(Kind::Team, RoleSource::Global, "squad", template(Kind::Team), true).unwrap();
+        let folder = root.join("config/teams/squad");
+        std::fs::create_dir_all(folder.join("skills/pdf/scripts")).unwrap();
+        std::fs::write(folder.join("skills/pdf/SKILL.md"), "# pdf").unwrap();
+        std::fs::write(folder.join("skills/pdf/scripts/fill.sh"), "x").unwrap();
+        std::fs::write(folder.join("notes.md"), "mine").unwrap();
+        p.delete(&team).unwrap();
+        assert!(!team.exists());
+        assert!(!folder.join("skills").exists(), "its skills go with it");
+        assert_eq!(std::fs::read_to_string(folder.join("notes.md")).unwrap(), "mine", "only its skills");
+        // A role named as a team has no skills to take.
+        let role = p.save(Kind::Role, RoleSource::Global, "squad", "You.", true).unwrap();
+        std::fs::create_dir_all(root.join("config/roles/squad/skills")).unwrap();
+        p.delete(&role).unwrap();
+        assert!(root.join("config/roles/squad/skills").exists());
+
+        #[cfg(unix)]
+        {
+            let elsewhere = root.join("elsewhere");
+            std::fs::create_dir_all(elsewhere.join("skills/pdf")).unwrap();
+            std::fs::write(elsewhere.join("skills/pdf/SKILL.md"), "# theirs").unwrap();
+            for (link, to) in [(folder.join("skills"), elsewhere.join("skills")), (root.join("config/teams/linked"), elsewhere.clone())] {
+                let _ = std::fs::remove_dir_all(&folder);
+                std::fs::create_dir_all(&folder).unwrap();
+                std::os::unix::fs::symlink(&to, &link).unwrap();
+                let name = if link.ends_with("linked") { "linked" } else { "squad" };
+                let team = p.save(Kind::Team, RoleSource::Global, name, template(Kind::Team), true).unwrap();
+                assert!(p.delete(&team).unwrap_err().contains("never deleted through a link"));
+                assert!(team.exists(), "refused before anything goes");
+                assert!(elsewhere.join("skills/pdf/SKILL.md").exists());
+                std::fs::remove_file(&link).unwrap();
+                std::fs::remove_file(&team).unwrap();
+            }
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

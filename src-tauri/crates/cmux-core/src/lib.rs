@@ -48,6 +48,7 @@ pub mod roles;
 pub mod state;
 pub mod tasks;
 pub mod team_bundle;
+pub mod team_skills;
 pub mod teams;
 pub mod telegram;
 pub mod term_paths;

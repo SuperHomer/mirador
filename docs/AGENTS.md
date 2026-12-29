@@ -672,6 +672,7 @@ mira team start squad "add OAuth"        # a tab of its own; the task goes to th
 mira team start squad --host prod --dir /srv/app "add OAuth"   # every member on prod (see section 8)
 mira team start squad --on prod --dir ~/api "add OAuth"   # a saved computer, in another directory there
 mira team start squad --cwd ../api "add OAuth"   # in another folder here, with the team it sees
+mira team start squad --skills add|skip "add OAuth"   # set up the skills it brings in the project, or start without
 mira team list                           # running teams: each member's state and pane
 mira team add reviewer [--name gate] [task…]  # another member, beside this pane; the task is its first message
 mira team restart [member…]              # bring back exited or closed members
@@ -695,6 +696,33 @@ relative folder is from where `mira` runs, as for any path you type; a
 folder that is not there is refused and opens nothing. It is a folder on
 this computer, so it goes with none of `--host`, `--dir` or `--on`; a
 directory on a saved computer is `--on <name> --dir <path>`.
+
+A team installed from a shop can bring skills (`skills/<skill>/` beside
+its team file). A start on this computer sets up the ones a member's
+role names in the project's `.claude/skills/`, where Claude Code finds
+them: the project is the start's repository root, else its folder. A
+skill there is open to every Claude Code session in the project, so the
+start asks first. Without `--skills`, it is refused before any pane
+opens, with each skill and what the project has of it: new, differs
+(each file, with a diff of a text one, from the project's to the
+team's), or refused (a link on the way, never written through). Then
+`--skills add` writes the team's files, replacing those that differ and
+deleting nothing, and `--skills skip` starts without them. An answer is
+remembered for the project and the team, and holds while the team's
+skills stay the same. An add always is. A skip is only when the members'
+Claude Code already sees every skill the project lacks, asked as their
+launch asks it: a member whose role names a skill it cannot see does not
+start, and the question says so. A remembered skip is asked again once
+a skill they cannot see goes missing, and a remembered add while a skill
+differs, which may be your own edits, or is refused. An add is refused when a skill is
+refused or the team's own copy of its skills cannot be read; a skip
+still starts. A skill the team carries and no role names is never set
+up, and neither is a plugin's. Nothing is set up in your own skills:
+when the project is the home folder or a Claude Code account's folder,
+an add is refused and says to start the team in a project. A start on a
+remote sets up none. In the app, the palette asks the same after Path:
+Add the skills, Start without them, or Cancel. Over the socket,
+`"skills": "add"` or `"skip"` on `team_start`.
 
 `team cost` estimates, before a team starts, what its prompts cost — the
 team the calling pane's directory sees, refused as `team start` would
@@ -997,9 +1025,18 @@ omakase-claude 1.0.0 from mirador-teams at 02e6eae, MIT
 A team is prompts and permissions: "in the official shop" means reviewed, not safe. Read the roles before --yes.
 ```
 
-A team that ships skills, or names skills the user must already have, is
-refused for now: this Mirador does not install a team's skills yet. With
-`--yes`, once installed, a pin is written beside the team file,
+A team's skills, its `skills/<skill>/` folders, install with it in
+`<teams dir>/<team>/skills/<skill>/`, beside the team file (the
+installed name, after `--rename`), where nothing that reads `teams/`
+looks; deleting the team in the agent editor deletes that folder too.
+The plan lists every file of them, scripts included, as new, the
+same or a conflict, and a conflict refuses the install as any other
+file's does; the files' executable bits are not carried. A plugin's
+skill is only required, as `plugin:skill` in `requiredSkills`: the user
+must have that plugin, and Mirador never copies or sets one up. A
+start sets the installed skills up in the project, asking first (see
+`team start`). With `--yes`, once installed, a pin is written beside
+the team file,
 `<teams dir>/<team>.shop.json` (the installed name, after `--rename`):
 `{"url", "commit", "path", "version"}`, what a later update compares
 with. Over the socket:
@@ -1025,13 +1062,18 @@ exits 1; or one line, ``ok: shop `acme-teams`, 2 teams``. It checks that
 team folder with its `README.md`, bundle, `team.json` and `flow.json`;
 that the bundle is the folder's team and passes what `team import`
 checks, without writing anything; that `team.json` parses and
-`flow.json` holds together against the team's members; that each skill
-a role names is in `skills/<skill>/SKILL.md` or the team's
-`requiredSkills`, and each skill shipped is named; and that no file of
-the team carries a path of one computer (`/Users/…`, `/home/…`,
-`C:\Users\…`, inside an `.app`). And that `index.json` is what the team
-folders give, to the byte: `--write` writes it when it is the only
-problem, and leaves it as it is when anything else is wrong.
+`flow.json` holds together against the team's members, and its
+`requiredSkills` names skills or a plugin's `plugin:skill`; that each
+skill a role names is in `skills/<skill>/SKILL.md` or the team's
+`requiredSkills`, and each skill shipped is named, has a plain name (a
+plugin's skill is never shipped), and holds only files and folders with
+plain names, no link and no file over 1 MB, and 5 MB in all; that the
+shop's files are 20 MB in all at most, since a fetch refuses a larger
+shop; and that no file of the team, its skills' included, carries a
+path of one computer (`/Users/…`, `/home/…`, `C:\Users\…`, inside an
+`.app`). And that `index.json` is what the team folders give, to the
+byte: `--write` writes it when it is the only problem, and leaves it as
+it is when anything else is wrong.
 
 With `--base <ref>`, a team folder that differs from the ref, a file not
 yet added counted, must have raised its `version` from what it was
@@ -1068,10 +1110,29 @@ needs `--description`, and gets version 1.0.0, a `flow.json` from you to
 its lead and from the lead to each other member, and a README from its
 members, both for you to write on. A team already there gets its bundle
 and its version raised (`--bump`, patch by default) and keeps its
-README and flow; `--description` replaces its description. A team
-whose roles use skills is refused until skills install with their
-team. The team is checked as `shop check` checks it before anything is
-written, and the index is written after.
+README and flow; `--description` replaces its description. The skills
+its roles name go with it. A plugin's (`plugin:skill`) and Mirador's own
+(`mira`, `mira-diff`) are added to team.json's `requiredSkills`, never
+shipped. Each other one is copied into `teams/<team>/skills/<skill>/`
+from the first place that has it: the installed team's own copy
+(`<teams dir>/<team>/skills/`, where a shop's install put it), this
+project's `.claude/skills/` (the repository root of the folder you run
+publish in, else that folder), then each Claude Code account's
+`skills/`. Publish says where each came from. A skill folder may be a
+link; inside it, files must be plain files with plain names, hidden ones
+and `__pycache__` and `node_modules` folders are left out, the size
+caps `shop check` names apply to the shop as it would be after, and no
+file may hold a path of one computer. A skill found nowhere is refused, with the places looked. `teams/<team>/skills/`
+then holds exactly the skills shipped: one no role names any more is
+removed (it stays in git's history). `requiredSkills` only grows: a
+plugin's skill no role names any more stays in team.json until you take
+it out by hand. When any skill came from somewhere other than the
+installed team's own copy (this project's or an account's), publish
+stops after the commit, as `--no-push` does, and says to read
+`teams/<team>/skills/` in the clone before you push it: those are your
+own files, never read for a shop before. The team is checked as `shop
+check` checks it before anything is written, and the index is written
+after.
 
 The clone must be a git work tree with nothing uncommitted. Publish
 commits the team and the index on a new branch,

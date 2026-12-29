@@ -458,6 +458,15 @@ enum TeamAction {
         /// the team is the one it sees, and every member works there.
         #[arg(long, conflicts_with_all = ["host", "dir", "on"])]
         cwd: Option<String>,
+        /// When the team brings skills its roles use: `add` sets them up
+        /// in the project's .claude/skills/ (replacing files of theirs
+        /// that differ), `skip` starts without them, and a member whose role
+        /// names a skill you have nowhere else won't start. Asked, with what
+        /// each would change, when needed and not given; an add is
+        /// remembered, a skip once each skill is in the project or your
+        /// own skills.
+        #[arg(long, value_parser = ["add", "skip"])]
+        skills: Option<String>,
         #[arg(trailing_var_arg = true)]
         task: Vec<String>,
     },
@@ -1493,8 +1502,12 @@ fn run(cli: Cli) -> Result<(), String> {
             }
         },
         Command::Team { action } => match action {
-            TeamAction::Start { team, title, host, dir, on, cwd, task } => Request::TeamStart {
+            TeamAction::Start { team, title, host, dir, on, cwd, skills, task } => Request::TeamStart {
                 team,
+                skills: skills.map(|s| match s.as_str() {
+                    "add" => cmux_protocol::SkillsAnswer::Add,
+                    _ => cmux_protocol::SkillsAnswer::Skip,
+                }),
                 host,
                 dir,
                 on,
@@ -2660,8 +2673,9 @@ fn browse_lines(browsed: &[cmux_protocol::BrowsedShop]) -> Vec<String> {
     out
 }
 
-/// What `team import` writes, a file per line with what it finds there;
-/// the built-ins it relies on; what each role it brings may use, only
+/// What `team import` writes, a file per line with what it finds there,
+/// every file of each skill a shop's team brings too, since a skill's
+/// scripts are run as they are; the built-ins it relies on; what each role it brings may use, only
 /// what the role sets; then what to know before saying yes.
 fn import_plan_lines(plan: &cmux_protocol::TeamImportPlan) -> Vec<String> {
     use cmux_protocol::{CatalogKind, PlannedState};
@@ -2671,14 +2685,21 @@ fn import_plan_lines(plan: &cmux_protocol::TeamImportPlan) -> Vec<String> {
         CatalogKind::Team => "team",
     };
     let place = if plan.target == cmux_protocol::RoleSource::Repo { "this repository" } else { "your config directory" };
+    let state = |s: PlannedState| match s {
+        PlannedState::New => "new",
+        PlannedState::Same => "same",
+        PlannedState::Conflict => "conflict",
+    };
     let mut out = vec![format!("Team `{}`, into {place}:", plan.team)];
     for f in &plan.files {
-        let state = match f.state {
-            PlannedState::New => "new",
-            PlannedState::Same => "same",
-            PlannedState::Conflict => "conflict",
-        };
-        out.push(format!("  {state:<8}  {:<4}  {:<20}  {}", kind(f.kind), f.name, f.path));
+        out.push(format!("  {:<8}  {:<5}  {:<20}  {}", state(f.state), kind(f.kind), f.name, f.path));
+    }
+    for f in &plan.skills {
+        let name = format!("{}/{}", f.skill, f.file);
+        out.push(format!("  {:<8}  {:<5}  {name:<20}  {}", state(f.state), "skill", f.path));
+    }
+    if !plan.skills.is_empty() {
+        out.push("Skills are files Claude Code reads and scripts it runs: read every one above before --yes.".into());
     }
     if !plan.builtins.is_empty() {
         let names: Vec<String> = plan.builtins.iter().map(|b| format!("{} {}", kind(b.kind), b.name)).collect();
@@ -3306,7 +3327,15 @@ fn team_publish(
     description: Option<&str>,
     no_push: bool,
 ) -> Result<(), String> {
-    let done = cmux_core::shop::publish_branch(dir, bundle, bump, description)?;
+    // Skills are looked for here, where the person runs publish: the
+    // installed team's copy as this folder's catalog has it, this project's,
+    // then each Claude Code account's. The app exported the bundle from
+    // this pane's directory too.
+    let cwd = std::env::current_dir().map_err(|e| format!("could not read this folder: {e}"))?;
+    let catalog = cmux_core::roles::catalog(Some(&cwd));
+    let sources = cmux_core::shop::SkillSources::here(&catalog, &bundle.team, &cwd);
+    let skills = cmux_core::shop::skills_to_publish(bundle, &sources)?;
+    let done = cmux_core::shop::publish_branch(dir, bundle, &skills, bump, description)?;
     let from = match &done.published.old_version {
         None => "new to the shop".to_string(),
         Some(old) => format!("from {old}"),
@@ -3314,6 +3343,15 @@ fn team_publish(
     println!("Published `{}` {} ({from}) in {}:", bundle.team, done.published.version, dir.display());
     for file in &done.published.written {
         println!("  {file}");
+    }
+    for file in &done.published.removed {
+        println!("  {file} (removed: no role names its skill now)");
+    }
+    for (skill, from) in &skills.from {
+        println!("Skill {skill} from {}", from.display());
+    }
+    if !skills.required.is_empty() {
+        println!("Required, not shipped: {}", skills.required.join(", "));
     }
     println!("Committed {} on branch {}", &done.commit[..done.commit.len().min(12)], done.branch);
     // origin is the author's fork, and a merged pull request lands in the
@@ -3325,7 +3363,14 @@ fn team_publish(
     }
     println!("  cd {} && git switch {back} && git pull upstream {back}", cd_word(dir));
     println!("  (on GitHub, gh repo sync updates your fork from the shop; then git pull)");
-    if no_push {
+    // Skills from the person's own folders were never read for a shop:
+    // they are read in the clone first, so never pushed unasked.
+    if !skills.outside.is_empty() {
+        let dirs: Vec<String> = skills.outside.iter().map(|d| d.display().to_string()).collect();
+        println!("Not pushed: skills came from {}.", dirs.join(", "));
+        println!("Read {}/skills/ in the clone before you push it.", done.published.folder);
+    }
+    if no_push || !skills.outside.is_empty() {
         println!("Next: cd {} && git push -u origin {}", cd_word(dir), done.branch);
         return Ok(());
     }
@@ -4207,7 +4252,8 @@ mod tests {
     }
 
     /// A role's line says only what its file sets, so an unlimited role
-    /// does not read as limited to nothing.
+    /// does not read as limited to nothing; every file of a skill is a
+    /// line of its own.
     #[test]
     fn an_import_plan_shows_what_each_role_sets() {
         use cmux_protocol::*;
@@ -4233,6 +4279,14 @@ mod tests {
                 path: "/c/teams/squad.md".into(),
                 state: PlannedState::Conflict,
             }],
+            skills: ["SKILL.md", "scripts/fill.py"]
+                .map(|file| PlannedSkillFile {
+                    skill: "pdf".into(),
+                    file: file.into(),
+                    path: format!("/c/teams/squad/skills/pdf/{file}"),
+                    state: PlannedState::New,
+                })
+                .into(),
             builtins: vec![CatalogRef { kind: CatalogKind::Role, name: "omakase-worker".into() }],
             grants: vec![
                 grant("plain"),
@@ -4248,10 +4302,13 @@ mod tests {
         let lines = import_plan_lines(&plan);
         assert_eq!(lines[0], "Team `squad`, into your config directory:");
         assert!(lines[1].contains("conflict") && lines[1].ends_with("/c/teams/squad.md"), "{}", lines[1]);
-        assert_eq!(lines[2], "Ships with Mirador: role omakase-worker");
-        assert_eq!(lines[3], "Role plain: Claude Code");
-        assert_eq!(lines[4], "Role dev: Claude Code; model haiku; allows Bash(npm test); skills only: none");
-        assert_eq!(lines[5], "Warning: careful");
+        assert_eq!(lines[2], "  new       skill  pdf/SKILL.md          /c/teams/squad/skills/pdf/SKILL.md");
+        assert_eq!(lines[3], "  new       skill  pdf/scripts/fill.py   /c/teams/squad/skills/pdf/scripts/fill.py");
+        assert!(lines[4].starts_with("Skills are files Claude Code reads and scripts it runs"), "{}", lines[4]);
+        assert_eq!(lines[5], "Ships with Mirador: role omakase-worker");
+        assert_eq!(lines[6], "Role plain: Claude Code");
+        assert_eq!(lines[7], "Role dev: Claude Code; model haiku; allows Bash(npm test); skills only: none");
+        assert_eq!(lines[8], "Warning: careful");
     }
 
     fn parse(args: &[&str]) -> Command {
@@ -4856,6 +4913,11 @@ mod tests {
             panic!()
         };
         assert_eq!((cwd.as_deref(), task), (Some("../other"), vec!["go".to_string()]));
+        let Command::Team { action: TeamAction::Start { skills, task, .. } } = parse(&["team", "start", "squad", "--skills", "add", "go"]) else {
+            panic!()
+        };
+        assert_eq!((skills.as_deref(), task), (Some("add"), vec!["go".to_string()]));
+        assert!(Cli::try_parse_from(["mira", "team", "start", "squad", "--skills", "yes"]).is_err());
         for with in [&["--host", "box", "--dir", "/srv"][..], &["--on", "box"]] {
             let team = [&["mira", "team", "start", "squad", "--cwd", "../other"][..], with, &["go"]].concat();
             assert!(Cli::try_parse_from(team).is_err(), "{with:?}");

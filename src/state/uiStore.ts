@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { AgentStatus, StartPlace, StartPlaces } from "../bindings";
+import { AgentStatus, SkillsAnswer, StartPlace, StartPlaces, TeamSkillsQuestion } from "../bindings";
 
 /** A start waiting for "here, or on a remote?" and then "in which
  *  directory?" (`startHere`). */
@@ -14,6 +14,15 @@ export interface PendingWhere {
   first: "where" | "path";
   /** Starts it at `place`; `on` is that place's name when it is a remote. */
   go: (place: StartPlace, on: string | null) => void;
+}
+
+/** A team start waiting for "add the skills it brings to this
+ *  project?" (`startHere`). */
+export interface PendingSkills {
+  label: string;
+  question: TeamSkillsQuestion;
+  /** Starts it, with the skills added or without them. */
+  go: (answer: SkillsAnswer) => void;
 }
 
 /** All of a wall's tiles, the agents in one status, or its tools. */
@@ -60,6 +69,11 @@ interface UiStore {
    *  (`startHere`). Dropped when the palette closes without a choice. */
   where: PendingWhere | null;
   askWhere: (where: PendingWhere) => void;
+  /** A team start waiting for the palette's Skills step, once its place
+   *  is chosen. Dropped, and nothing started, when the palette closes
+   *  without an answer. */
+  skills: PendingSkills | null;
+  askSkills: (skills: PendingSkills) => void;
   /** What the person last asked for that failed, said in the error bar
    *  until dismissed; a new failure replaces it (`reportFailure`). */
   error: string | null;
@@ -129,6 +143,9 @@ export const useUiStore = create<UiStore>((set) => ({
   where: null,
   askWhere: (where) =>
     set({ where, paletteOpen: true, paletteStep: where.first, notificationsOpen: false, activityPane: null }),
+  skills: null,
+  askSkills: (skills) =>
+    set({ skills, where: null, paletteOpen: true, paletteStep: "skills", notificationsOpen: false, activityPane: null }),
   computerDraft: false,
   setComputerDraft: (computerDraft) => set({ computerDraft }),
   settingsSearch: null,
@@ -138,22 +155,23 @@ export const useUiStore = create<UiStore>((set) => ({
   openFind: (findPane) => set((s) => ({ findPane, findAsked: s.findAsked + 1 })),
   closeFind: () => set({ findPane: null }),
   togglePalette: () =>
-    set((s) => ({ paletteOpen: !s.paletteOpen, paletteStep: null, notificationsOpen: false, where: null })),
+    set((s) => ({ paletteOpen: !s.paletteOpen, paletteStep: null, notificationsOpen: false, where: null, skills: null })),
   openPalette: (step) =>
     set({ paletteOpen: true, paletteStep: step, notificationsOpen: false, activityPane: null }),
   // A start waiting for its Where step is dropped with it: nothing opens.
-  closePalette: () => set({ paletteOpen: false, where: null }),
+  closePalette: () => set({ paletteOpen: false, where: null, skills: null }),
   toggleNotifications: () =>
     set((s) => ({
       notificationsOpen: !s.notificationsOpen,
       paletteOpen: false,
       activityPane: null,
       where: null,
+      skills: null,
     })),
   closeNotifications: () => set({ notificationsOpen: false }),
   // The two drawers share the window's right edge: one at a time.
   openActivity: (paneId) =>
-    set({ activityPane: paneId, notificationsOpen: false, paletteOpen: false, where: null }),
+    set({ activityPane: paneId, notificationsOpen: false, paletteOpen: false, where: null, skills: null }),
   closeActivity: () => set({ activityPane: null }),
 }));
 

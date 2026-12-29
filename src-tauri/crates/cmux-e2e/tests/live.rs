@@ -91,7 +91,7 @@ fn mirador_test_team_hands_off() {
     std::process::Command::new("git").arg("init").current_dir(&sb.project).output().unwrap();
     sb.launch();
     let first = sb.first_pane();
-    sb.call(Request::TeamStart { title: None,
+    sb.call(Request::TeamStart { title: None, skills: None,
         team: "mirador-test".into(),
         task: Some(
             "Hand codex one job with `mira agent send codex`: create pong.txt in the project directory \

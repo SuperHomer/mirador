@@ -799,6 +799,7 @@ fn a_team_runs_on_the_remote() {
     let first = sb.first_pane();
     let dir = sb.project.canonicalize().unwrap().to_str().unwrap().to_string();
     let team_start = |team: &str| Request::TeamStart {
+        skills: None,
         team: team.into(),
         task: Some("plan the chart".into()),
         pane_id: Some(first.clone()),

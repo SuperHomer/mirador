@@ -245,6 +245,21 @@ pub fn hooks(action: Action, mira: &Path, seen: &[PathBuf]) -> Result<Vec<String
     hooks_in_each(&account_dirs(&claude, env.as_deref(), &configured, seen), action, mira)
 }
 
+/// Every Claude Code account's config directory here, as [`hooks`] reads
+/// them, less those only seen in a running agent, which this process
+/// cannot know: where a person's own skills are (`<dir>/skills/`).
+pub fn accounts() -> Vec<PathBuf> {
+    let Some(claude) = claude_dir() else { return Vec::new() };
+    let env = std::env::var("CLAUDE_CONFIG_DIR").ok();
+    account_dirs(&claude, env.as_deref(), &crate::config::claude_accounts_in(&crate::config::load().0), &[])
+}
+
+/// Whether `skill` is one `mira hooks setup` writes: every Mirador has
+/// it, so a team requires it rather than ships it.
+pub fn mirador_skill(skill: &str) -> bool {
+    SKILLS.iter().any(|s| s.dir == skill)
+}
+
 /// The config directories of every Claude Code account here, each once:
 /// `default` (`~/.claude`) first, always, since it is the one [`status`]
 /// and the app's offer read; then `env_dir`, `CLAUDE_CONFIG_DIR` as this

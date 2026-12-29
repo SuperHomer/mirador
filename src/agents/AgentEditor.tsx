@@ -473,8 +473,8 @@ export const AgentEditor = memo(function AgentEditor({
     } else if (sel.kind === "team") {
       const runs = teamRuns(snapshot, (team) => team === sel.name);
       if (runs.length === 0) {
-        startHere(paneId, { team: sel.name }, `Start team ${sel.name}`, (place, on) =>
-          startTeam(sel.name, null, paneId, place)
+        startHere(paneId, { team: sel.name }, `Start team ${sel.name}`, (place, on, skills) =>
+          startTeam(sel.name, null, paneId, place, skills)
             .then(() => setStatus(`Started team ${sel.name}${on ? ` · on ${on}` : ""}`))
             .catch(fail),
         );

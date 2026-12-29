@@ -29,7 +29,7 @@ fn a_team_starts_is_tracked_and_comes_back() {
     sb.launch();
     let first = sb.first_pane();
 
-    let tab = sb.call(Request::TeamStart { title: None,
+    let tab = sb.call(Request::TeamStart { title: None, skills: None,
         team: "squad".into(),
         task: Some("plan the chart".into()),
         pane_id: Some(first.clone()),
@@ -154,7 +154,7 @@ fn a_role_opened_in_a_teams_tab_joins_the_team() {
     );
     sb.launch();
     let first = sb.first_pane();
-    let tab = sb.call(Request::TeamStart { title: None, team: "squad".into(), task: None, pane_id: Some(first), host: None, dir: None, on: None, cwd: None })["tabId"]
+    let tab = sb.call(Request::TeamStart { title: None, skills: None, team: "squad".into(), task: None, pane_id: Some(first), host: None, dir: None, on: None, cwd: None })["tabId"]
         .as_str()
         .unwrap()
         .to_string();
@@ -222,7 +222,7 @@ fn the_built_in_omakase_team_starts_out_of_the_box() {
     let mut sb = Sandbox::new("omakase");
     sb.launch();
     let first = sb.first_pane();
-    sb.call(Request::TeamStart { title: None,
+    sb.call(Request::TeamStart { title: None, skills: None,
         team: "omakase".into(),
         task: Some("add a health check".into()),
         pane_id: Some(first),
@@ -325,6 +325,7 @@ fn a_team_starts_in_the_folder_given() {
     let missing = other.join("gone");
     let err = sb
         .request(Request::TeamStart {
+            skills: None,
             title: None,
             team: "elsewhere".into(),
             task: None,
@@ -354,7 +355,7 @@ fn a_codex_member_gets_its_whole_long_prompt() {
     sb.write(".mirador/teams/pair.md", "---\nmembers:\n  - role: coder\n    lead: true\n---\nShip small.\n");
     sb.launch();
     let first = sb.first_pane();
-    sb.call(Request::TeamStart { title: None, team: "pair".into(), task: None, pane_id: Some(first), host: None, dir: None, on: None, cwd: None });
+    sb.call(Request::TeamStart { title: None, skills: None, team: "pair".into(), task: None, pane_id: Some(first), host: None, dir: None, on: None, cwd: None });
     let pane = sb.wait_for("the coder", LONG, || sb.member("coder"))["pane"].as_str().unwrap().to_string();
     let instructions = |args: &[String]| {
         let config: toml::Table = toml::from_str(&cmux_e2e::flag(args, "-c").expect("a -c")).unwrap();
@@ -389,7 +390,7 @@ fn a_team_is_cleared_with_its_lead_last() {
     );
     sb.launch();
     let first = sb.first_pane();
-    sb.call(Request::TeamStart { title: None, team: "squad".into(), task: None, pane_id: Some(first), host: None, dir: None, on: None, cwd: None });
+    sb.call(Request::TeamStart { title: None, skills: None, team: "squad".into(), task: None, pane_id: Some(first), host: None, dir: None, on: None, cwd: None });
     sb.wait_for("the team", LONG, || sb.member("coder"));
     let [planner, r1, r2, coder] = ["planner", "reviewer-1", "reviewer-2", "coder"].map(|n| pane_of(&sb, n));
     for pane in [&planner, &r1, &r2] {
@@ -474,7 +475,7 @@ fn keys_in_the_callers_own_pane_do_not_stop_its_clear() {
     );
     sb.launch();
     let first = sb.first_pane();
-    sb.call(Request::TeamStart { title: None, team: "pair".into(), task: None, pane_id: Some(first), host: None, dir: None, on: None, cwd: None });
+    sb.call(Request::TeamStart { title: None, skills: None, team: "pair".into(), task: None, pane_id: Some(first), host: None, dir: None, on: None, cwd: None });
     sb.wait_for("the team", LONG, || sb.member("reviewer"));
     let [planner, reviewer] = ["planner", "reviewer"].map(|n| pane_of(&sb, n));
     for pane in [&planner, &reviewer] {
@@ -527,7 +528,7 @@ fn a_saved_team_resumes_its_conversations() {
     );
     sb.launch();
     let first = sb.first_pane();
-    let tab = sb.call(Request::TeamStart { title: None, team: "squad".into(), task: None, pane_id: Some(first.clone()), host: None, dir: None, on: None, cwd: None })
+    let tab = sb.call(Request::TeamStart { title: None, skills: None, team: "squad".into(), task: None, pane_id: Some(first.clone()), host: None, dir: None, on: None, cwd: None })
         ["tabId"]
         .as_str()
         .unwrap()
@@ -609,7 +610,7 @@ fn a_team_notifies_only_when_it_needs_the_person_or_has_stopped() {
     sb.write(".mirador/teams/pair.md", "---\nmembers:\n  - role: planner\n    lead: true\n  - role: dev\n---\nShip small.\n");
     sb.launch();
     let shell = sb.first_pane();
-    let tab = sb.call(Request::TeamStart { title: None, team: "pair".into(), task: None, pane_id: Some(shell.clone()), host: None, dir: None, on: None, cwd: None })["tabId"]
+    let tab = sb.call(Request::TeamStart { title: None, skills: None, team: "pair".into(), task: None, pane_id: Some(shell.clone()), host: None, dir: None, on: None, cwd: None })["tabId"]
         .as_str()
         .unwrap()
         .to_string();
@@ -725,6 +726,7 @@ fn an_exported_team_is_imported_and_starts_elsewhere() {
     std::fs::write(to.config.join("mirador/roles/dev.md"), "---\nmodel: haiku\n---\nYou write code.\n").unwrap();
 
     to.call(Request::TeamStart {
+        skills: None,
         title: None,
         team: "squad".into(),
         task: Some("go".into()),
@@ -759,7 +761,7 @@ fn a_member_runs_mira_unasked_unless_its_role_says_not_to() {
     );
     sb.launch();
     let shell = sb.first_pane();
-    sb.call(Request::TeamStart { title: None, team: "trio".into(), task: None, pane_id: Some(shell), host: None, dir: None, on: None, cwd: None });
+    sb.call(Request::TeamStart { title: None, skills: None, team: "trio".into(), task: None, pane_id: Some(shell), host: None, dir: None, on: None, cwd: None });
     sb.wait_for("the listener", LONG, || sb.member("listener"));
     let (talker, quiet, listener) = (pane_of(&sb, "talker"), pane_of(&sb, "quiet"), pane_of(&sb, "listener"));
     for pane in [&talker, &quiet, &listener] {
@@ -821,7 +823,7 @@ fn a_running_team_restarts_in_its_conversations() {
     );
     sb.launch();
     let first = sb.first_pane();
-    sb.call(Request::TeamStart { title: None, team: "squad".into(), task: None, pane_id: Some(first), host: None, dir: None, on: None, cwd: None });
+    sb.call(Request::TeamStart { title: None, skills: None, team: "squad".into(), task: None, pane_id: Some(first), host: None, dir: None, on: None, cwd: None });
     sb.wait_for("the team", LONG, || sb.member("coder"));
     let names = ["planner", "reviewer-1", "reviewer-2", "reviewer-3", "reviewer-4", "coder"];
     let [planner, spoken, busy, unspoken, stopped, coder] = names.map(|n| pane_of(&sb, n));
@@ -992,7 +994,7 @@ fn a_held_team_restarts_in_its_conversations() {
     sb.write(".mirador/teams/pair.md", "---\nmembers:\n  - role: planner\n    lead: true\n  - role: reviewer\n---\nShip small.\n");
     sb.launch();
     let first = sb.first_pane();
-    sb.call(Request::TeamStart { title: None, team: "pair".into(), task: None, pane_id: Some(first), host: None, dir: None, on: None, cwd: None });
+    sb.call(Request::TeamStart { title: None, skills: None, team: "pair".into(), task: None, pane_id: Some(first), host: None, dir: None, on: None, cwd: None });
     sb.wait_for("the team", LONG, || sb.member("reviewer"));
     let [planner, reviewer] = ["planner", "reviewer"].map(|n| pane_of(&sb, n));
     for name in ["planner", "reviewer"] {
@@ -1050,4 +1052,39 @@ fn a_held_team_restarts_in_its_conversations() {
     for name in ["planner", "reviewer"] {
         sb.wait_for(&format!("{name} running"), LONG, || state(&sb, name).filter(|s| s == "running"));
     }
+}
+
+/// A team that brings a skill its role uses asks before setting it up in
+/// the project: refused with the question and no pane opened, then
+/// added with `--skills add`, which is remembered.
+#[test]
+fn a_team_start_asks_before_it_sets_up_skills() {
+    e2e!();
+    let mut sb = Sandbox::new("team-skills");
+    // The role keeps `pdf`, which the probe must then list.
+    sb.set_env("E2E_SKILLS", "pdf,loop");
+    sb.write(".mirador/roles/charts.md", "---\nskills: [pdf]\n---\nCharts.\n");
+    sb.write(".mirador/teams/skilled.md", "---\nmembers:\n  - role: charts\n    lead: true\n---\nDraw.\n");
+    sb.write(".mirador/teams/skilled/skills/pdf/SKILL.md", "# pdf\nRead PDFs.\n");
+    sb.launch();
+    let first = sb.first_pane();
+    let panes = sb.panes().len();
+    let skill = sb.project.join(".claude/skills/pdf/SKILL.md");
+
+    let (code, out, err) = sb.mira(Some(&first), &["team", "start", "skilled"]);
+    assert_ne!(code, 0, "{out}");
+    assert!(err.contains("pdf: new") && err.contains("--skills add") && err.contains("--skills skip"), "{err}");
+    assert_eq!(sb.panes().len(), panes, "a refused start opens no pane");
+    assert!(sb.teams().is_empty());
+    assert!(!skill.exists());
+
+    let (code, _, err) = sb.mira(Some(&first), &["team", "start", "skilled", "--skills", "add"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(std::fs::read_to_string(&skill).unwrap(), "# pdf\nRead PDFs.\n");
+    sb.wait_for("the team to start", LONG, || state(&sb, "charts").filter(|s| s == "running"));
+
+    // Set up and remembered: the next start asks nothing.
+    let (code, _, err) = sb.mira(Some(&first), &["team", "start", "skilled"]);
+    assert_eq!(code, 0, "{err}");
+    sb.wait_for("a second team", LONG, || (sb.teams().len() == 2).then_some(()));
 }

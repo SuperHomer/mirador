@@ -831,6 +831,10 @@ pub enum Request {
         /// and every member works there. Not with `host`, `dir` or `on`.
         #[serde(default)]
         cwd: Option<String>,
+        /// Whether to set up the skills the team brings in the project,
+        /// when the start asks (`TeamSkillsQuestion`).
+        #[serde(default)]
+        skills: Option<SkillsAnswer>,
     },
     /// Every running team: its tab, and each member's pane and state.
     TeamList,
@@ -2275,6 +2279,11 @@ pub struct TeamImportPlan {
     /// Where it installs: the repository's or yours.
     pub target: RoleSource,
     pub files: Vec<PlannedFile>,
+    /// The files of the skills a shop's team brings, each a script the
+    /// person runs as much as a text: none for a bundle, which carries
+    /// no skills.
+    #[serde(default)]
+    pub skills: Vec<PlannedSkillFile>,
     /// What it uses that ships with Mirador, and so is not written.
     pub builtins: Vec<CatalogRef>,
     /// What each role it writes may do, for the person to read before
@@ -2290,6 +2299,77 @@ pub struct PlannedFile {
     pub kind: CatalogKind,
     /// As installed: with the import's prefix, if it has one.
     pub name: String,
+    pub path: String,
+    pub state: PlannedState,
+}
+
+/// Whether a team start sets up the skills its team brings in the
+/// project's `.claude/skills/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SkillsAnswer {
+    Add,
+    Skip,
+}
+
+/// What a team start asks before it starts: whether to set up the skills
+/// the team brings in the project, each one it would add or change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamSkillsQuestion {
+    pub team: String,
+    /// The start's repository root, else its folder.
+    pub project: String,
+    pub skills: Vec<SkillAsked>,
+    /// Why its skills cannot be added: the team's own copy cannot be read,
+    /// or the project's `.claude/skills` are the person's own (the home,
+    /// a Claude Code account's). Adding them is refused, starting without
+    /// them is not.
+    pub problem: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillAsked {
+    pub name: String,
+    pub state: SkillAskedState,
+    /// For `differs`: each file the project lacks or has otherwise.
+    pub files: Vec<SkillFileAsked>,
+    /// For `refused`: the link or the entry in the way.
+    pub problem: Option<String>,
+    /// For `missing`: the members' Claude Code loads one by this name
+    /// anyway (a launch's probe lists it), so a member naming it starts.
+    #[serde(default)]
+    pub yours: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SkillAskedState {
+    /// Not in the project: it is added.
+    Missing,
+    /// In the project, otherwise: the team's files replace those.
+    Differs,
+    /// A link on the way: never written.
+    Refused,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillFileAsked {
+    pub file: String,
+    pub missing: bool,
+    /// Unified, from the project's to the team's, when both are text.
+    pub diff: Option<String>,
+}
+
+/// One file of a skill an install writes, beside its team's file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlannedSkillFile {
+    pub skill: String,
+    /// Within the skill's folder, `/` between its parts: `SKILL.md`.
+    pub file: String,
     pub path: String,
     pub state: PlannedState,
 }

@@ -314,7 +314,7 @@ pub fn agent_editor_plan_team_import(
 ) -> Result<TeamImportPlan, String> {
     let bundle = cmux_core::team_bundle::parse(&bundle)?;
     let places = places(&state, &pane_id)?.0;
-    cmux_core::team_bundle::plan(&bundle, &places, target(repo), rename.as_deref())
+    cmux_core::team_bundle::plan(&bundle, &[], &places, target(repo), rename.as_deref())
 }
 
 /// What an import did, and why the team cannot start, if it cannot.
@@ -338,6 +338,6 @@ pub fn agent_editor_import_team(
     let bundle = cmux_core::team_bundle::parse(&bundle)?;
     let (places, cwd) = places(&state, &pane_id)?;
     let (plan, problem) =
-        crate::teams::install_team(&state, &bundle, &places, cwd.as_deref(), target(repo), rename.as_deref())?;
+        crate::teams::install_team(&state, &bundle, &[], &places, cwd.as_deref(), target(repo), rename.as_deref())?;
     Ok(TeamImported { plan, problem })
 }

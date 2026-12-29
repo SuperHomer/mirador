@@ -638,6 +638,7 @@ pub fn run() {
             settings::remove_computer,
             settings::test_computer,
             teams::start_team,
+            teams::team_skills_question,
             teams::list_teams,
             teams::team_cost,
             teams::team_add,
