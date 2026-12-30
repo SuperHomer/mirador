@@ -180,6 +180,9 @@ pub struct PaneMeta {
     /// Computers pane: the computers saved in mirador.json, one global
     /// file, so at most one such pane is open.
     pub computers: bool,
+    /// Shop pane: the shops of mirador.json and their teams, one list, so
+    /// at most one such pane is open.
+    pub shop: bool,
     /// Remote pane: the ssh host spec its PTY connects to (`ssh -tt <spec>`).
     pub remote_host: Option<String>,
     /// Remote agent pane: the command line its `ssh -tt` runs on
@@ -1469,6 +1472,7 @@ impl Workspace {
             usage_panes: Vec::new(),
             gpu_panes: Vec::new(),
             computers_panes: Vec::new(),
+            shop_panes: Vec::new(),
             agents: Vec::new(),
             view: self.view,
             camera: self.camera,
@@ -1522,6 +1526,8 @@ pub fn pane_title(meta: Option<&PaneMeta>) -> String {
         "GPU".to_string()
     } else if m.computers {
         "Computers".to_string()
+    } else if m.shop {
+        "Shop".to_string()
     } else if let Some(version) = &m.whats_new {
         format!("What's new in {version}")
     } else if let Some(url) = &m.browser_url {

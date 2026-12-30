@@ -1227,6 +1227,69 @@ fn there_is_one_computers_pane() {
     assert_eq!(listed(&sb), [computers], "it comes back as the computers pane, not a shell");
 }
 
+/// The shop pane: `shop open --tab` opens it in a tab of its own, asked
+/// again it is the same pane, the page draws it without going down, and
+/// it comes back after a relaunch and reads its shops with nothing sent.
+/// Nothing is fetched: git in the sandbox takes no protocol but `file`,
+/// so the pane's browse of the official shop fails at once, offline. A
+/// browse makes the shops cache before it runs git, so the cache
+/// appearing is the pane having read.
+#[test]
+fn there_is_one_shop_pane() {
+    e2e!();
+    let mut sb = Sandbox::new("shop");
+    sb.set_env("GIT_ALLOW_PROTOCOL", "file");
+    sb.launch();
+    let first = sb.first_pane();
+    let (code, out, err) = sb.mira(Some(&first), &["shop", "open", "--tab"]);
+    assert_eq!(code, 0, "{err}");
+    let shop = out.trim().to_string();
+    let listed = |sb: &Sandbox| -> Vec<String> {
+        sb.snapshot()["shopPanes"]
+            .as_array()
+            .map(|l| l.iter().filter_map(|c| c["paneId"].as_str().map(String::from)).collect())
+            .unwrap_or_default()
+    };
+    // The shops cache, once a browse has made it.
+    let cache = |sb: &Sandbox| {
+        ["Library/Application Support/Mirador", ".local/share/mirador"]
+            .iter()
+            .map(|d| sb.home.join(d).join("shops"))
+            .find(|p| p.is_dir())
+    };
+    assert_eq!(listed(&sb), std::slice::from_ref(&shop));
+    let read = sb.wait_for("the opened shop pane to read its shops", LONG, || cache(&sb));
+    let snap = sb.snapshot();
+    let active = snap["tabs"].as_array().unwrap().iter().find(|t| t["id"] == snap["activeTab"]).unwrap().clone();
+    assert_eq!(active["focusedPane"], shop.as_str(), "in a tab of its own");
+    // A render throw takes the whole tree down: the first tab's terminal
+    // still answering says the page survived the pane.
+    sb.type_into(&first, "echo shop-$((40+2))\r");
+    sb.wait_for("the terminal while the shop pane shows", LONG, || {
+        sb.screen(&first).filter(|s| s.lines().any(|l| l.trim() == "shop-42"))
+    });
+    let (code, out, err) = sb.mira(Some(&first), &["shop", "open"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.trim(), shop, "the open shop pane again");
+    assert_eq!(listed(&sb), std::slice::from_ref(&shop));
+
+    // Back after a relaunch, and reading its shops as one just opened:
+    // its fetch cannot prompt, so nothing waits for a click. A git the
+    // quit app started goes on writing into the cache until it is done,
+    // so the cache is deleted only once none is left: then only the
+    // relaunched app can make it again.
+    sb.quit();
+    let fetching = || {
+        let ps = std::process::Command::new("ps").args(["-A", "-ww", "-o", "command="]).output().expect("ps");
+        String::from_utf8_lossy(&ps.stdout).contains(&*read.to_string_lossy())
+    };
+    sb.wait_for("the quit app's fetches to end", LONG, || (!fetching()).then_some(()));
+    std::fs::remove_dir_all(&read).unwrap();
+    sb.launch();
+    assert_eq!(listed(&sb), [shop]);
+    sb.wait_for("the restored shop pane to read its shops", LONG, || cache(&sb));
+}
+
 /// `mira usage` reads the accounts from the sandbox's own home, the
 /// sidebar's Usage section draws them, and `--tab` opens the one usage
 /// pane, which draws without taking the page

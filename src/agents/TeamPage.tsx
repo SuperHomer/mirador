@@ -199,7 +199,7 @@ export function TeamPage({ name, fields, onChange, catalog, readOnly, selected, 
  * them to the cache costs at the start, and the least they cost a turn —
  * lower bounds, which say what they leave out.
  */
-function TeamWeightBlock({ weight: { weight, error }, dirty }: Pick<Props, "weight" | "dirty">) {
+export function TeamWeightBlock({ weight: { weight, error }, dirty }: Pick<Props, "weight" | "dirty">) {
   const [details, setDetails] = useState(false);
   // The two prices, each saying what it is in its tooltip.
   const prices = (w: TeamWeight) => {

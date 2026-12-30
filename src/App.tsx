@@ -206,6 +206,7 @@ export default function App() {
                 usagePanes={snapshot.usagePanes ?? []}
                 gpuPanes={snapshot.gpuPanes ?? []}
                 computersPanes={snapshot.computersPanes ?? []}
+                shopPanes={snapshot.shopPanes ?? []}
               />
             </TabLayer>
           ))}

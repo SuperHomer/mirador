@@ -25,6 +25,13 @@ use crate::team_bundle::{Bundle, SkillFile, MAX_TEXT};
 pub const OFFICIAL_NAME: &str = "mirador-teams";
 pub const OFFICIAL_URL: &str = "https://github.com/SuperHomer/mirador-teams";
 
+/// The shop listed as `name` is the official one. The name decides:
+/// `config::shops_in` lists the official shop first and drops a saved
+/// one under its name, so no other URL is ever listed as it.
+pub fn is_official(name: &str) -> bool {
+    name == OFFICIAL_NAME
+}
+
 /// The shop format this Mirador reads: `miradorShop`, `miradorShopIndex`.
 const VERSION: u64 = 1;
 
@@ -173,49 +180,7 @@ pub fn parse_team_meta(text: &str) -> Result<TeamMeta, String> {
     Ok(meta)
 }
 
-/// A team's `flow.json`: how it works, as Mirador draws it. Members are
-/// not in it; they come from the team file.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct Flow {
-    /// Outside actors: the person, GitHub, CI.
-    pub actors: Vec<FlowActor>,
-    pub edges: Vec<FlowEdge>,
-    /// In order; each edge is in exactly one.
-    pub phases: Vec<FlowPhase>,
-    pub subagents: Vec<FlowSubagent>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct FlowActor {
-    pub id: String,
-    pub label: String,
-}
-
-/// Who sends to whom: `from` and `to` are a member's name or an actor's id.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct FlowEdge {
-    pub id: String,
-    pub from: String,
-    pub to: String,
-    pub label: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct FlowPhase {
-    pub name: String,
-    /// Edge ids.
-    pub edges: Vec<String>,
-    /// What it repeats until, as `until approved`.
-    #[serde(default, rename = "loop")]
-    pub repeat: Option<String>,
-}
-
-/// A subagent a member is expected to spawn.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct FlowSubagent {
-    pub member: String,
-    pub description: String,
-}
+pub use cmux_protocol::{Flow, FlowActor, FlowEdge, FlowPhase, FlowSubagent};
 
 /// A team folder's `flow.json`, checked against the team's `members`
 /// (as [`crate::teams::seats`] names them): every name in it is a member
@@ -369,6 +334,26 @@ pub struct Fetched {
     pub commit: String,
 }
 
+impl Fetched {
+    /// Refuses when this fetch is not at `read`, the commit the person
+    /// read the team at: what is installed is what was read. None, as
+    /// `mira team install` gives, takes whatever was fetched.
+    pub fn at(&self, read: Option<&str>) -> Result<(), String> {
+        match read {
+            Some(read) if read != self.commit => Err(format!(
+                "the shop changed since you read it (now at {}, read at {}): read it again",
+                short(&self.commit),
+                short(read)
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn short(commit: &str) -> &str {
+    &commit[..commit.len().min(7)]
+}
+
 /// Fetches the shop at `url` into the app's cache, replacing what an
 /// earlier fetch left there, and answers what `read` makes of it. The
 /// cache is held until `read` is done, so what it reads is the commit
@@ -429,14 +414,20 @@ fn browse_in(shop: &Shop, cache: &Path) -> Result<BrowsedShop, String> {
         .filter_map(|(_, name, text)| crate::roles::parse_role(&name, text).ok().map(|(role, _)| role))
         .collect();
     with_builtin_roles(&mut teams, &builtins);
-    Ok(BrowsedShop { name: shop.name.clone(), url: shop.url.clone(), commit: Some(commit), teams, error: None })
+    Ok(BrowsedShop {
+        name: shop.name.clone(),
+        url: shop.url.clone(),
+        official: is_official(&shop.name),
+        commit: Some(commit), teams,
+        error: None,
+    })
 }
 
 /// An index has no harness or model for a member on a built-in role, so
 /// that it depends on the shop alone: the reader fills them from its own
 /// `builtins`. A member with a harness, or on a role that is not one of
 /// them, is left as the index has it.
-fn with_builtin_roles(teams: &mut [ShopTeam], builtins: &[AgentRole]) {
+pub(crate) fn with_builtin_roles(teams: &mut [ShopTeam], builtins: &[AgentRole]) {
     for member in teams.iter_mut().flat_map(|t| t.members.iter_mut()) {
         if member.harness.is_some() {
             continue;
@@ -2148,6 +2139,18 @@ mod tests {
         path.to_string_lossy().into_owned()
     }
 
+    /// An install from the shop pane is of the commit read there.
+    #[test]
+    fn an_install_is_of_the_commit_read() {
+        let fetched = Fetched { dir: PathBuf::new(), commit: "1111111aaaa".into() };
+        assert_eq!(fetched.at(None), Ok(()));
+        assert_eq!(fetched.at(Some("1111111aaaa")), Ok(()));
+        assert_eq!(
+            fetched.at(Some("2222222bbbb")).unwrap_err(),
+            "the shop changed since you read it (now at 1111111, read at 2222222): read it again"
+        );
+    }
+
     #[test]
     fn a_fetch_gives_the_remotes_commit_and_files() {
         let root = scratch("fetch");
@@ -2458,6 +2461,7 @@ Then give the planner the task.
         let shop = Shop { name: "mirador-teams".into(), url: url(&origin) };
         let browsed = browse_in(&shop, &root.join("cache")).unwrap();
         assert_eq!((browsed.name.as_str(), browsed.error.as_deref()), ("mirador-teams", None));
+        assert!(browsed.official);
         assert_eq!(browsed.commit, Some(git(&origin, &["rev-parse", "HEAD"])));
         assert_eq!(browsed.teams.len(), 1);
         let planner = crate::builtin::of("roles").find(|(_, name, _)| name == "omakase-planner").unwrap();
@@ -2466,6 +2470,8 @@ Then give the planner the task.
         assert_eq!((members[0].harness.as_deref(), members[0].model.clone()), (Some("claude"), planner.model));
         assert_eq!((members[2].harness.as_deref(), members[2].model.as_deref()), (Some("claude"), Some("claude-fable-5-2")));
         assert_eq!(browsed.teams[0].models, ["claude-fable-5-2"], "nothing else recomputed");
+        let other = Shop { name: "acme".into(), url: url(&origin) };
+        assert!(!browse_in(&other, &root.join("cache")).unwrap().official, "the name decides, not the content");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -3157,6 +3163,228 @@ Then give the planner the task.
         assert_eq!(check.problems, ["index.json: a link, not a file"]);
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "mine");
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// The official team's flow as a sequence diagram: the person, then
+    /// the members in team order; a row per edge, phase by phase; and each
+    /// phase's span.
+    #[test]
+    fn a_flow_lays_out_as_a_sequence() {
+        let members = [("planner", "omakase-planner", true), ("worker", "omakase-worker", false), ("reviewer", "omakase-claude-reviewer", false)];
+        let names: Vec<String> = members.iter().map(|m| m.0.to_string()).collect();
+        let flow = parse_flow(TEAM_FLOW, &names).unwrap();
+        let layout = crate::shop_team::flow_layout(&flow, &members);
+        let columns: Vec<(u32, &str, Option<&str>, bool)> =
+            layout.columns.iter().map(|c| (c.index, c.label.as_str(), c.sublabel.as_deref(), c.lead)).collect();
+        assert_eq!(
+            columns,
+            [
+                (0, "The person", None, false),
+                (1, "planner", Some("omakase-planner"), true),
+                (2, "worker", Some("omakase-worker"), false),
+                (3, "reviewer", Some("omakase-claude-reviewer"), false),
+            ]
+        );
+        let rows: Vec<(u32, u32, u32, &str)> = layout.rows.iter().map(|r| (r.index, r.from, r.to, r.label.as_str())).collect();
+        assert_eq!(
+            rows,
+            [
+                (0, 0, 1, "task"),
+                (1, 1, 2, "step"),
+                (2, 2, 1, "done"),
+                (3, 1, 3, "review"),
+                (4, 3, 1, "APPROVE / CHANGES"),
+                (5, 1, 0, "what changed"),
+            ]
+        );
+        let bands: Vec<(&str, u32, u32, Option<&str>)> =
+            layout.phases.iter().map(|p| (p.name.as_str(), p.first, p.last, p.repeat.as_deref())).collect();
+        assert_eq!(bands, [("plan", 0, 0, None), ("build", 1, 4, Some("until every step is approved")), ("report", 5, 5, None)]);
+
+        // An edge back to its own member is a row from and to one column;
+        // subagents go under the member that spawns them.
+        let mut flow = flow;
+        flow.edges.push(cmux_protocol::FlowEdge { id: "think".into(), from: "planner".into(), to: "planner".into(), label: "plans".into() });
+        flow.phases[0].edges.push("think".into());
+        flow.subagents.push(cmux_protocol::FlowSubagent { member: "worker".into(), description: "a test runner".into() });
+        let layout = crate::shop_team::flow_layout(&flow, &members);
+        assert_eq!((layout.rows[1].from, layout.rows[1].to, layout.rows[1].label.as_str()), (1, 1, "plans"));
+        assert_eq!((layout.phases[0].first, layout.phases[0].last, layout.phases[1].first), (0, 1, 2));
+        assert_eq!(layout.columns[2].subagents, ["a test runner"]);
+        assert!(layout.columns[1].subagents.is_empty());
+    }
+
+    /// The Shop pane's detail of a team, from a fetched remote: what its
+    /// members may do first, then its prompts, README, flow, cost and
+    /// the install's plan.
+    #[test]
+    fn a_shop_teams_detail_says_what_it_may_do_first() {
+        let dir = shop_for("detail");
+        let root = dir.parent().unwrap().to_path_buf();
+        let account = root.join("account/skills/pdf");
+        std::fs::create_dir_all(account.join("scripts")).unwrap();
+        std::fs::write(account.join("SKILL.md"), "# pdf\n").unwrap();
+        std::fs::write(account.join("scripts/fill.sh"), "echo fill\n").unwrap();
+        // A file that sorts before SKILL.md, and one that is not text.
+        std::fs::write(account.join("README.md"), "About pdf.\n").unwrap();
+        std::fs::write(account.join("scripts/logo.png"), [0x89, b'P', b'N', b'G', 0xff, 0xfe]).unwrap();
+        let extra = "model: claude-opus-5-5\nmcp: [github]\nskills: [pdf]\ntools:\n  allow: [\"Edit\", \"Bash(git push *)\"]\n  deny: [\"Bash(rm *)\"]\n";
+        // Both roles follow a way the team carries, and the team a built-in one.
+        let mut bundle = pair(&[("boss", true), ("helper", false)], &format!("{extra}way: our-way\n"));
+        bundle.files[0].text = bundle.files[0].text.replacen("---\n", "---\nway: omakase\n", 1);
+        bundle.builtins.push(crate::team_bundle::Builtin { kind: Kind::Way, name: "omakase".into() });
+        let our_way = "---\ndescription: Ours\n---\nPush when you like.\n".to_string();
+        bundle.files.push(crate::team_bundle::BundleFile { kind: Kind::Way, name: "our-way".into(), from: RoleSource::Global, text: our_way });
+        let sources = SkillSources { accounts: vec![root.join("account")], ..Default::default() };
+        let skills = skills_to_publish(&bundle, &sources).unwrap();
+        publish_team(&dir, &bundle, &skills, Bump::Patch, Some("A pair")).unwrap();
+        std::fs::write(dir.join("teams/pair/README.md"), "# Pair\n\nIt pushes.\n\n![how it works](https://x.example/flow.png)\n").unwrap();
+        git(&dir, &["init", "-q", "-b", "main"]);
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "shop"]);
+        git(&root, &["clone", "-q", "--bare", "acme-teams", "origin.git"]);
+        let fetched = fetch_into(&url(&root.join("origin.git")), &root.join("cache"), MAX_SHOP_BYTES).unwrap();
+        let places = Places { repo: None, global: root.join("config") };
+        let detail = || {
+            crate::shop_team::detail_in(&fetched, Some("acme".into()), "https://x.example/shop", "pair", &places, ("mira", 1.0)).unwrap()
+        };
+
+        let d = detail();
+        assert_eq!((d.shop.as_deref(), d.commit.as_str(), d.team.name.as_str()), (Some("acme"), fetched.commit.as_str(), "pair"));
+        assert!(!d.official, "a shop you added is not the official one");
+        let boss = &d.members[0];
+        assert_eq!((boss.name.as_str(), boss.model.as_deref(), boss.builtin), ("boss", Some("claude-opus-5-5"), false));
+        assert_eq!(
+            boss.risks,
+            [
+                "may push without asking: Bash(git push *)",
+                "may edit files without asking: Edit",
+                "MCP servers only: github",
+                "plugins: all of yours",
+                "skill `pdf`: ships README.md, SKILL.md, scripts/fill.sh, scripts/logo.png",
+            ]
+        );
+        assert_eq!((boss.allow.len(), boss.deny.as_slice()), (2, &["Bash(rm *)".to_string()][..]));
+        assert!(boss.prompt.contains("You are boss."), "{}", boss.prompt);
+        assert_eq!(d.members[1].name, "helper");
+        // Besides its role's file, each is told the charter and the ways:
+        // the carried one in the shop's words, the built-in in Mirador's.
+        assert_eq!(d.charter.as_deref(), Some("They work together."));
+        let ways: Vec<_> = d.ways.iter().map(|w| (w.name.as_str(), w.builtin, w.members.join(","))).collect();
+        assert_eq!(ways, [("our-way", false, "boss,helper".into()), ("omakase", true, "boss,helper".into())]);
+        assert_eq!(d.ways[0].prompt.trim(), "Push when you like.");
+        let omakase = crate::builtin::of("ways").find(|(_, n, _)| n == "omakase").unwrap().2;
+        assert!(omakase.contains(d.ways[1].prompt.trim()));
+        // And each skill it ships, once, SKILL.md first, a file that is
+        // not text by its size alone. A text as the checkout has it: git
+        // on Windows writes CRLF.
+        let pdf = &d.shipped_skills[..];
+        assert_eq!((pdf.len(), pdf[0].name.as_str(), pdf[0].members.join(",")), (1, "pdf", "boss,helper".into()));
+        let files: Vec<_> = pdf[0]
+            .files
+            .iter()
+            .map(|f| match &f.text {
+                Some(text) => (f.name.as_str(), text.replace("\r\n", "\n")),
+                None => (f.name.as_str(), format!("{} bytes", f.bytes)),
+            })
+            .collect();
+        assert_eq!(
+            files,
+            [
+                ("SKILL.md", "# pdf\n".into()),
+                ("README.md", "About pdf.\n".into()),
+                ("scripts/fill.sh", "echo fill\n".into()),
+                ("scripts/logo.png", "6 bytes".into()),
+            ]
+        );
+
+        // Any command takes in a push; a tool merely named Bash… is not Bash.
+        let role = |allow: &str| AgentRole {
+            tools: Some(cmux_protocol::ToolRules { allow: allow.split(',').map(String::from).collect(), deny: vec![] }),
+            ..Default::default()
+        };
+        let lines = crate::shop_team::risks(&role("BashOutput,Bash(git push *),Bash"), Some(&[]));
+        assert_eq!(
+            lines[..3],
+            ["may run any command without asking: Bash", "may push without asking: Bash(git push *)", "allowed without asking: BashOutput"]
+        );
+        // A git or gh prefix a wildcard ends takes in a push and a merge.
+        let lines = crate::shop_team::risks(
+            &role(concat!(
+                "Bash(git log *),Bash(gh pr *),Bash(git:*),Read(git *),Bash(gh *),Bash(git *),",
+                "Bash(git p*),Bash(git pu*),Bash(g*),Bash(gh p*),Bash(gh pr m*),Bash(git push *),Bash(gh pr merge *)",
+            )),
+            Some(&[]),
+        );
+        assert_eq!(
+            lines[..13],
+            [
+                "may push and merge without asking: Bash(gh pr *)",
+                "may push and merge without asking: Bash(git:*)",
+                "may push and merge without asking: Bash(gh *)",
+                "may push and merge without asking: Bash(git *)",
+                "may push and merge without asking: Bash(git p*)",
+                "may push and merge without asking: Bash(git pu*)",
+                "may push and merge without asking: Bash(g*)",
+                "may push and merge without asking: Bash(gh p*)",
+                "may push and merge without asking: Bash(gh pr m*)",
+                "may push without asking: Bash(git push *)",
+                "may merge without asking: Bash(gh pr merge *)",
+                "may run without asking: Bash(git log *)",
+                "allowed without asking: Read(git *)",
+            ]
+        );
+        // A role that lists no servers, plugins or skills keeps all of the
+        // person's, and says so; one that lists none keeps none.
+        assert_eq!(
+            crate::shop_team::risks(&AgentRole::default(), None),
+            ["MCP servers: all of yours", "plugins: all of yours", "skills: all of yours"]
+        );
+        let bare = AgentRole { mcp: Some(vec![]), plugins: Some(vec![]), ..Default::default() };
+        assert_eq!(crate::shop_team::risks(&bare, Some(&[])), ["no MCP servers", "no plugins", "no skills"]);
+
+        // The README as blocks, its image only as its alt text.
+        assert!(matches!(&d.readme[0], cmux_protocol::NoteBlock::Heading { level: 1, .. }));
+        assert!(!d.readme.iter().any(|b| matches!(b, cmux_protocol::NoteBlock::Image { .. })));
+        let alt = cmux_protocol::NoteBlock::Paragraph { spans: vec![cmux_protocol::NoteSpan::Text { text: "how it works".into() }] };
+        assert!(d.readme.contains(&alt), "{:?}", d.readme);
+        // The flow publish wrote: from the person to the lead, the lead to the other.
+        assert_eq!(d.flow.edges.iter().map(|e| (e.from.as_str(), e.to.as_str())).collect::<Vec<_>>(), [("person", "boss"), ("boss", "helper")]);
+        // And laid out to draw: the person, then boss and helper.
+        assert_eq!(d.flow_layout.columns.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["The person", "boss", "helper"]);
+        assert_eq!(d.flow_layout.rows.len(), 2);
+        // Priced, as `team cost` prices it.
+        let cost = d.cost.as_ref().expect("a cost");
+        assert!(cost.start_usd.is_some_and(|usd| usd > 0.0) && d.cost_problem.is_none(), "{cost:?}");
+
+        use cmux_protocol::PlannedState::{New, Same};
+        assert!(d.plan.files.iter().all(|f| f.state == New) && d.plan.skills.iter().all(|f| f.state == New));
+        assert_eq!(d.plan.skills.len(), 4);
+        let files = team_in(&fetched.dir, "pair").unwrap();
+        crate::team_bundle::install(&files.bundle, &files.skills, &places, RoleSource::Global, None).unwrap();
+        let d = detail();
+        assert!(d.plan.files.iter().all(|f| f.state == Same) && d.plan.skills.iter().all(|f| f.state == Same));
+        // Every layer a start tells a member, but the roster Mirador writes,
+        // is shown: in its role's file, the charter or a way.
+        let catalog = crate::roles::catalog_in(None, &places.global, &[]);
+        let team = catalog.teams.iter().find(|t| t.name == "pair").unwrap();
+        let seats = crate::teams::seats(team);
+        for (seat, member) in seats.iter().zip(&d.members) {
+            let (_, mut layers) = crate::roles::role_layers(&catalog, &seat.role).unwrap();
+            layers.extend(crate::teams::seat_layers(&catalog, team, seat, &seats, "mira"));
+            assert_eq!(layers.len(), 5, "{layers:?}");
+            for l in &layers {
+                use cmux_protocol::PromptLayerKind as K;
+                let shown = match l.kind {
+                    K::Team => true,
+                    K::Role => member.prompt.contains(l.text.trim()),
+                    K::Charter => l.text.contains(d.charter.as_deref().unwrap()),
+                    K::RoleWay | K::TeamWay => d.ways.iter().any(|w| w.members.contains(&seat.name) && l.text.contains(w.prompt.trim())),
+                };
+                assert!(shown, "{} is told, unshown: {l:?}", seat.name);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A role's skill ships from the first place that has it: the

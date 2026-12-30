@@ -309,6 +309,9 @@ pub struct WorkspaceSnapshot {
     /// Computers panes: at most one, showing the saved computers.
     #[serde(default)]
     pub computers_panes: Vec<ComputersPane>,
+    /// Shop panes: at most one, showing the shops and their teams.
+    #[serde(default)]
+    pub shop_panes: Vec<ShopPane>,
     /// Every pane running a Claude Code agent, for the wall to draw.
     #[serde(default)]
     pub agents: Vec<AgentInfo>,
@@ -1021,6 +1024,15 @@ pub enum Request {
         #[serde(default)]
         pane_id: Option<String>,
     },
+    /// What the Shop pane shows of one shop team (`ShopTeamDetail`):
+    /// `from` and `team` as `TeamInstall` takes them; the plan is for
+    /// `pane_id`'s places.
+    ShopTeam {
+        from: String,
+        team: String,
+        #[serde(default)]
+        pane_id: Option<String>,
+    },
     /// [`TeamImport`] for the team `team` of a shop: `from` is a listed
     /// shop's name, or a git URL, which is not added to the list. The shop
     /// is fetched and the team's folder checked first. Answers the import's
@@ -1257,6 +1269,14 @@ pub enum Request {
     },
     /// Removes the saved computer `name`.
     ComputerRemove { name: String },
+    /// Shows the shop pane, or opens one: a split of `pane_id`, or a tab
+    /// with `target` "tab"; without a target, where `editorOpensIn` says.
+    ShopOpen {
+        #[serde(default)]
+        pane_id: Option<String>,
+        #[serde(default)]
+        target: Option<String>,
+    },
     /// Shows the computers pane, or opens one: a split of `pane_id`, or a
     /// tab with `target` "tab"; without a target, where `editorOpensIn`
     /// says.
@@ -2303,6 +2323,212 @@ pub struct PlannedFile {
     pub state: PlannedState,
 }
 
+/// A shop team's `flow.json`: how it works, as Mirador draws it.
+/// Members are not in it; they come from the team file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Flow {
+    /// Outside actors: the person, GitHub, CI.
+    pub actors: Vec<FlowActor>,
+    pub edges: Vec<FlowEdge>,
+    /// In order; each edge is in exactly one.
+    pub phases: Vec<FlowPhase>,
+    pub subagents: Vec<FlowSubagent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowActor {
+    pub id: String,
+    pub label: String,
+}
+
+/// Who sends to whom: `from` and `to` are a member's name or an actor's id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowEdge {
+    pub id: String,
+    pub from: String,
+    pub to: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowPhase {
+    pub name: String,
+    /// Edge ids.
+    pub edges: Vec<String>,
+    /// What it repeats until, as `until approved`.
+    #[serde(default, rename = "loop")]
+    pub repeat: Option<String>,
+}
+
+/// A subagent a member is expected to spawn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowSubagent {
+    pub member: String,
+    pub description: String,
+}
+
+/// A team's flow laid out as a sequence diagram, in indices only: the
+/// page turns them into positions (`shop_team::flow_layout`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowLayout {
+    /// The lifelines, left to right: the actors, then the members.
+    pub columns: Vec<FlowColumn>,
+    /// One arrow each, top to bottom.
+    pub rows: Vec<FlowRow>,
+    /// Each phase's rows, in order; a phase with no edge has none.
+    pub phases: Vec<FlowBand>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowColumn {
+    pub index: u32,
+    /// An actor's label, or a member's name.
+    pub label: String,
+    /// A member's role; none for an actor.
+    pub sublabel: Option<String>,
+    pub lead: bool,
+    /// What the member is expected to spawn.
+    pub subagents: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowRow {
+    pub index: u32,
+    pub from: u32,
+    /// The same as `from` for an edge back to itself.
+    pub to: u32,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowBand {
+    pub name: String,
+    pub first: u32,
+    pub last: u32,
+    /// What it repeats until.
+    #[serde(rename = "loop")]
+    pub repeat: Option<String>,
+}
+
+/// Everything the Shop pane shows of one team of a shop, read from the
+/// team's own folder at the commit fetched, never from the index: what
+/// its members may do first, then who they are, what they cost, how
+/// they work, its README, and what installing it would write.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShopTeamDetail {
+    /// The shop's name when it is listed; none for a URL.
+    pub shop: Option<String>,
+    /// It is the official shop: reviewed there, never safe for it.
+    pub official: bool,
+    pub url: String,
+    pub commit: String,
+    /// The team as the index lists it, which its folder agrees with; a
+    /// member on a built-in role with this Mirador's harness and model.
+    pub team: ShopTeam,
+    /// Skills the person must already have (`plugin:skill` among them).
+    pub required_skills: Vec<String>,
+    /// A member each, in the team's order.
+    pub members: Vec<ShopMemberDetail>,
+    /// The team file's body, which every member is told after its role's
+    /// prompt; none when the file has no body.
+    pub charter: Option<String>,
+    /// The ways of working its members are told, each once: a role's own
+    /// and the team's.
+    pub ways: Vec<ShopWayDetail>,
+    /// The skills it ships, each once, in name order: a skill's
+    /// `SKILL.md` is instructions Claude Code follows.
+    pub shipped_skills: Vec<ShopShippedSkill>,
+    /// What its prompts cost, as `team cost` estimates it; none, with
+    /// why, when it cannot be estimated.
+    pub cost: Option<TeamWeight>,
+    pub cost_problem: Option<String>,
+    pub flow: Flow,
+    /// The flow as the pane draws it.
+    pub flow_layout: FlowLayout,
+    /// The README, as blocks. An image shows only as its alt text.
+    pub readme: Vec<NoteBlock>,
+    /// What `team install` would write, without `--yes`.
+    pub plan: TeamImportPlan,
+}
+
+/// One member of a shop team: its role, what it runs on, and what it is
+/// allowed, as its role's file says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShopMemberDetail {
+    pub name: String,
+    pub role: String,
+    /// The role ships with Mirador: its file is this Mirador's own.
+    pub builtin: bool,
+    pub harness: Harness,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// What is risky in it, a line each, most telling first: commands it
+    /// may run without asking, a Codex profile, the servers, plugins and
+    /// skills it keeps, each "all of yours" when the role lists none.
+    pub risks: Vec<String>,
+    /// `tools.allow` and `tools.deny`, as written.
+    pub allow: Vec<String>,
+    pub deny: Vec<String>,
+    /// Only these, when set; absent is whatever the person has.
+    pub mcp: Option<Vec<String>>,
+    pub plugins: Option<Vec<String>>,
+    /// Only these, when set, as `mcp`.
+    pub skills: Option<Vec<ShopSkillDetail>>,
+    /// The role's file, in full.
+    pub prompt: String,
+}
+
+/// A way of working a shop team's members are told.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShopWayDetail {
+    pub name: String,
+    /// It ships with Mirador: the text is this Mirador's own.
+    pub builtin: bool,
+    /// The members told it, in the team's order.
+    pub members: Vec<String>,
+    /// Its text, as a member is told it.
+    pub prompt: String,
+}
+
+/// A skill a shop team ships, with every file of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShopShippedSkill {
+    pub name: String,
+    /// The members whose role lists it, in the team's order.
+    pub members: Vec<String>,
+    /// `SKILL.md` first, then the rest in name order.
+    pub files: Vec<ShopSkillFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShopSkillFile {
+    /// Within the skill's folder, `/` between its parts.
+    pub name: String,
+    pub bytes: u64,
+    /// Its text; none for a file that is not UTF-8, never shown.
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShopSkillDetail {
+    pub name: String,
+    /// The files the team ships of it; none for one it requires.
+    pub files: Vec<String>,
+    /// The person must have it already: a plugin's, or listed in
+    /// `requiredSkills`.
+    pub required: bool,
+}
+
 /// Whether a team start sets up the skills its team brings in the
 /// project's `.claude/skills/`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2458,6 +2684,9 @@ pub struct ShopTeam {
 pub struct BrowsedShop {
     pub name: String,
     pub url: String,
+    /// It is the official shop: reviewed there, never safe for it.
+    #[serde(default)]
+    pub official: bool,
     #[serde(default)]
     pub commit: Option<String>,
     #[serde(default)]
@@ -3051,6 +3280,14 @@ pub struct UsagePane {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GpuPane {
+    pub pane_id: String,
+}
+
+/// A pane showing the shops and their teams, to read one before
+/// installing it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShopPane {
     pub pane_id: String,
 }
 

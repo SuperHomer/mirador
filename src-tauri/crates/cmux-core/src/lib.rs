@@ -31,6 +31,7 @@ pub mod menu;
 pub mod ports;
 pub mod session;
 pub mod shop;
+pub mod shop_team;
 pub mod ssh;
 pub mod notes;
 pub mod opencode_integration;

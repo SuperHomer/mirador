@@ -616,6 +616,15 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
             let pane = crate::settings::open_settings(app.clone(), app.state(), pane_id, tab)?;
             Ok(json!({ "paneId": pane }))
         }
+        Request::ShopOpen { pane_id, target } => {
+            let tab = match target.as_deref() {
+                Some("tab") => true,
+                Some("split") => false,
+                _ => state.config.lock().unwrap().editor_opens_in == cmux_protocol::OpensIn::Tab,
+            };
+            let pane = crate::teams::open_shop(app.clone(), app.state(), pane_id, tab)?;
+            Ok(json!({ "paneId": pane }))
+        }
         Request::ComputerOpen { pane_id, target } => {
             let tab = match target.as_deref() {
                 Some("tab") => true,
@@ -688,8 +697,12 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
             Ok(json!({ "plan": plan, "problem": problem }))
         }
         // Fetches, as ShopAdd does, on this connection's own thread.
+        Request::ShopTeam { from, team, pane_id } => {
+            Ok(json!({ "detail": crate::teams::shop_team(&state, &from, &team, pane_id)? }))
+        }
+        // Fetches, as ShopAdd does, on this connection's own thread.
         Request::TeamInstall { from, team, repo, rename, yes, pane_id } => {
-            crate::teams::team_install(&state, &from, &team, repo, rename.as_deref(), yes, pane_id)
+            crate::teams::team_install(&state, &from, &team, repo, rename.as_deref(), yes, pane_id, None)
         }
         Request::TaskList { all, pane_id } => Ok(json!({ "cards": crate::tasks::list(&state, all, pane_id)? })),
         Request::Recap { hours } => Ok(json!({ "recap": crate::tasks::recap(&state, hours)? })),
@@ -1054,31 +1067,7 @@ fn dispatch(app: &AppHandle, req: Request) -> Result<Value, String> {
             Ok(json!({ "shop": shop, "url": url.trim(), "teams": teams }))
         }
         // Fetches, as ShopAdd does, on this connection's own thread.
-        Request::TeamBrowse { shop } => {
-            let shops = cmux_core::config::shops_in(&crate::settings::saved_config()?);
-            let browsed = match shop {
-                Some(name) => {
-                    let Some(shop) = shops.iter().find(|s| s.name == name.trim()) else {
-                        let names: Vec<&str> = shops.iter().map(|s| s.name.as_str()).collect();
-                        return Err(format!("there is no shop `{}`: the shops are {}", name.trim(), names.join(", ")));
-                    };
-                    vec![cmux_core::shop::browse(shop)?]
-                }
-                None => shops
-                    .iter()
-                    .map(|shop| {
-                        cmux_core::shop::browse(shop).unwrap_or_else(|error| cmux_protocol::BrowsedShop {
-                            name: shop.name.clone(),
-                            url: shop.url.clone(),
-                            commit: None,
-                            teams: Vec::new(),
-                            error: Some(error),
-                        })
-                    })
-                    .collect(),
-            };
-            Ok(json!({ "browsed": browsed }))
-        }
+        Request::TeamBrowse { shop } => Ok(json!({ "browsed": crate::teams::browse(shop)? })),
         Request::ShopRemove { name } => {
             cmux_core::config::settings::remove_shop(&name)?;
             Ok(Value::Null)

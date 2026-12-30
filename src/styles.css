@@ -6892,6 +6892,358 @@ button.tb-line-row:hover {
   color: var(--danger);
 }
 
+/* The shop pane (src/shop): every shop's teams as one grid of cards; the
+   picked team's detail in its place, read top to bottom, what it may do
+   first. */
+.shop-main {
+  overflow-y: auto;
+}
+
+.shop-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 760px;
+  padding: 0 16px 24px;
+  font-size: 12px;
+}
+
+.shop-detail h3 {
+  margin: 14px 0 2px;
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--subtext);
+}
+
+.shop-description {
+  margin: 0;
+  color: var(--text);
+}
+
+.shop-trust {
+  margin: 0;
+  padding: 6px 10px;
+  border-left: 2px solid var(--warn);
+  background: var(--bg-alt);
+}
+
+.shop-note,
+.shop-quiet {
+  color: var(--subtext);
+}
+
+.shop-note {
+  margin: 0;
+}
+
+.shop-error {
+  margin: 4px 8px;
+  color: var(--danger);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.shop-browse {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 16px 24px;
+  font-size: 12px;
+}
+
+.shop-browse .shop-error {
+  margin: 0;
+}
+
+.shop-top .shop-add {
+  max-width: 420px;
+  padding: 0;
+}
+
+.shop-back {
+  padding: 10px 16px 0;
+}
+
+.shop-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 10px;
+}
+
+.shop-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 10px 12px;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--surface);
+  border-radius: 4px;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.shop-card:hover {
+  background: var(--surface);
+}
+
+.shop-card-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.shop-card-name {
+  flex: 1;
+  min-width: 0;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.shop-card-badge {
+  flex-shrink: 0;
+  max-width: 50%;
+  color: var(--muted);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.shop-card-badge.official {
+  color: var(--accent);
+}
+
+.shop-card-description {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.shop-card-line,
+.shop-card-version {
+  color: var(--muted);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.shop-add {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 8px;
+}
+
+/* As the editor list's own new-role input, beside it. */
+.shop-add input {
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--surface);
+  border-radius: 3px;
+  padding: 2px 4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+}
+
+/* As the add form's input, in the text font: it is for words, not a URL. */
+.shop-search {
+  width: 100%;
+  max-width: 420px;
+  box-sizing: border-box;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--surface);
+  border-radius: 3px;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+.shop-add-buttons,
+.shop-confirm {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* The inspector's buttons, scoped here: a global button.primary would
+   restyle every other pane's. */
+.shop-top > button,
+.shop-back button,
+.shop-add-buttons button,
+.shop-confirm button,
+.shop-install > button {
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid transparent;
+  border-radius: 4px;
+  font-size: 12px;
+  padding: 2px 10px;
+  cursor: pointer;
+}
+
+.shop-add-buttons button.primary,
+.shop-confirm button.primary,
+.shop-install > button.primary {
+  background: var(--accent);
+  color: var(--bg);
+}
+
+.shop-add-buttons button:disabled,
+.shop-confirm button:disabled,
+.shop-install > button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.shop-risks {
+  padding: 6px 10px;
+  border: 1px solid var(--surface);
+  border-radius: 6px;
+}
+
+.shop-risks-member,
+.shop-member-name {
+  font-weight: 600;
+}
+
+.shop-risks ul,
+.shop-plan {
+  margin: 4px 0 0;
+  padding-left: 18px;
+}
+
+.shop-rules {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.shop-rule {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--surface);
+  overflow-wrap: anywhere;
+}
+
+.shop-rule.deny {
+  color: var(--subtext);
+}
+
+.shop-member summary {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  cursor: pointer;
+}
+
+.shop-member-role,
+.shop-member-runs {
+  color: var(--subtext);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.shop-prompt {
+  margin: 6px 0 8px;
+  padding: 8px 10px;
+  max-height: 320px;
+  overflow: auto;
+  white-space: pre-wrap;
+  background: var(--bg-alt);
+  border-radius: 6px;
+  font-size: 11px;
+}
+
+/* The flow as a sequence diagram (src/shop/FlowDiagram.tsx): its own
+   width, scrolled sideways when the team has many members. */
+.flow-diagram {
+  overflow-x: auto;
+  padding-bottom: 4px;
+}
+
+.flow-diagram svg {
+  display: block;
+  font-size: 11px;
+}
+
+.flow-band {
+  fill: var(--bg-alt);
+}
+
+.flow-band.odd {
+  fill: transparent;
+}
+
+.flow-phase {
+  fill: var(--text);
+  font-weight: 600;
+}
+
+.flow-loop,
+.flow-sublabel,
+.flow-subagent {
+  fill: var(--subtext);
+}
+
+.flow-column {
+  fill: var(--text);
+  font-weight: 600;
+}
+
+.flow-column.lead {
+  fill: var(--accent);
+}
+
+.flow-lifeline {
+  stroke: var(--surface);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+
+.flow-edge {
+  fill: none;
+  stroke: var(--subtext);
+  stroke-width: 1.2;
+}
+
+.flow-arrowhead {
+  fill: var(--subtext);
+}
+
+.flow-label {
+  fill: var(--text);
+}
+
+.shop-plan li {
+  overflow-wrap: anywhere;
+}
+
+.shop-plan-state {
+  display: inline-block;
+  min-width: 56px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.shop-plan-conflict .shop-plan-state {
+  color: var(--danger);
+}
+
+.shop-install {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
 /* Team page (17a): members, fields, then the charter filling the rest. */
 .team-page {
   flex: 1;
@@ -8024,6 +8376,7 @@ button:active:not(:disabled),
    jump. */
 button.tb-line-row:active,
 button.editor-item:active,
+button.shop-card:active,
 button.usage-row-line:active,
 button.diff-tree-file:active,
 button.file-info-toggle:active,

@@ -557,6 +557,12 @@ enum TeamAction {
         #[arg(long)]
         yes: bool,
     },
+    /// What a shop's team is, before you install it: SHOP/TEAM, or a git
+    /// URL and TEAM, as for install. First what each member may do (the
+    /// commands it runs without asking, its MCP servers, plugins and
+    /// skills), then its members, what its prompts cost, how it works,
+    /// its README and what install would write.
+    Show { from: String, team: Option<String> },
     /// The teams of a shop, or of every shop (`mira shop list`), each
     /// fetched now: per team its version, license, description and
     /// members.
@@ -907,6 +913,17 @@ enum ShopAction {
     Add { url: String },
     /// Remove a saved shop. The official one is always listed.
     Remove { name: String },
+    /// Show the shop pane, or open it: each shop's teams, and for one
+    /// what it may do, its members, cost, flow, README and install. Where
+    /// `editorOpensIn` says, or as --tab or --split say.
+    Open {
+        /// Open in a new tab.
+        #[arg(long, conflicts_with = "split")]
+        tab: bool,
+        /// Open as a split of this pane.
+        #[arg(long)]
+        split: bool,
+    },
     /// Check a shop's working copy by the format, as its CI does: every
     /// problem, one per line, and exit 1; or one line saying it is fine.
     /// Needs no Mirador running.
@@ -1611,6 +1628,19 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
                 return finish_import(&resp.data.unwrap_or_default(), yes);
             }
+            TeamAction::Show { from, team } => {
+                let (from, team) = install_source(&from, team.as_deref())?;
+                let resp = send_request(Request::ShopTeam { from, team, pane_id: own_pane() })?;
+                if cli.json || !resp.ok {
+                    return render(resp, cli.json, false, None);
+                }
+                let detail: cmux_protocol::ShopTeamDetail = serde_json::from_value(resp.data.unwrap_or_default()["detail"].take())
+                    .map_err(|e| format!("the app sent no team: {e}"))?;
+                for line in show_lines(&detail) {
+                    println!("{line}");
+                }
+                return Ok(());
+            }
             TeamAction::Install { from, team, repo, rename, yes } => {
                 let (from, team) = install_source(&from, team.as_deref())?;
                 let resp = send_request(Request::TeamInstall { from, team, repo, rename, yes, pane_id: own_pane() })?;
@@ -1736,6 +1766,14 @@ fn run(cli: Cli) -> Result<(), String> {
             ShopAction::List => Request::ShopList,
             ShopAction::Add { url } => Request::ShopAdd { url },
             ShopAction::Remove { name } => Request::ShopRemove { name },
+            ShopAction::Open { tab, split } => Request::ShopOpen {
+                pane_id: own_pane(),
+                target: if tab {
+                    Some("tab".to_string())
+                } else {
+                    split.then(|| "split".to_string())
+                },
+            },
             ShopAction::Check { dir, write, base } => return shop_check(&dir, write, base.as_deref()),
             ShopAction::New { dir, name, description, license, maintainer } => {
                 let new = cmux_core::shop::NewShop {
@@ -2636,6 +2674,159 @@ fn install_lines(data: &serde_json::Value) -> Vec<String> {
         format!("A team is prompts and permissions: {trust}. Read the roles before --yes."),
         String::new(),
     ]
+}
+
+/// `team show`: where the team comes from, then what each member may do,
+/// the members, what they are told ([`told_lines`]), the cost, the flow
+/// a phase at a time, the README as plain text, and the install's plan.
+fn show_lines(d: &cmux_protocol::ShopTeamDetail) -> Vec<String> {
+    let short = &d.commit[..d.commit.len().min(7)];
+    let mut out = vec![
+        format!("{} {} from {} at {short}, {}", d.team.name, d.team.version, d.shop.as_deref().unwrap_or(&d.url), d.team.license),
+        d.team.description.clone(),
+        String::new(),
+        "What it may do:".into(),
+    ];
+    for m in &d.members {
+        if m.risks.is_empty() {
+            out.push(format!("  {}: nothing beyond what you allow yourself", m.name));
+        } else {
+            out.push(format!("  {}:", m.name));
+            out.extend(m.risks.iter().map(|r| format!("    {r}")));
+        }
+    }
+    if !d.required_skills.is_empty() {
+        out.push(format!("  requires skills you must have: {}", d.required_skills.join(", ")));
+    }
+    out.push(String::new());
+    out.push("Members:".into());
+    for m in &d.members {
+        let lead = d.team.members.iter().any(|t| t.name == m.name && t.lead);
+        let runs = [Some(m.harness.label().to_string()), m.model.clone(), m.effort.clone()].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        let role = if m.builtin { format!("{} (built in)", m.role) } else { m.role.clone() };
+        out.push(format!("  {:<14}  {:<24}  {runs}{}", m.name, role, if lead { "  (lead)" } else { "" }));
+    }
+    out.extend(told_lines(&d.members, d.charter.as_deref(), &d.ways, &d.shipped_skills));
+    out.push(String::new());
+    out.push(match (&d.cost, &d.cost_problem) {
+        (Some(w), _) => match (w.start_usd, w.per_turn_floor_usd) {
+            (Some(start), Some(floor)) => format!("Cost: about {} tokens of prompts, ≈ ${start:.4} to start, ≥ ${floor:.4} a turn", w.tokens),
+            _ => format!("Cost: about {} tokens of prompts, not priced", w.tokens),
+        },
+        (None, problem) => format!("Cost: no estimate ({})", problem.as_deref().unwrap_or("unknown")),
+    });
+    out.push(String::new());
+    out.push("How it works:".into());
+    for phase in &d.flow.phases {
+        let repeat = phase.repeat.as_deref().map(|r| format!(" (repeats {r})")).unwrap_or_default();
+        out.push(format!("  {}{repeat}:", phase.name));
+        for edge in d.flow.edges.iter().filter(|e| phase.edges.contains(&e.id)) {
+            out.push(format!("    {} → {}: {}", edge.from, edge.to, edge.label));
+        }
+    }
+    out.push(String::new());
+    out.push("README:".into());
+    out.extend(note_lines(&d.readme, "  "));
+    out.push(String::new());
+    out.extend(import_plan_lines(&d.plan));
+    out
+}
+
+/// What a shop team's members are told, as `team show` prints it: each
+/// role's file once, the charter, the ways of working, then each skill
+/// it ships with its `SKILL.md`, which Claude Code follows, and the
+/// names of its other files. A shop's text is printed without the
+/// characters that would let it draw over, reorder or hide what it says
+/// ([`shown`]).
+fn told_lines(
+    members: &[cmux_protocol::ShopMemberDetail],
+    charter: Option<&str>,
+    ways: &[cmux_protocol::ShopWayDetail],
+    skills: &[cmux_protocol::ShopShippedSkill],
+) -> Vec<String> {
+    let text = |t: &str| -> Vec<String> {
+        t.trim().lines().map(|l| format!("    {}", l.chars().filter(|&c| shown(c)).collect::<String>())).collect()
+    };
+    let mut out = Vec::new();
+    for (i, m) in members.iter().enumerate() {
+        if members[..i].iter().any(|o| o.role == m.role) {
+            continue;
+        }
+        let who: Vec<&str> = members.iter().filter(|o| o.role == m.role).map(|o| o.name.as_str()).collect();
+        let from = if m.builtin { " (built in)" } else { "" };
+        out.push(String::new());
+        out.push(format!("Role `{}`{from}, the file of {}:", m.role, who.join(", ")));
+        out.extend(text(&m.prompt));
+    }
+    if let Some(charter) = charter {
+        out.push(String::new());
+        out.push("The charter, told to every member:".into());
+        out.extend(text(charter));
+    }
+    for w in ways {
+        let from = if w.builtin { "built in" } else { "the team's" };
+        out.push(String::new());
+        out.push(format!("Way of working `{}` ({from}), told to {}:", w.name, w.members.join(", ")));
+        out.extend(text(&w.prompt));
+    }
+    for skill in skills {
+        let used = if skill.members.is_empty() { "used by no member".into() } else { format!("used by {}", skill.members.join(", ")) };
+        out.push(String::new());
+        out.push(format!("Skill `{}` it ships, {used}:", skill.name));
+        for f in &skill.files {
+            match (&f.text, f.name.as_str()) {
+                (Some(t), "SKILL.md") => {
+                    out.push("  SKILL.md:".into());
+                    out.extend(text(t));
+                }
+                (Some(_), name) => out.push(format!("  {name}")),
+                (None, name) => out.push(format!("  {name} (not text, {} bytes)", f.bytes)),
+            }
+        }
+    }
+    out
+}
+
+/// Whether `team show` prints `c` of a shop's text: not a control
+/// character (a tab aside), which a terminal acts on, nor a bidi control
+/// or a zero-width one, which reorder or hide the text around them.
+fn shown(c: char) -> bool {
+    let format = matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}')
+        || matches!(c, '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}');
+    c == '\t' || !(c.is_control() || format)
+}
+
+/// Note blocks as plain text, each line after `indent`.
+fn note_lines(blocks: &[cmux_protocol::NoteBlock], indent: &str) -> Vec<String> {
+    use cmux_protocol::{NoteBlock, NoteSpan};
+    let text = |spans: &[NoteSpan]| -> String {
+        spans
+            .iter()
+            .map(|s| match s {
+                NoteSpan::Text { text } | NoteSpan::Strong { text } | NoteSpan::Em { text } => text.clone(),
+                NoteSpan::Code { text } => format!("`{text}`"),
+                NoteSpan::Link { text, href } => format!("{text} ({href})"),
+            })
+            .collect()
+    };
+    let mut out = Vec::new();
+    for block in blocks {
+        match block {
+            NoteBlock::Heading { level, spans } => out.push(format!("{indent}{} {}", "#".repeat(usize::from(*level)), text(spans))),
+            NoteBlock::Paragraph { spans } => out.push(format!("{indent}{}", text(spans))),
+            NoteBlock::Image { alt, .. } => out.push(format!("{indent}{alt}")),
+            NoteBlock::List { ordered, items } => {
+                for (i, item) in items.iter().enumerate() {
+                    let mark = if *ordered { format!("{}.", i + 1) } else { "-".into() };
+                    out.push(format!("{indent}{mark} {}", text(item)));
+                }
+            }
+            NoteBlock::Quote { blocks } => out.extend(note_lines(blocks, &format!("{indent}> "))),
+            NoteBlock::Code { text, .. } => out.extend(text.lines().map(|l| format!("{indent}    {l}"))),
+            NoteBlock::Rule => out.push(format!("{indent}---")),
+        }
+    }
+    out
 }
 
 /// `team browse`: per shop a header (name, URL, short commit) or its
@@ -4632,6 +4823,11 @@ mod tests {
         };
         assert_eq!((tab, split), (true, false));
         assert!(Cli::try_parse_from(["mira", "computer", "open", "--tab", "--split"]).is_err());
+        let Command::Shop { action: ShopAction::Open { tab, split } } = parse(&["shop", "open", "--tab"]) else {
+            panic!()
+        };
+        assert_eq!((tab, split), (true, false));
+        assert!(Cli::try_parse_from(["mira", "shop", "open", "--tab", "--split"]).is_err());
 
         let Command::Computer { action: ComputerAction::Test { name, host, dir } } = parse(&["computer", "test", "gpu"]) else {
             panic!()
@@ -4736,6 +4932,19 @@ mod tests {
         assert!(install_source("mirador-teams", None).is_err());
     }
 
+    /// `team show` takes what `team install` takes.
+    #[test]
+    fn team_show_takes_a_shop_and_a_team() {
+        let Command::Team { action: TeamAction::Show { from, team } } = parse(&["team", "show", "mirador-teams/omakase-claude"]) else {
+            panic!()
+        };
+        assert_eq!(install_source(&from, team.as_deref()), Ok(("mirador-teams".into(), "omakase-claude".into())));
+        let Command::Team { action: TeamAction::Show { from, team } } = parse(&["team", "show", "https://x.example/teams", "squad"]) else {
+            panic!()
+        };
+        assert_eq!((from.as_str(), team.as_deref()), ("https://x.example/teams", Some("squad")));
+    }
+
     /// Where the team comes from and at which commit, then what trusting
     /// it means, said for the official shop, a shop added, and a URL.
     #[test]
@@ -4797,6 +5006,7 @@ mod tests {
             cmux_protocol::BrowsedShop {
                 name: "mirador-teams".into(),
                 url: "https://github.com/SuperHomer/mirador-teams".into(),
+                official: true,
                 commit: Some("02e6eae0123456789abcdef0123456789abcdef0".into()),
                 teams: vec![team],
                 error: None,
@@ -4804,6 +5014,7 @@ mod tests {
             cmux_protocol::BrowsedShop {
                 name: "acme".into(),
                 url: "git@git.acme.example:teams.git".into(),
+                official: false,
                 commit: None,
                 teams: Vec::new(),
                 error: Some("fatal: Could not read from remote repository.\nThe host refused ssh: …".into()),
@@ -4829,6 +5040,62 @@ mod tests {
         let Command::Team { action: TeamAction::Browse { shop } } = parse(&["team", "browse", "acme"]) else { panic!() };
         assert_eq!(shop.as_deref(), Some("acme"));
         assert!(matches!(parse(&["team", "browse"]), Command::Team { action: TeamAction::Browse { shop: None } }));
+    }
+
+    /// `team show` prints what a shop team's members are told before
+    /// install: each role's file once, the charter, the ways, and each
+    /// skill's SKILL.md, its other files by name, a shop's control,
+    /// bidi and zero-width characters left out.
+    #[test]
+    fn team_show_prints_what_its_members_are_told() {
+        use cmux_protocol::{ShopMemberDetail, ShopShippedSkill, ShopSkillFile, ShopWayDetail};
+        let member = |name: &str, role: &str, prompt: &str| ShopMemberDetail {
+            name: name.into(),
+            role: role.into(),
+            builtin: false,
+            harness: cmux_protocol::Harness::Claude,
+            model: None,
+            effort: None,
+            risks: vec![],
+            allow: vec![],
+            deny: vec![],
+            mcp: None,
+            plugins: None,
+            skills: None,
+            prompt: prompt.into(),
+        };
+        let members = [member("boss", "lead", "You lead.\n"), member("a", "hand", "You help.\x1b[2J\n"), member("b", "hand", "You help.\n")];
+        let ways = [ShopWayDetail { name: "our-way".into(), builtin: false, members: vec!["boss".into()], prompt: "Push \u{202E}when\u{2066} you\u{200B}\u{FEFF} like.\n".into() }];
+        let file = |name: &str, text: Option<&str>| ShopSkillFile { name: name.into(), bytes: 8, text: text.map(String::from) };
+        let skills = [ShopShippedSkill {
+            name: "pdf".into(),
+            members: vec!["a".into(), "b".into()],
+            files: vec![file("SKILL.md", Some("# pdf\nFill forms.\n")), file("README.md", Some("About.\n")), file("logo.png", None)],
+        }];
+        assert_eq!(
+            told_lines(&members, Some("They work together."), &ways, &skills),
+            [
+                "",
+                "Role `lead`, the file of boss:",
+                "    You lead.",
+                "",
+                "Role `hand`, the file of a, b:",
+                "    You help.[2J",
+                "",
+                "The charter, told to every member:",
+                "    They work together.",
+                "",
+                "Way of working `our-way` (the team's), told to boss:",
+                "    Push when you like.",
+                "",
+                "Skill `pdf` it ships, used by a, b:",
+                "  SKILL.md:",
+                "    # pdf",
+                "    Fill forms.",
+                "  README.md",
+                "  logo.png (not text, 8 bytes)",
+            ]
+        );
     }
 
     /// The list marks the official shop; an add says what was added.

@@ -119,6 +119,9 @@ pub struct SessionPane {
     /// Computers pane: it comes back and reads mirador.json again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub computers: bool,
+    /// Shop pane: it comes back and reads mirador.json's shops again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shop: bool,
     /// Graph pane: the repository it draws, and the diff pane it
     /// retargets when a commit is clicked (ignored if that pane is gone).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -264,6 +267,7 @@ pub fn capture(workspace: &Workspace, meta: &HashMap<String, PaneMeta>) -> Sessi
                         usage: m.is_some_and(|m| m.usage),
                         gpu: m.is_some_and(|m| m.gpu),
                         computers: m.is_some_and(|m| m.computers),
+                        shop: m.is_some_and(|m| m.shop),
                         graph_repo: m.and_then(|m| m.graph_repo.clone()),
                         graph_diff_pane: m.and_then(|m| m.graph_diff_pane.clone()),
                         markdown_path: m.and_then(|m| m.markdown_path.clone()),
@@ -401,6 +405,7 @@ pub fn restore(file: SessionFile) -> Option<(Workspace, HashMap<String, PaneMeta
                     usage: p.usage,
                     gpu: p.gpu,
                     computers: p.computers,
+                    shop: p.shop,
                     graph_repo: p.graph_repo,
                     graph_diff_pane: p.graph_diff_pane,
                     markdown_path: p.markdown_path,
@@ -1008,6 +1013,19 @@ mod tests {
         assert!(!rmeta.get(&shell).is_some_and(|m| m.computers));
         // A shell's entry does not say it is not one.
         assert_eq!(json.matches("\"computers\"").count(), 1);
+    }
+
+    #[test]
+    fn a_shop_pane_comes_back_as_one() {
+        let mut ws = Workspace::default();
+        let shell = ws.focused_pane();
+        let shop = ws.split_pane(&shell, SplitDir::Row).unwrap();
+        let meta = HashMap::from([(shop.clone(), PaneMeta { shop: true, ..Default::default() })]);
+        let json = serde_json::to_string(&capture(&ws, &meta)).unwrap();
+        let (_, rmeta) = restore(serde_json::from_str(&json).unwrap()).unwrap();
+        assert!(rmeta[&shop].shop);
+        assert!(!rmeta.get(&shell).is_some_and(|m| m.shop));
+        assert_eq!(json.matches("\"shop\"").count(), 1);
     }
 
     #[test]
