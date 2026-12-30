@@ -364,7 +364,7 @@ pub fn fetched<T>(url: &str, read: impl FnOnce(&Fetched) -> Result<T, String>) -
 }
 
 /// One lock per cache key: two fetches or removals of one shop would race
-/// on `<key>.tmp` and `<key>`, but shops apart never touch each other.
+/// on its temporary folder and `<key>`, but shops apart never touch each other.
 /// Not one lock for all, since a slow host would then hold up every
 /// shop: git has no connect timeout for https, and curl's default is
 /// about five minutes. The map keeps a lock for each shop fetched since
@@ -1595,19 +1595,23 @@ pub fn forget(url: &str) -> Result<(), String> {
 fn forget_in(url: &str, cache: &Path) -> Result<(), String> {
     let lock = key_lock(&cache_key(url));
     let _held = held(&lock);
+    clear_leftovers(cache, &cache_key(url));
     remove(&cache.join(cache_key(url)))
 }
 
-/// A fresh shallow clone into `<key>.tmp`, which then replaces `<key>`,
-/// with its key's lock held by the caller ([`fetched_in`]):
+/// A fresh shallow clone into `<key>.<pid>.tmp`, which then replaces
+/// `<key>`, with its key's lock held by the caller ([`fetched_in`]):
 /// nothing of an earlier fetch survives into the next, and a failed one
-/// leaves the earlier in place.
+/// leaves the earlier in place. The lock reaches only this app, and a
+/// git a quit app started runs on until it is done, so each app clones
+/// into a folder of its own, named for its process.
 fn fetch_into(url: &str, cache: &Path, max_bytes: u64) -> Result<Fetched, String> {
     std::fs::create_dir_all(cache).map_err(|e| format!("could not create {}: {e}", cache.display()))?;
     let key = cache_key(url);
     let dir = cache.join(&key);
-    let tmp = cache.join(format!("{key}.tmp"));
+    let tmp = cache.join(format!("{key}.{}.tmp", std::process::id()));
     remove(&tmp)?;
+    clear_leftovers(cache, &key);
     let ssh = ssh_command(env_var("GIT_SSH_COMMAND"), config_ssh_command(), env_var("GIT_SSH"));
     let mut clone = crate::proc::command("git");
     clone
@@ -1748,6 +1752,22 @@ fn tree_bytes(dir: &Path, top: bool) -> std::io::Result<u64> {
         total += if meta.is_dir() { tree_bytes(&entry.path(), false)? } else { meta.len() };
     }
     Ok(total)
+}
+
+/// Clears what other apps' fetches of `key` left in `cache`: their
+/// `<key>.<pid>.tmp`, and the `<key>.tmp` of a Mirador before them. A
+/// git one of them started may still be writing there, so a folder that
+/// will not go is left for the next fetch or forget: this app's clone
+/// has its own.
+fn clear_leftovers(cache: &Path, key: &str) {
+    let Ok(entries) = std::fs::read_dir(cache) else { return };
+    let prefix = format!("{key}.");
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(&prefix) && name.ends_with(".tmp") {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 fn remove(dir: &Path) -> Result<(), String> {
@@ -2176,9 +2196,54 @@ mod tests {
         let fetched = fetch_into(&url(&origin), &cache, MAX_SHOP_BYTES).unwrap();
         assert_eq!(fetched.commit, git(&origin, &["rev-parse", "HEAD"]));
         assert!(fetched.dir.join("new.json").exists() && !fetched.dir.join("old.json").exists());
+        // Forgetting the shop takes what another app's fetch of it left too.
+        let leftover = cache.join(format!("{}.1.tmp", cache_key(&url(&origin))));
+        std::fs::create_dir_all(leftover.join(".git")).unwrap();
         forget_in(&url(&origin), &cache).unwrap();
         assert!(!fetched.dir.exists(), "forgotten");
+        assert!(!leftover.exists(), "a leftover clone of it stays");
         forget_in(&url(&origin), &cache).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A quit app's git can go on writing into its own temporary folder
+    /// after the app is gone. A fetch then clones into a folder of its
+    /// own, and clears the folders other apps left when it can: one still
+    /// written to stays, and stops nothing.
+    #[test]
+    fn a_fetch_is_not_stopped_by_another_apps_leftover_clone() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let root = scratch("leftover");
+        let (_, origin) = shop_repo(&root, &[("shop.json", "{}")]);
+        let cache = root.join("cache");
+        let key = cache_key(&url(&origin));
+        // A quit app's clone, dead and half written; and one still
+        // written to as the fetch runs, in the folder every Mirador
+        // cloned into before each had its own.
+        let (dead, live) = (cache.join(format!("{key}.1.tmp")), cache.join(format!("{key}.tmp")));
+        std::fs::create_dir_all(dead.join(".git")).unwrap();
+        std::fs::write(dead.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (live, stop) = (live.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut n = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = std::fs::create_dir_all(&live);
+                    let _ = std::fs::write(live.join(format!("f{n}")), "x");
+                    n += 1;
+                }
+            })
+        };
+        while std::fs::read_dir(&live).map_or(true, |mut d| d.next().is_none()) {
+            std::thread::yield_now();
+        }
+        let fetched = fetch_into(&url(&origin), &cache, MAX_SHOP_BYTES);
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+        let fetched = fetched.unwrap();
+        assert_eq!(std::fs::read_to_string(fetched.dir.join("shop.json")).unwrap(), "{}");
+        assert!(!dead.exists(), "the dead leftover stays");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2193,7 +2258,7 @@ mod tests {
         let err = fetch_into(&url(&origin), &cache, MAX_SHOP_BYTES).unwrap_err();
         assert!(err.starts_with("fatal: "), "{err}");
         assert!(first.dir.join("shop.json").exists(), "the earlier clone is gone");
-        assert!(!cache.join(format!("{}.tmp", cache_key(&url(&origin)))).exists());
+        assert!(!cache.join(format!("{}.{}.tmp", cache_key(&url(&origin)), std::process::id())).exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 
