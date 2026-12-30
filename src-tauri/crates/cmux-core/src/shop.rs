@@ -3276,17 +3276,25 @@ Then give the planner the task.
         let omakase = crate::builtin::of("ways").find(|(_, n, _)| n == "omakase").unwrap().2;
         assert!(omakase.contains(d.ways[1].prompt.trim()));
         // And each skill it ships, once, SKILL.md first, a file that is
-        // not text by its size alone.
+        // not text by its size alone. A text as the checkout has it: git
+        // on Windows writes CRLF.
         let pdf = &d.shipped_skills[..];
         assert_eq!((pdf.len(), pdf[0].name.as_str(), pdf[0].members.join(",")), (1, "pdf", "boss,helper".into()));
-        let files: Vec<_> = pdf[0].files.iter().map(|f| (f.name.as_str(), f.bytes, f.text.as_deref())).collect();
+        let files: Vec<_> = pdf[0]
+            .files
+            .iter()
+            .map(|f| match &f.text {
+                Some(text) => (f.name.as_str(), text.replace("\r\n", "\n")),
+                None => (f.name.as_str(), format!("{} bytes", f.bytes)),
+            })
+            .collect();
         assert_eq!(
             files,
             [
-                ("SKILL.md", 6, Some("# pdf\n")),
-                ("README.md", 11, Some("About pdf.\n")),
-                ("scripts/fill.sh", 10, Some("echo fill\n")),
-                ("scripts/logo.png", 6, None),
+                ("SKILL.md", "# pdf\n".into()),
+                ("README.md", "About pdf.\n".into()),
+                ("scripts/fill.sh", "echo fill\n".into()),
+                ("scripts/logo.png", "6 bytes".into()),
             ]
         );
 
