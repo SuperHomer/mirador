@@ -1274,8 +1274,16 @@ fn there_is_one_shop_pane() {
     assert_eq!(listed(&sb), std::slice::from_ref(&shop));
 
     // Back after a relaunch, and reading its shops as one just opened:
-    // its fetch cannot prompt, so nothing waits for a click.
+    // its fetch cannot prompt, so nothing waits for a click. A git the
+    // quit app started goes on writing into the cache until it is done,
+    // so the cache is deleted only once none is left: then only the
+    // relaunched app can make it again.
     sb.quit();
+    let fetching = || {
+        let ps = std::process::Command::new("ps").args(["-A", "-ww", "-o", "command="]).output().expect("ps");
+        String::from_utf8_lossy(&ps.stdout).contains(&*read.to_string_lossy())
+    };
+    sb.wait_for("the quit app's fetches to end", LONG, || (!fetching()).then_some(()));
     std::fs::remove_dir_all(&read).unwrap();
     sb.launch();
     assert_eq!(listed(&sb), [shop]);
