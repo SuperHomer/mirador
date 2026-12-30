@@ -3,6 +3,7 @@ import {
   BrowsedShop,
   HARNESS_LABEL,
   ShopMemberDetail,
+  ShopShippedSkill,
   ShopTeam,
   ShopTeamDetail,
   TeamImportPlan,
@@ -307,6 +308,28 @@ function TeamDetail({ detail: d, paneId, from }: { detail: ShopTeamDetail; paneI
       {d.members.map((m) => (
         <MemberRow key={m.name} member={m} lead={lead(m.name)} />
       ))}
+      {d.charter !== null && (
+        <details className="shop-member">
+          <summary>
+            <span className="shop-member-name">The charter</span>
+            <span className="shop-member-runs">told to every member</span>
+          </summary>
+          <pre className="shop-prompt">{d.charter}</pre>
+        </details>
+      )}
+      {d.ways.map((w) => (
+        <details key={w.name} className="shop-member">
+          <summary>
+            <span className="shop-member-name">{w.name}</span>
+            <span className="shop-member-role">way of working{w.builtin ? " (built in)" : ""}</span>
+            <span className="shop-member-runs">told to {w.members.join(", ")}</span>
+          </summary>
+          <pre className="shop-prompt">{w.prompt}</pre>
+        </details>
+      ))}
+      {d.shippedSkills.map((skill) => (
+        <ShippedSkill key={skill.name} skill={skill} />
+      ))}
 
       <h3>Cost</h3>
       {d.cost || d.costProblem ? (
@@ -329,27 +352,15 @@ function TeamDetail({ detail: d, paneId, from }: { detail: ShopTeamDetail; paneI
   );
 }
 
-/** A member's risks, then every rule as written, and what it keeps of
- *  MCP servers, plugins and skills: absent is all of the person's, which
- *  silence beside another member's "only" would hide. */
+/** A member's risks, what it keeps of MCP servers, plugins and skills
+ *  among them, then every rule as written. */
 function MemberRisks({ member: m }: { member: ShopMemberDetail }) {
-  const all = (what: string, names: string[] | null) =>
-    names === null ? `${what}: all of yours` : names.length === 0 ? `${what}: none` : null;
-  const skills = m.skills?.map((s) => s.name) ?? null;
-  const absent = [all("MCP servers", m.mcp), all("plugins", m.plugins), all("skills", skills)].filter(
-    (l): l is string => l !== null,
-  );
   return (
     <div className="shop-risks">
       <div className="shop-risks-member">{m.name}</div>
       <ul>
         {m.risks.map((r) => (
           <li key={r}>{r}</li>
-        ))}
-        {absent.map((l) => (
-          <li key={l} className="shop-quiet">
-            {l}
-          </li>
         ))}
         {m.allow.length === 0 && <li className="shop-quiet">allows nothing without asking beyond your own settings</li>}
       </ul>
@@ -366,6 +377,34 @@ function MemberRisks({ member: m }: { member: ShopMemberDetail }) {
             </code>
           ))}
         </div>
+      )}
+    </div>
+  );
+}
+
+/** A skill the team ships, each of its files one click away as plain
+ *  text; a file that is not text by its size alone. */
+function ShippedSkill({ skill }: { skill: ShopShippedSkill }) {
+  const used = skill.members.length > 0 ? `used by ${skill.members.join(", ")}` : "used by no member";
+  return (
+    <div className="shop-risks">
+      <div className="shop-risks-member">
+        Skill {skill.name} <span className="shop-quiet">ships with the team, {used}</span>
+      </div>
+      {skill.files.map((f) =>
+        f.text === null ? (
+          <div key={f.name} className="shop-quiet">
+            {f.name} (not text, {f.bytes} bytes)
+          </div>
+        ) : (
+          <details key={f.name} className="shop-member">
+            <summary>
+              <span className="shop-member-name">{f.name}</span>
+              {f.name === "SKILL.md" && <span className="shop-member-runs">instructions Claude Code follows</span>}
+            </summary>
+            <pre className="shop-prompt">{f.text}</pre>
+          </details>
+        ),
       )}
     </div>
   );

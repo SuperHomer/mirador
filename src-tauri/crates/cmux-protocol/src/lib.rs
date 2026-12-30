@@ -2434,6 +2434,15 @@ pub struct ShopTeamDetail {
     pub required_skills: Vec<String>,
     /// A member each, in the team's order.
     pub members: Vec<ShopMemberDetail>,
+    /// The team file's body, which every member is told after its role's
+    /// prompt; none when the file has no body.
+    pub charter: Option<String>,
+    /// The ways of working its members are told, each once: a role's own
+    /// and the team's.
+    pub ways: Vec<ShopWayDetail>,
+    /// The skills it ships, each once, in name order: a skill's
+    /// `SKILL.md` is instructions Claude Code follows.
+    pub shipped_skills: Vec<ShopShippedSkill>,
     /// What its prompts cost, as `team cost` estimates it; none, with
     /// why, when it cannot be estimated.
     pub cost: Option<TeamWeight>,
@@ -2461,7 +2470,7 @@ pub struct ShopMemberDetail {
     pub effort: Option<String>,
     /// What is risky in it, a line each, most telling first: commands it
     /// may run without asking, a Codex profile, the servers, plugins and
-    /// skills it keeps. Empty when the role sets none of them.
+    /// skills it keeps, each "all of yours" when the role lists none.
     pub risks: Vec<String>,
     /// `tools.allow` and `tools.deny`, as written.
     pub allow: Vec<String>,
@@ -2473,6 +2482,40 @@ pub struct ShopMemberDetail {
     pub skills: Option<Vec<ShopSkillDetail>>,
     /// The role's file, in full.
     pub prompt: String,
+}
+
+/// A way of working a shop team's members are told.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShopWayDetail {
+    pub name: String,
+    /// It ships with Mirador: the text is this Mirador's own.
+    pub builtin: bool,
+    /// The members told it, in the team's order.
+    pub members: Vec<String>,
+    /// Its text, as a member is told it.
+    pub prompt: String,
+}
+
+/// A skill a shop team ships, with every file of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShopShippedSkill {
+    pub name: String,
+    /// The members whose role lists it, in the team's order.
+    pub members: Vec<String>,
+    /// `SKILL.md` first, then the rest in name order.
+    pub files: Vec<ShopSkillFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShopSkillFile {
+    /// Within the skill's folder, `/` between its parts.
+    pub name: String,
+    pub bytes: u64,
+    /// Its text; none for a file that is not UTF-8, never shown.
+    pub text: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

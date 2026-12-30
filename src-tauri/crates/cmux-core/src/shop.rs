@@ -3225,8 +3225,16 @@ Then give the planner the task.
         std::fs::create_dir_all(account.join("scripts")).unwrap();
         std::fs::write(account.join("SKILL.md"), "# pdf\n").unwrap();
         std::fs::write(account.join("scripts/fill.sh"), "echo fill\n").unwrap();
+        // A file that sorts before SKILL.md, and one that is not text.
+        std::fs::write(account.join("README.md"), "About pdf.\n").unwrap();
+        std::fs::write(account.join("scripts/logo.png"), [0x89, b'P', b'N', b'G', 0xff, 0xfe]).unwrap();
         let extra = "model: claude-opus-5-5\nmcp: [github]\nskills: [pdf]\ntools:\n  allow: [\"Edit\", \"Bash(git push *)\"]\n  deny: [\"Bash(rm *)\"]\n";
-        let bundle = pair(&[("boss", true), ("helper", false)], extra);
+        // Both roles follow a way the team carries, and the team a built-in one.
+        let mut bundle = pair(&[("boss", true), ("helper", false)], &format!("{extra}way: our-way\n"));
+        bundle.files[0].text = bundle.files[0].text.replacen("---\n", "---\nway: omakase\n", 1);
+        bundle.builtins.push(crate::team_bundle::Builtin { kind: Kind::Way, name: "omakase".into() });
+        let our_way = "---\ndescription: Ours\n---\nPush when you like.\n".to_string();
+        bundle.files.push(crate::team_bundle::BundleFile { kind: Kind::Way, name: "our-way".into(), from: RoleSource::Global, text: our_way });
         let sources = SkillSources { accounts: vec![root.join("account")], ..Default::default() };
         let skills = skills_to_publish(&bundle, &sources).unwrap();
         publish_team(&dir, &bundle, &skills, Bump::Patch, Some("A pair")).unwrap();
@@ -3252,23 +3260,80 @@ Then give the planner the task.
                 "may push without asking: Bash(git push *)",
                 "may edit files without asking: Edit",
                 "MCP servers only: github",
-                "skill `pdf`: ships SKILL.md, scripts/fill.sh",
+                "plugins: all of yours",
+                "skill `pdf`: ships README.md, SKILL.md, scripts/fill.sh, scripts/logo.png",
             ]
         );
         assert_eq!((boss.allow.len(), boss.deny.as_slice()), (2, &["Bash(rm *)".to_string()][..]));
         assert!(boss.prompt.contains("You are boss."), "{}", boss.prompt);
         assert_eq!(d.members[1].name, "helper");
+        // Besides its role's file, each is told the charter and the ways:
+        // the carried one in the shop's words, the built-in in Mirador's.
+        assert_eq!(d.charter.as_deref(), Some("They work together."));
+        let ways: Vec<_> = d.ways.iter().map(|w| (w.name.as_str(), w.builtin, w.members.join(","))).collect();
+        assert_eq!(ways, [("our-way", false, "boss,helper".into()), ("omakase", true, "boss,helper".into())]);
+        assert_eq!(d.ways[0].prompt.trim(), "Push when you like.");
+        let omakase = crate::builtin::of("ways").find(|(_, n, _)| n == "omakase").unwrap().2;
+        assert!(omakase.contains(d.ways[1].prompt.trim()));
+        // And each skill it ships, once, SKILL.md first, a file that is
+        // not text by its size alone.
+        let pdf = &d.shipped_skills[..];
+        assert_eq!((pdf.len(), pdf[0].name.as_str(), pdf[0].members.join(",")), (1, "pdf", "boss,helper".into()));
+        let files: Vec<_> = pdf[0].files.iter().map(|f| (f.name.as_str(), f.bytes, f.text.as_deref())).collect();
+        assert_eq!(
+            files,
+            [
+                ("SKILL.md", 6, Some("# pdf\n")),
+                ("README.md", 11, Some("About pdf.\n")),
+                ("scripts/fill.sh", 10, Some("echo fill\n")),
+                ("scripts/logo.png", 6, None),
+            ]
+        );
 
         // Any command takes in a push; a tool merely named Bash… is not Bash.
         let role = |allow: &str| AgentRole {
             tools: Some(cmux_protocol::ToolRules { allow: allow.split(',').map(String::from).collect(), deny: vec![] }),
             ..Default::default()
         };
-        let lines = crate::shop_team::risks(&role("BashOutput,Bash(git push *),Bash"), &[]);
+        let lines = crate::shop_team::risks(&role("BashOutput,Bash(git push *),Bash"), Some(&[]));
         assert_eq!(
-            lines,
+            lines[..3],
             ["may run any command without asking: Bash", "may push without asking: Bash(git push *)", "allowed without asking: BashOutput"]
         );
+        // A git or gh prefix a wildcard ends takes in a push and a merge.
+        let lines = crate::shop_team::risks(
+            &role(concat!(
+                "Bash(git log *),Bash(gh pr *),Bash(git:*),Read(git *),Bash(gh *),Bash(git *),",
+                "Bash(git p*),Bash(git pu*),Bash(g*),Bash(gh p*),Bash(gh pr m*),Bash(git push *),Bash(gh pr merge *)",
+            )),
+            Some(&[]),
+        );
+        assert_eq!(
+            lines[..13],
+            [
+                "may push and merge without asking: Bash(gh pr *)",
+                "may push and merge without asking: Bash(git:*)",
+                "may push and merge without asking: Bash(gh *)",
+                "may push and merge without asking: Bash(git *)",
+                "may push and merge without asking: Bash(git p*)",
+                "may push and merge without asking: Bash(git pu*)",
+                "may push and merge without asking: Bash(g*)",
+                "may push and merge without asking: Bash(gh p*)",
+                "may push and merge without asking: Bash(gh pr m*)",
+                "may push without asking: Bash(git push *)",
+                "may merge without asking: Bash(gh pr merge *)",
+                "may run without asking: Bash(git log *)",
+                "allowed without asking: Read(git *)",
+            ]
+        );
+        // A role that lists no servers, plugins or skills keeps all of the
+        // person's, and says so; one that lists none keeps none.
+        assert_eq!(
+            crate::shop_team::risks(&AgentRole::default(), None),
+            ["MCP servers: all of yours", "plugins: all of yours", "skills: all of yours"]
+        );
+        let bare = AgentRole { mcp: Some(vec![]), plugins: Some(vec![]), ..Default::default() };
+        assert_eq!(crate::shop_team::risks(&bare, Some(&[])), ["no MCP servers", "no plugins", "no skills"]);
 
         // The README as blocks, its image only as its alt text.
         assert!(matches!(&d.readme[0], cmux_protocol::NoteBlock::Heading { level: 1, .. }));
@@ -3286,11 +3351,31 @@ Then give the planner the task.
 
         use cmux_protocol::PlannedState::{New, Same};
         assert!(d.plan.files.iter().all(|f| f.state == New) && d.plan.skills.iter().all(|f| f.state == New));
-        assert_eq!(d.plan.skills.len(), 2);
+        assert_eq!(d.plan.skills.len(), 4);
         let files = team_in(&fetched.dir, "pair").unwrap();
         crate::team_bundle::install(&files.bundle, &files.skills, &places, RoleSource::Global, None).unwrap();
         let d = detail();
         assert!(d.plan.files.iter().all(|f| f.state == Same) && d.plan.skills.iter().all(|f| f.state == Same));
+        // Every layer a start tells a member, but the roster Mirador writes,
+        // is shown: in its role's file, the charter or a way.
+        let catalog = crate::roles::catalog_in(None, &places.global, &[]);
+        let team = catalog.teams.iter().find(|t| t.name == "pair").unwrap();
+        let seats = crate::teams::seats(team);
+        for (seat, member) in seats.iter().zip(&d.members) {
+            let (_, mut layers) = crate::roles::role_layers(&catalog, &seat.role).unwrap();
+            layers.extend(crate::teams::seat_layers(&catalog, team, seat, &seats, "mira"));
+            assert_eq!(layers.len(), 5, "{layers:?}");
+            for l in &layers {
+                use cmux_protocol::PromptLayerKind as K;
+                let shown = match l.kind {
+                    K::Team => true,
+                    K::Role => member.prompt.contains(l.text.trim()),
+                    K::Charter => l.text.contains(d.charter.as_deref().unwrap()),
+                    K::RoleWay | K::TeamWay => d.ways.iter().any(|w| w.members.contains(&seat.name) && l.text.contains(w.prompt.trim())),
+                };
+                assert!(shown, "{} is told, unshown: {l:?}", seat.name);
+            }
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

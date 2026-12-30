@@ -1850,6 +1850,12 @@ export interface ShopTeamDetail {
   team: ShopTeam;
   requiredSkills: string[];
   members: ShopMemberDetail[];
+  /** The team file's body, told to every member after its role's prompt. */
+  charter: string | null;
+  /** The ways of working its members are told, each once. */
+  ways: ShopWayDetail[];
+  /** The skills it ships, each once; a SKILL.md is instructions Claude Code follows. */
+  shippedSkills: ShopShippedSkill[];
   cost: TeamWeight | null;
   costProblem: string | null;
   flow: Flow;
@@ -1858,6 +1864,27 @@ export interface ShopTeamDetail {
   readme: NoteBlock[];
   plan: TeamImportPlan;
 }
+export interface ShopWayDetail {
+  name: string;
+  /** Ships with Mirador: the text is this Mirador's own. */
+  builtin: boolean;
+  /** The members told it, in the team's order. */
+  members: string[];
+  prompt: string;
+}
+export interface ShopShippedSkill {
+  name: string;
+  /** The members whose role lists it, in the team's order. */
+  members: string[];
+  /** SKILL.md first, then the rest in name order. */
+  files: ShopSkillFile[];
+}
+export interface ShopSkillFile {
+  name: string;
+  bytes: number;
+  /** Null for a file that is not UTF-8, which is never shown. */
+  text: string | null;
+}
 export interface ShopMemberDetail {
   name: string;
   role: string;
@@ -1865,7 +1892,8 @@ export interface ShopMemberDetail {
   harness: Harness;
   model: string | null;
   effort: string | null;
-  /** What is risky in its role, most telling first. */
+  /** What is risky in its role, most telling first; "all of yours" for
+   *  servers, plugins or skills it lists none of. */
   risks: string[];
   allow: string[];
   deny: string[];

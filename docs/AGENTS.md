@@ -1019,15 +1019,23 @@ or `error`.
 install`) fetches the shop and prints, from the team's own folder at
 that commit, what you would want to read before installing it. First,
 per member, what its role allows: each command it may run without
-asking, a push or a merge first; a Codex profile, which can turn
+asking, a push or a merge first (a `git` or `gh` rule a wildcard ends,
+as `Bash(git *)`, may push and merge); a Codex profile, which can turn
 Codex's sandbox and approvals off; and the MCP servers, plugins and
-skills it keeps, with each shipped skill's files. Then the members with
-their harness and model, what the team's prompts cost (as `team cost`
-estimates it, from the team's own roles and the built-ins, nothing of
-yours), the flow a phase at a time, the README as plain text (an image
-shows only as its alt text), and the plan `team install` would show.
+skills it keeps, with each shipped skill's files, or "all of yours"
+where the role lists none. Then the members with their harness and
+model, and everything they are told: each role's file once, the
+charter, and each way of working with who is told it. Then each skill
+the team ships, its `SKILL.md` in full (instructions Claude Code
+follows) and its other files by name, what the team's prompts cost (as
+`team cost` estimates it, from the team's own roles and the built-ins,
+nothing of yours), the flow a phase at a time, the README as plain text
+(an image shows only as its alt text), and the plan `team install`
+would show. A shop's text is printed without its control characters.
 `--json` prints `detail`, as `{"cmd":"shop_team","from":"mirador-teams","team":"omakase-claude"}`
-answers it, each role's full file in its member's `prompt`.
+answers it, each role's full file in its member's `prompt`, and
+`charter`, `ways` and `shippedSkills`, every text file of a skill with
+its text, one that is not text by its size alone.
 
 `shop open` shows the shop pane, or opens one where `editorOpensIn` says
 (or as `--tab` or `--split` say): one pane, as the shops are one list.
@@ -1036,7 +1044,8 @@ cannot be read showing why, and adds a shop by its URL as `shop add`
 does. A team picked shows what `team show` prints, laid out: where it
 comes from, what each member may do (and, where a role keeps no list of
 MCP servers, plugins or skills, that it has all of yours), its members
-with each role's file a click away, the cost, the flow drawn as a
+with each role's file a click away, the charter, the ways of working and
+every text file of each skill it ships a click away too, the cost, the flow drawn as a
 sequence diagram (a lifeline per actor and member, an arrow per edge,
 a band per phase with its loop), the README and the plan. Install asks
 once more, then installs as `team install --yes` does, of the commit

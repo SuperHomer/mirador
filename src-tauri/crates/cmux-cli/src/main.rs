@@ -2677,8 +2677,8 @@ fn install_lines(data: &serde_json::Value) -> Vec<String> {
 }
 
 /// `team show`: where the team comes from, then what each member may do,
-/// the members, the cost, the flow a phase at a time, the README as
-/// plain text, and the install's plan.
+/// the members, what they are told ([`told_lines`]), the cost, the flow
+/// a phase at a time, the README as plain text, and the install's plan.
 fn show_lines(d: &cmux_protocol::ShopTeamDetail) -> Vec<String> {
     let short = &d.commit[..d.commit.len().min(7)];
     let mut out = vec![
@@ -2706,6 +2706,7 @@ fn show_lines(d: &cmux_protocol::ShopTeamDetail) -> Vec<String> {
         let role = if m.builtin { format!("{} (built in)", m.role) } else { m.role.clone() };
         out.push(format!("  {:<14}  {:<24}  {runs}{}", m.name, role, if lead { "  (lead)" } else { "" }));
     }
+    out.extend(told_lines(&d.members, d.charter.as_deref(), &d.ways, &d.shipped_skills));
     out.push(String::new());
     out.push(match (&d.cost, &d.cost_problem) {
         (Some(w), _) => match (w.start_usd, w.per_turn_floor_usd) {
@@ -2729,6 +2730,70 @@ fn show_lines(d: &cmux_protocol::ShopTeamDetail) -> Vec<String> {
     out.push(String::new());
     out.extend(import_plan_lines(&d.plan));
     out
+}
+
+/// What a shop team's members are told, as `team show` prints it: each
+/// role's file once, the charter, the ways of working, then each skill
+/// it ships with its `SKILL.md`, which Claude Code follows, and the
+/// names of its other files. A shop's text is printed without the
+/// characters that would let it draw over, reorder or hide what it says
+/// ([`shown`]).
+fn told_lines(
+    members: &[cmux_protocol::ShopMemberDetail],
+    charter: Option<&str>,
+    ways: &[cmux_protocol::ShopWayDetail],
+    skills: &[cmux_protocol::ShopShippedSkill],
+) -> Vec<String> {
+    let text = |t: &str| -> Vec<String> {
+        t.trim().lines().map(|l| format!("    {}", l.chars().filter(|&c| shown(c)).collect::<String>())).collect()
+    };
+    let mut out = Vec::new();
+    for (i, m) in members.iter().enumerate() {
+        if members[..i].iter().any(|o| o.role == m.role) {
+            continue;
+        }
+        let who: Vec<&str> = members.iter().filter(|o| o.role == m.role).map(|o| o.name.as_str()).collect();
+        let from = if m.builtin { " (built in)" } else { "" };
+        out.push(String::new());
+        out.push(format!("Role `{}`{from}, the file of {}:", m.role, who.join(", ")));
+        out.extend(text(&m.prompt));
+    }
+    if let Some(charter) = charter {
+        out.push(String::new());
+        out.push("The charter, told to every member:".into());
+        out.extend(text(charter));
+    }
+    for w in ways {
+        let from = if w.builtin { "built in" } else { "the team's" };
+        out.push(String::new());
+        out.push(format!("Way of working `{}` ({from}), told to {}:", w.name, w.members.join(", ")));
+        out.extend(text(&w.prompt));
+    }
+    for skill in skills {
+        let used = if skill.members.is_empty() { "used by no member".into() } else { format!("used by {}", skill.members.join(", ")) };
+        out.push(String::new());
+        out.push(format!("Skill `{}` it ships, {used}:", skill.name));
+        for f in &skill.files {
+            match (&f.text, f.name.as_str()) {
+                (Some(t), "SKILL.md") => {
+                    out.push("  SKILL.md:".into());
+                    out.extend(text(t));
+                }
+                (Some(_), name) => out.push(format!("  {name}")),
+                (None, name) => out.push(format!("  {name} (not text, {} bytes)", f.bytes)),
+            }
+        }
+    }
+    out
+}
+
+/// Whether `team show` prints `c` of a shop's text: not a control
+/// character (a tab aside), which a terminal acts on, nor a bidi control
+/// or a zero-width one, which reorder or hide the text around them.
+fn shown(c: char) -> bool {
+    let format = matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}')
+        || matches!(c, '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}');
+    c == '\t' || !(c.is_control() || format)
 }
 
 /// Note blocks as plain text, each line after `indent`.
@@ -4975,6 +5040,62 @@ mod tests {
         let Command::Team { action: TeamAction::Browse { shop } } = parse(&["team", "browse", "acme"]) else { panic!() };
         assert_eq!(shop.as_deref(), Some("acme"));
         assert!(matches!(parse(&["team", "browse"]), Command::Team { action: TeamAction::Browse { shop: None } }));
+    }
+
+    /// `team show` prints what a shop team's members are told before
+    /// install: each role's file once, the charter, the ways, and each
+    /// skill's SKILL.md, its other files by name, a shop's control,
+    /// bidi and zero-width characters left out.
+    #[test]
+    fn team_show_prints_what_its_members_are_told() {
+        use cmux_protocol::{ShopMemberDetail, ShopShippedSkill, ShopSkillFile, ShopWayDetail};
+        let member = |name: &str, role: &str, prompt: &str| ShopMemberDetail {
+            name: name.into(),
+            role: role.into(),
+            builtin: false,
+            harness: cmux_protocol::Harness::Claude,
+            model: None,
+            effort: None,
+            risks: vec![],
+            allow: vec![],
+            deny: vec![],
+            mcp: None,
+            plugins: None,
+            skills: None,
+            prompt: prompt.into(),
+        };
+        let members = [member("boss", "lead", "You lead.\n"), member("a", "hand", "You help.\x1b[2J\n"), member("b", "hand", "You help.\n")];
+        let ways = [ShopWayDetail { name: "our-way".into(), builtin: false, members: vec!["boss".into()], prompt: "Push \u{202E}when\u{2066} you\u{200B}\u{FEFF} like.\n".into() }];
+        let file = |name: &str, text: Option<&str>| ShopSkillFile { name: name.into(), bytes: 8, text: text.map(String::from) };
+        let skills = [ShopShippedSkill {
+            name: "pdf".into(),
+            members: vec!["a".into(), "b".into()],
+            files: vec![file("SKILL.md", Some("# pdf\nFill forms.\n")), file("README.md", Some("About.\n")), file("logo.png", None)],
+        }];
+        assert_eq!(
+            told_lines(&members, Some("They work together."), &ways, &skills),
+            [
+                "",
+                "Role `lead`, the file of boss:",
+                "    You lead.",
+                "",
+                "Role `hand`, the file of a, b:",
+                "    You help.[2J",
+                "",
+                "The charter, told to every member:",
+                "    They work together.",
+                "",
+                "Way of working `our-way` (the team's), told to boss:",
+                "    Push when you like.",
+                "",
+                "Skill `pdf` it ships, used by a, b:",
+                "  SKILL.md:",
+                "    # pdf",
+                "    Fill forms.",
+                "  README.md",
+                "  logo.png (not text, 8 bytes)",
+            ]
+        );
     }
 
     /// The list marks the official shop; an add says what was added.

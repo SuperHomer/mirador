@@ -1,12 +1,14 @@
 //! One team of a shop, as the Shop pane and `mira team show` present it
 //! before anything is installed: what its members may do, who they are,
-//! what they cost, how they work, its README and the install's plan. All
+//! what they are told (each role's file, the charter, the ways of
+//! working, the skills it ships), what they cost, how they work, its README and the install's
+//! plan. All
 //! of it from the team's own folder at the commit fetched
 //! ([`crate::shop::team_in`]), never from the index's description of it.
 
 use cmux_protocol::{
     AgentRole, Flow, FlowBand, FlowColumn, FlowLayout, FlowRow, NoteBlock, NoteSpan, RoleSource, Shop, ShopMemberDetail,
-    ShopSkillDetail, ShopTeamDetail,
+    ShopShippedSkill, ShopSkillDetail, ShopSkillFile, ShopTeamDetail, ShopWayDetail,
 };
 
 use crate::role_files::{Kind, Places};
@@ -60,7 +62,53 @@ pub(crate) fn detail_in(
         entry.members.iter().map(|m| (m.name.as_str(), m.role.as_str(), m.lead)).collect();
     let flow_layout = flow_layout(&flow, &lifelines);
     let required = &files.meta.required_skills;
-    let members = crate::teams::seats(def)
+    let seats = crate::teams::seats(def);
+    // What a start tells each member besides its role's file: its role's
+    // way and the team's (`roles::role_layers`, `teams::seat_layers`),
+    // each way once, read from the same catalog.
+    let mut ways: Vec<ShopWayDetail> = Vec::new();
+    for seat in &seats {
+        let role_way = catalog.roles.iter().find(|r| r.name == seat.role).and_then(|r| r.way.as_ref());
+        let role_way = role_way.and_then(|name| catalog.ways.iter().find(|w| &w.name == name));
+        for way in role_way.into_iter().chain(crate::teams::team_way(&catalog, def, &seat.role)) {
+            match ways.iter_mut().find(|w| w.name == way.name) {
+                Some(w) if w.members.contains(&seat.name) => {}
+                Some(w) => w.members.push(seat.name.clone()),
+                None => ways.push(ShopWayDetail {
+                    name: way.name.clone(),
+                    builtin: way.source == RoleSource::Builtin,
+                    members: vec![seat.name.clone()],
+                    prompt: way.prompt.clone(),
+                }),
+            }
+        }
+    }
+    // Each skill the team ships, read from the files an install would
+    // write, each already capped by `shop::skill_files`.
+    let mut shipped_skills: Vec<ShopShippedSkill> = Vec::new();
+    for f in &files.skills {
+        if shipped_skills.last().is_none_or(|s| s.name != f.skill) {
+            let members = seats
+                .iter()
+                .filter(|seat| {
+                    let role = catalog.roles.iter().find(|r| r.name == seat.role);
+                    role.and_then(|r| r.skills.as_ref()).is_some_and(|names| names.contains(&f.skill))
+                })
+                .map(|seat| seat.name.clone())
+                .collect();
+            shipped_skills.push(ShopShippedSkill { name: f.skill.clone(), members, files: Vec::new() });
+        }
+        let skill = shipped_skills.last_mut().expect("pushed above");
+        skill.files.push(ShopSkillFile {
+            name: f.file.clone(),
+            bytes: f.bytes.len() as u64,
+            text: String::from_utf8(f.bytes.clone()).ok(),
+        });
+    }
+    for skill in &mut shipped_skills {
+        skill.files.sort_by_key(|f| f.name != "SKILL.md");
+    }
+    let members = seats
         .iter()
         .map(|seat| {
             let role = catalog.roles.iter().find(|r| r.name == seat.role).cloned().unwrap_or_default();
@@ -90,7 +138,7 @@ pub(crate) fn detail_in(
                 harness: role.harness,
                 model: role.model.clone(),
                 effort: role.effort.clone(),
-                risks: risks(&role, skills.as_deref().unwrap_or_default()),
+                risks: risks(&role, skills.as_deref()),
                 allow,
                 deny,
                 mcp: role.mcp.clone(),
@@ -108,6 +156,9 @@ pub(crate) fn detail_in(
         team: entry,
         required_skills: required.clone(),
         members,
+        charter: def.prompt.clone(),
+        ways,
+        shipped_skills,
         cost,
         cost_problem,
         flow,
@@ -165,11 +216,13 @@ pub fn flow_layout(flow: &Flow, members: &[(&str, &str, bool)]) -> FlowLayout {
 
 /// What `role` may do that a person should read before installing it,
 /// only as its file says: each rule it allows without asking, the most
-/// far-reaching first (any command, which takes in the rest, then a push,
-/// a merge, a command, an edit), a Codex
+/// far-reaching first (any command, which takes in the rest, then a push
+/// or a merge, a command, an edit), a Codex
 /// profile, which can turn Codex's sandbox and approvals off, and the
-/// MCP servers, plugins and skills it keeps.
-pub(crate) fn risks(role: &AgentRole, skills: &[ShopSkillDetail]) -> Vec<String> {
+/// MCP servers, plugins and skills it keeps (`skills`, its list's) —
+/// all of the person's when it lists none, which silence beside another
+/// member's "only" would hide.
+pub(crate) fn risks(role: &AgentRole, skills: Option<&[ShopSkillDetail]>) -> Vec<String> {
     let mut allowed: Vec<(u8, String)> = role
         .tools
         .iter()
@@ -183,6 +236,7 @@ pub(crate) fn risks(role: &AgentRole, skills: &[ShopSkillDetail]) -> Vec<String>
             };
             let (rank, what) = match bash {
                 Some("" | "*") => (0, "may run any command without asking"),
+                Some(command) if pushes_and_merges(command) => (1, "may push and merge without asking"),
                 Some(command) if command.contains("git push") => (1, "may push without asking"),
                 Some(command) if command.contains("merge") => (2, "may merge without asking"),
                 Some(_) => (3, "may run without asking"),
@@ -199,18 +253,36 @@ pub(crate) fn risks(role: &AgentRole, skills: &[ShopSkillDetail]) -> Vec<String>
     if let Some(profile) = &role.profile {
         out.push(format!("runs on Codex profile `{profile}`, which can turn Codex's sandbox and approvals off"));
     }
-    let only = |what: &str, names: &Option<Vec<String>>| {
-        names.as_ref().map(|n| if n.is_empty() { format!("no {what}") } else { format!("{what} only: {}", n.join(", ")) })
+    let only = |what: &str, names: &Option<Vec<String>>| match names {
+        None => format!("{what}: all of yours"),
+        Some(n) if n.is_empty() => format!("no {what}"),
+        Some(n) => format!("{what} only: {}", n.join(", ")),
     };
-    out.extend(only("MCP servers", &role.mcp));
-    out.extend(only("plugins", &role.plugins));
-    for skill in skills {
+    out.push(only("MCP servers", &role.mcp));
+    out.push(only("plugins", &role.plugins));
+    match skills {
+        None => out.push("skills: all of yours".into()),
+        Some([]) => out.push("no skills".into()),
+        Some(_) => {}
+    }
+    for skill in skills.unwrap_or_default() {
         out.push(match (skill.required, skill.files.is_empty()) {
             (true, _) | (false, true) => format!("skill `{}`: you must have it already", skill.name),
             (false, false) => format!("skill `{}`: ships {}", skill.name, skill.files.join(", ")),
         });
     }
     out
+}
+
+/// A Bash rule's command, a prefix a wildcard ends, that reaches
+/// `git push`, `git merge` or `gh pr merge` from short of the whole
+/// subcommand: `git *`, `git:*`, `gh pr *`, and a word cut short, as
+/// `git p*` or `g*`. `git push *` itself is a push and no more, and a
+/// prefix that names another subcommand (`git log *`) reaches none.
+fn pushes_and_merges(command: &str) -> bool {
+    let Some(prefix) = command.strip_suffix('*') else { return false };
+    let prefix = prefix.strip_suffix(':').unwrap_or(prefix).trim();
+    ["git push", "git merge", "gh pr merge"].iter().any(|full| full.starts_with(prefix) && *full != prefix)
 }
 
 /// `blocks` with each image standing as its alt text. A shop's images
