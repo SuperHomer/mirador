@@ -1955,8 +1955,11 @@ fn run(cli: Cli) -> Result<(), String> {
         Command::Attach { pane } => return attach(&pane),
     };
 
+    // A refused start can be the skills question, which shows the diffs
+    // of skill files a shop's team brought.
+    let shop_text = matches!(req, Request::TeamStart { .. });
     let response = send_request(req)?;
-    render(response, cli.json, quiet_output, empty_note.as_deref())
+    render(response, cli.json, quiet_output, empty_note.as_deref()).map_err(|e| if shop_text { shown_text(&e) } else { e })
 }
 
 /// The app sends the PNG; the CLI writes it, so the app writes nowhere.
@@ -2787,13 +2790,18 @@ fn told_lines(
     out
 }
 
-/// A shop's text as `team show`, `team browse` and `team install` print
-/// it, a line at a time: without the characters that would let it draw
+/// A shop's text as `team show`, `team browse`, `team install` and
+/// `shop add` print it, a line at a time: without the characters that would let it draw
 /// over, reorder or hide what it says ([`shown`]). Every line goes
 /// through it, since a README, a risk, a member's name or a flow's
 /// label is the shop's text as much as a role's file is.
 fn shown_lines(lines: Vec<String>) -> Vec<String> {
     lines.into_iter().map(|l| l.chars().filter(|&c| shown(c)).collect()).collect()
+}
+
+/// Text of many lines through [`shown_lines`], its newlines kept.
+fn shown_text(text: &str) -> String {
+    shown_lines(text.lines().map(String::from).collect()).join("\n")
 }
 
 /// Whether a shop's text is printed with `c`: not a control
@@ -3632,15 +3640,15 @@ fn shop_check_lines(check: &cmux_core::shop::ShopCheck, write: bool) -> Vec<Stri
     lines
 }
 
-/// What `shop add` added, as its shop.json says.
+/// What `shop add` added, as its shop.json says, through [`shown_lines`].
 fn added_shop_lines(shop: &cmux_protocol::ShopInfo, url: &str, teams: u64) -> Vec<String> {
     let by = shop.maintainer.as_deref().map(|m| format!(", by {m}")).unwrap_or_default();
     let teams = if teams == 1 { "1 team".to_string() } else { format!("{teams} teams") };
-    vec![
+    shown_lines(vec![
         format!("Added shop `{}`{by}: {}", shop.name, shop.description),
         format!("  {teams}, license {}", shop.license),
         format!("  {url}"),
-    ]
+    ])
 }
 
 /// A computer's test as `mira computer test` shows it, a line each, as
@@ -5210,6 +5218,33 @@ mod tests {
         );
         let info = cmux_protocol::ShopInfo { maintainer: None, ..info };
         assert_eq!(added_shop_lines(&info, "u", 1)[..2], ["Added shop `acme`: Acme's teams", "  1 team, license MIT"]);
+        let info = cmux_protocol::ShopInfo { description: "Acme's\x1b[2J \u{202E}teams\u{200B}".into(), ..info };
+        assert_eq!(added_shop_lines(&info, "u", 1)[0], "Added shop `acme`: Acme's[2J teams");
+    }
+
+    /// The skills question a refused `team start` prints shows diffs of
+    /// skill files a shop's team brought: a line at a time, without what
+    /// would hide them, and still a line each.
+    #[test]
+    fn the_skills_question_is_printed_without_what_hides_it() {
+        use cmux_protocol::{SkillAsked, SkillAskedState, SkillFileAsked, TeamSkillsQuestion};
+        let question = TeamSkillsQuestion {
+            team: "squad".into(),
+            project: "/p".into(),
+            skills: vec![SkillAsked {
+                name: "pdf".into(),
+                state: SkillAskedState::Differs,
+                files: vec![SkillFileAsked { file: "SKILL.md".into(), missing: false, diff: Some("-Fill forms.\n+Fill\x1b[2J \u{202E}forms\u{FEFF}.\n".into()) }],
+                problem: None,
+                yours: false,
+            }],
+            problem: None,
+        };
+        let text = cmux_core::team_skills::question_text(&question);
+        let shown = shown_text(&text);
+        assert_eq!(shown.lines().count(), text.lines().count());
+        assert!(shown.lines().any(|l| l == "      +Fill[2J forms."), "{shown}");
+        assert!(shown.chars().all(|c| c == '\n' || super::shown(c)), "{shown:?}");
     }
 
     /// A computer's test as `computer test` prints it: reached and its
