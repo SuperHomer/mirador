@@ -62,6 +62,11 @@ fn a_team_starts_is_tracked_and_comes_back() {
 
     // One exits to its shell, another's pane is closed.
     let r1 = pane_of(&sb, "reviewer-1");
+    // Running from its launch, a member's `claude` is typed into its
+    // shell only once the pane has drawn its prompt: an `/exit` sent
+    // before that runs in zsh. Started, the agent reads it from its
+    // terminal, which holds it until it does.
+    sb.nth_start(&r1, 1);
     sb.type_into(&r1, "/exit\r");
     sb.wait_for("reviewer-1 exited", LONG, || state(&sb, "reviewer-1").filter(|s| s == "exited"));
     sb.call(Request::ClosePane { pane_id: pane_of(&sb, "reviewer-2") });
