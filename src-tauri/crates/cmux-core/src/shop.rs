@@ -1599,19 +1599,24 @@ fn forget_in(url: &str, cache: &Path) -> Result<(), String> {
     remove(&cache.join(cache_key(url)))
 }
 
-/// A fresh shallow clone into `<key>.<pid>.tmp`, which then replaces
+/// A fresh shallow clone into a folder of its own, which then replaces
 /// `<key>`, with its key's lock held by the caller ([`fetched_in`]):
 /// nothing of an earlier fetch survives into the next, and a failed one
-/// leaves the earlier in place. The lock reaches only this app, and a
-/// git a quit app started runs on until it is done, so each app clones
-/// into a folder of its own, named for its process.
+/// leaves the earlier in place. That lock reaches only this app, and a
+/// git a quit app started runs on until it is done, so each fetch
+/// clones into a new `<key>.<pid>-<n>-<nanos>.tmp`, never one met
+/// before: a pid comes back, on Windows soon. It holds that folder's
+/// [`TmpLock`] from before the folder exists until it is renamed.
 fn fetch_into(url: &str, cache: &Path, max_bytes: u64) -> Result<Fetched, String> {
     std::fs::create_dir_all(cache).map_err(|e| format!("could not create {}: {e}", cache.display()))?;
     let key = cache_key(url);
     let dir = cache.join(&key);
-    let tmp = cache.join(format!("{key}.{}.tmp", std::process::id()));
-    remove(&tmp)?;
     clear_leftovers(cache, &key);
+    static FETCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = FETCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let tmp = cache.join(format!("{key}.{}-{n}-{nanos}.tmp", std::process::id()));
+    let _lock = TmpLock::take(&tmp)?;
     let ssh = ssh_command(env_var("GIT_SSH_COMMAND"), config_ssh_command(), env_var("GIT_SSH"));
     let mut clone = crate::proc::command("git");
     clone
@@ -1754,18 +1759,72 @@ fn tree_bytes(dir: &Path, top: bool) -> std::io::Result<u64> {
     Ok(total)
 }
 
-/// Clears what other apps' fetches of `key` left in `cache`: their
-/// `<key>.<pid>.tmp`, and the `<key>.tmp` of a Mirador before them. A
-/// git one of them started may still be writing there, so a folder that
-/// will not go is left for the next fetch or forget: this app's clone
-/// has its own.
+/// A fetch's exclusive lock on `<folder>.lock`, held while the folder
+/// is its own. The system lets it go when the app dies, however it
+/// dies, so a lock another app can take says its maker is gone, where a
+/// pid would not: another app may hold it by then.
+struct TmpLock {
+    file: Option<std::fs::File>,
+    path: PathBuf,
+}
+
+impl TmpLock {
+    fn take(folder: &Path) -> Result<TmpLock, String> {
+        let path = lock_path(folder);
+        let file = std::fs::File::create_new(&path).map_err(|e| format!("could not create {}: {e}", path.display()))?;
+        let lock = TmpLock { file: Some(file), path };
+        if let Some(file) = &lock.file {
+            file.lock().map_err(|e| format!("could not lock {}: {e}", lock.path.display()))?;
+        }
+        Ok(lock)
+    }
+}
+
+impl Drop for TmpLock {
+    fn drop(&mut self) {
+        // Closed, and so unlocked, first: Windows deletes no file held
+        // locked.
+        drop(self.file.take());
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn lock_path(folder: &Path) -> PathBuf {
+    let mut name = folder.as_os_str().to_owned();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
+/// Clears what other apps' fetches of `key` left in `cache`: each
+/// `<key>.….tmp` whose lock its maker no longer holds, with the lock
+/// file, and the `<key>.tmp` of a Mirador before locks. A folder whose
+/// lock is held is a fetch at work and is never touched. A lock taken
+/// before its folder exists is one a fetch has made and not yet locked,
+/// so it is let go and left. A git a quit app started may still be
+/// writing in a folder, so a folder that will not go is left, with its
+/// lock, for the next fetch or forget: this app's clone has its own. A
+/// lone empty lock, of an app that died between making its lock and its
+/// folder, or after git removed a failed clone, is never cleared: it
+/// cannot be told from one a fetch has just made.
 fn clear_leftovers(cache: &Path, key: &str) {
+    let _ = std::fs::remove_dir_all(cache.join(format!("{key}.tmp")));
     let Ok(entries) = std::fs::read_dir(cache) else { return };
     let prefix = format!("{key}.");
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with(&prefix) && name.ends_with(".tmp") {
-            let _ = std::fs::remove_dir_all(entry.path());
+        let Some(folder) = name.strip_suffix(".lock").filter(|f| f.starts_with(&prefix) && f.ends_with(".tmp")) else {
+            continue;
+        };
+        let folder = cache.join(folder);
+        let Ok(file) = std::fs::OpenOptions::new().write(true).open(entry.path()) else { continue };
+        if file.try_lock().is_ok() && folder.exists() {
+            // The lock goes only with its folder: a folder a git still
+            // writes in may not go, and without its lock no later fetch
+            // or forget would find it again.
+            if std::fs::remove_dir_all(&folder).is_ok() || !folder.exists() {
+                drop(file);
+                let _ = std::fs::remove_file(entry.path());
+            }
         }
     }
 }
@@ -2197,13 +2256,52 @@ mod tests {
         assert_eq!(fetched.commit, git(&origin, &["rev-parse", "HEAD"]));
         assert!(fetched.dir.join("new.json").exists() && !fetched.dir.join("old.json").exists());
         // Forgetting the shop takes what another app's fetch of it left too.
-        let leftover = cache.join(format!("{}.1.tmp", cache_key(&url(&origin))));
-        std::fs::create_dir_all(leftover.join(".git")).unwrap();
+        let leftover = dead_clone(&cache, &cache_key(&url(&origin)), "1-0-0");
         forget_in(&url(&origin), &cache).unwrap();
         assert!(!fetched.dir.exists(), "forgotten");
-        assert!(!leftover.exists(), "a leftover clone of it stays");
+        assert!(!leftover.exists() && !lock_path(&leftover).exists(), "a leftover clone of it stays");
         forget_in(&url(&origin), &cache).unwrap();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A clone a quit app left half written: its folder, and the lock
+    /// file nobody holds any more.
+    fn dead_clone(cache: &Path, key: &str, nonce: &str) -> PathBuf {
+        let dir = cache.join(format!("{key}.{nonce}.tmp"));
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(lock_path(&dir), "").unwrap();
+        dir
+    }
+
+    /// A thread writing files into `dir`, as a quit app's git goes on
+    /// doing, from its first file on (waited for, never slept) until the
+    /// answer is called; with `remake`, making the folder again whenever
+    /// it is gone.
+    fn busy(dir: &Path, remake: bool) -> impl FnOnce() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stop = Arc::new(AtomicBool::new(false));
+        std::fs::create_dir_all(dir).unwrap();
+        let writer = {
+            let (dir, stop) = (dir.to_path_buf(), stop.clone());
+            std::thread::spawn(move || {
+                let mut n = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    if remake {
+                        let _ = std::fs::create_dir_all(&dir);
+                    }
+                    let _ = std::fs::write(dir.join(format!("f{n}")), "x");
+                    n += 1;
+                }
+            })
+        };
+        while std::fs::read_dir(dir).map_or(true, |mut d| d.next().is_none()) {
+            std::thread::yield_now();
+        }
+        move || {
+            stop.store(true, Ordering::Relaxed);
+            writer.join().unwrap();
+        }
     }
 
     /// A quit app's git can go on writing into its own temporary folder
@@ -2212,7 +2310,6 @@ mod tests {
     /// written to stays, and stops nothing.
     #[test]
     fn a_fetch_is_not_stopped_by_another_apps_leftover_clone() {
-        use std::sync::atomic::{AtomicBool, Ordering};
         let root = scratch("leftover");
         let (_, origin) = shop_repo(&root, &[("shop.json", "{}")]);
         let cache = root.join("cache");
@@ -2220,30 +2317,66 @@ mod tests {
         // A quit app's clone, dead and half written; and one still
         // written to as the fetch runs, in the folder every Mirador
         // cloned into before each had its own.
-        let (dead, live) = (cache.join(format!("{key}.1.tmp")), cache.join(format!("{key}.tmp")));
-        std::fs::create_dir_all(dead.join(".git")).unwrap();
-        std::fs::write(dead.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let writer = {
-            let (live, stop) = (live.clone(), stop.clone());
-            std::thread::spawn(move || {
-                let mut n = 0u64;
-                while !stop.load(Ordering::Relaxed) {
-                    let _ = std::fs::create_dir_all(&live);
-                    let _ = std::fs::write(live.join(format!("f{n}")), "x");
-                    n += 1;
-                }
-            })
-        };
-        while std::fs::read_dir(&live).map_or(true, |mut d| d.next().is_none()) {
-            std::thread::yield_now();
-        }
+        let dead = dead_clone(&cache, &key, "1-0-0");
+        let stop = busy(&cache.join(format!("{key}.tmp")), true);
         let fetched = fetch_into(&url(&origin), &cache, MAX_SHOP_BYTES);
-        stop.store(true, Ordering::Relaxed);
-        writer.join().unwrap();
+        stop();
         let fetched = fetched.unwrap();
         assert_eq!(std::fs::read_to_string(fetched.dir.join("shop.json")).unwrap(), "{}");
-        assert!(!dead.exists(), "the dead leftover stays");
+        assert!(!dead.exists() && !lock_path(&dead).exists(), "the dead leftover stays");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Another app sharing the data directory, at work on the same shop,
+    /// holds its folder's lock: that folder is left whole, while a dead
+    /// one beside it is taken.
+    #[test]
+    fn a_fetch_leaves_a_clone_whose_lock_is_held() {
+        let root = scratch("held");
+        let (_, origin) = shop_repo(&root, &[("shop.json", "{}")]);
+        let cache = root.join("cache");
+        let key = cache_key(&url(&origin));
+        let (working, dead) = (dead_clone(&cache, &key, "7-0-0"), dead_clone(&cache, &key, "8-0-0"));
+        let held = std::fs::OpenOptions::new().write(true).open(lock_path(&working)).unwrap();
+        held.lock().unwrap();
+        fetch_into(&url(&origin), &cache, MAX_SHOP_BYTES).unwrap();
+        assert!(working.join(".git/HEAD").exists() && lock_path(&working).exists(), "a clone at work was taken");
+        assert!(!dead.exists() && !lock_path(&dead).exists(), "the dead leftover stays");
+        // Not let go and cleared here: a git another test forks in that
+        // moment holds the lock until it execs.
+        drop(held);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A dead app's folder that will not go, its git still writing,
+    /// keeps its lock, so that a later fetch or forget finds it again.
+    #[test]
+    fn a_leftover_that_will_not_go_keeps_its_lock() {
+        let root = scratch("stuck");
+        let (_, origin) = shop_repo(&root, &[("shop.json", "{}")]);
+        let cache = root.join("cache");
+        let dead = dead_clone(&cache, &cache_key(&url(&origin)), "9-0-0");
+        // A folder made again once cleared would be one nobody cleared.
+        let stop = busy(&dead, false);
+        let fetched = fetch_into(&url(&origin), &cache, MAX_SHOP_BYTES);
+        stop();
+        fetched.unwrap();
+        assert!(!dead.exists() || lock_path(&dead).exists(), "a leftover lost its lock");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A pid comes back, on Windows soon, so an app can meet the folder
+    /// of one before it with its pid, its git still writing: each fetch
+    /// takes a name never used, and so never waits on that folder.
+    #[test]
+    fn a_fetch_never_clones_into_a_folder_of_an_app_before_with_its_pid() {
+        let root = scratch("same-pid");
+        let (_, origin) = shop_repo(&root, &[("shop.json", "{}")]);
+        let cache = root.join("cache");
+        let stop = busy(&cache.join(format!("{}.{}.tmp", cache_key(&url(&origin)), std::process::id())), true);
+        let fetched = fetch_into(&url(&origin), &cache, MAX_SHOP_BYTES);
+        stop();
+        assert_eq!(std::fs::read_to_string(fetched.unwrap().dir.join("shop.json")).unwrap(), "{}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2258,7 +2391,8 @@ mod tests {
         let err = fetch_into(&url(&origin), &cache, MAX_SHOP_BYTES).unwrap_err();
         assert!(err.starts_with("fatal: "), "{err}");
         assert!(first.dir.join("shop.json").exists(), "the earlier clone is gone");
-        assert!(!cache.join(format!("{}.{}.tmp", cache_key(&url(&origin)), std::process::id())).exists());
+        let left: Vec<_> = std::fs::read_dir(&cache).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, [std::ffi::OsString::from(cache_key(&url(&origin)))], "a clone or its lock was left");
         let _ = std::fs::remove_dir_all(&root);
     }
 
