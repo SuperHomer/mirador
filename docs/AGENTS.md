@@ -1031,7 +1031,11 @@ follows) and its other files by name, what the team's prompts cost (as
 `team cost` estimates it, from the team's own roles and the built-ins,
 nothing of yours), the flow a phase at a time, the README as plain text
 (an image shows only as its alt text), and the plan `team install`
-would show. A shop's text is printed without its control characters.
+would show. Every line is printed without control characters (a tab
+aside), bidi controls or zero-width characters, which would let a
+shop's text draw over, reorder or hide what it says; so are
+`team browse`'s, `team install`'s, `shop add`'s and the skills
+question a refused `team start` prints.
 `--json` prints `detail`, as `{"cmd":"shop_team","from":"mirador-teams","team":"omakase-claude"}`
 answers it, each role's full file in its member's `prompt`, and
 `charter`, `ways` and `shippedSkills`, every text file of a skill with
