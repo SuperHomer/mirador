@@ -2627,7 +2627,7 @@ fn defined_teams(json: bool) -> Result<(), String> {
 fn finish_import(data: &serde_json::Value, yes: bool) -> Result<(), String> {
     let plan: cmux_protocol::TeamImportPlan =
         serde_json::from_value(data["plan"].clone()).map_err(|_| "the app sent no import plan")?;
-    for line in import_plan_lines(&plan) {
+    for line in shown_lines(import_plan_lines(&plan)) {
         println!("{line}");
     }
     if !yes {
@@ -2658,7 +2658,8 @@ fn install_source(from: &str, team: Option<&str>) -> Result<(String, String), St
 }
 
 /// What `team install` says above the import plan: where the team comes
-/// from, at which commit, and what trusting it means.
+/// from, at which commit, and what trusting it means, through
+/// [`shown_lines`]; the plan under it goes through it too.
 fn install_lines(data: &serde_json::Value) -> Vec<String> {
     let text = |key: &str| data[key].as_str().unwrap_or_default().to_string();
     let (team, url, commit) = (text("team"), text("url"), text("commit"));
@@ -2669,16 +2670,17 @@ fn install_lines(data: &serde_json::Value) -> Vec<String> {
         Some(_) => "this one is from a shop you added".to_string(),
         None => format!("this one is from {url}"),
     };
-    vec![
+    shown_lines(vec![
         format!("{team} {} from {} at {short}, {}", text("version"), shop.unwrap_or(&url), text("license")),
         format!("A team is prompts and permissions: {trust}. Read the roles before --yes."),
         String::new(),
-    ]
+    ])
 }
 
 /// `team show`: where the team comes from, then what each member may do,
 /// the members, what they are told ([`told_lines`]), the cost, the flow
-/// a phase at a time, the README as plain text, and the install's plan.
+/// a phase at a time, the README as plain text, and the install's plan,
+/// all of it through [`shown_lines`].
 fn show_lines(d: &cmux_protocol::ShopTeamDetail) -> Vec<String> {
     let short = &d.commit[..d.commit.len().min(7)];
     let mut out = vec![
@@ -2729,15 +2731,13 @@ fn show_lines(d: &cmux_protocol::ShopTeamDetail) -> Vec<String> {
     out.extend(note_lines(&d.readme, "  "));
     out.push(String::new());
     out.extend(import_plan_lines(&d.plan));
-    out
+    shown_lines(out)
 }
 
 /// What a shop team's members are told, as `team show` prints it: each
 /// role's file once, the charter, the ways of working, then each skill
 /// it ships with its `SKILL.md`, which Claude Code follows, and the
-/// names of its other files. A shop's text is printed without the
-/// characters that would let it draw over, reorder or hide what it says
-/// ([`shown`]).
+/// names of its other files.
 fn told_lines(
     members: &[cmux_protocol::ShopMemberDetail],
     charter: Option<&str>,
@@ -2745,7 +2745,7 @@ fn told_lines(
     skills: &[cmux_protocol::ShopShippedSkill],
 ) -> Vec<String> {
     let text = |t: &str| -> Vec<String> {
-        t.trim().lines().map(|l| format!("    {}", l.chars().filter(|&c| shown(c)).collect::<String>())).collect()
+        t.trim().lines().map(|l| format!("    {l}")).collect()
     };
     let mut out = Vec::new();
     for (i, m) in members.iter().enumerate() {
@@ -2787,7 +2787,16 @@ fn told_lines(
     out
 }
 
-/// Whether `team show` prints `c` of a shop's text: not a control
+/// A shop's text as `team show`, `team browse` and `team install` print
+/// it, a line at a time: without the characters that would let it draw
+/// over, reorder or hide what it says ([`shown`]). Every line goes
+/// through it, since a README, a risk, a member's name or a flow's
+/// label is the shop's text as much as a role's file is.
+fn shown_lines(lines: Vec<String>) -> Vec<String> {
+    lines.into_iter().map(|l| l.chars().filter(|&c| shown(c)).collect()).collect()
+}
+
+/// Whether a shop's text is printed with `c`: not a control
 /// character (a tab aside), which a terminal acts on, nor a bidi control
 /// or a zero-width one, which reorder or hide the text around them.
 fn shown(c: char) -> bool {
@@ -2831,7 +2840,7 @@ fn note_lines(blocks: &[cmux_protocol::NoteBlock], indent: &str) -> Vec<String> 
 
 /// `team browse`: per shop a header (name, URL, short commit) or its
 /// error, then per team its name, version and license, its description,
-/// and a member a line with the lead marked.
+/// and a member a line with the lead marked, through [`shown_lines`].
 fn browse_lines(browsed: &[cmux_protocol::BrowsedShop]) -> Vec<String> {
     let mut out = Vec::new();
     for (i, shop) in browsed.iter().enumerate() {
@@ -2861,7 +2870,7 @@ fn browse_lines(browsed: &[cmux_protocol::BrowsedShop]) -> Vec<String> {
             }
         }
     }
-    out
+    shown_lines(out)
 }
 
 /// What `team import` writes, a file per line with what it finds there,
@@ -5044,8 +5053,7 @@ mod tests {
 
     /// `team show` prints what a shop team's members are told before
     /// install: each role's file once, the charter, the ways, and each
-    /// skill's SKILL.md, its other files by name, a shop's control,
-    /// bidi and zero-width characters left out.
+    /// skill's SKILL.md, its other files by name.
     #[test]
     fn team_show_prints_what_its_members_are_told() {
         use cmux_protocol::{ShopMemberDetail, ShopShippedSkill, ShopSkillFile, ShopWayDetail};
@@ -5064,8 +5072,8 @@ mod tests {
             skills: None,
             prompt: prompt.into(),
         };
-        let members = [member("boss", "lead", "You lead.\n"), member("a", "hand", "You help.\x1b[2J\n"), member("b", "hand", "You help.\n")];
-        let ways = [ShopWayDetail { name: "our-way".into(), builtin: false, members: vec!["boss".into()], prompt: "Push \u{202E}when\u{2066} you\u{200B}\u{FEFF} like.\n".into() }];
+        let members = [member("boss", "lead", "You lead.\n"), member("a", "hand", "You help.\n"), member("b", "hand", "You help.\n")];
+        let ways = [ShopWayDetail { name: "our-way".into(), builtin: false, members: vec!["boss".into()], prompt: "Push when you like.\n".into() }];
         let file = |name: &str, text: Option<&str>| ShopSkillFile { name: name.into(), bytes: 8, text: text.map(String::from) };
         let skills = [ShopShippedSkill {
             name: "pdf".into(),
@@ -5080,7 +5088,7 @@ mod tests {
                 "    You lead.",
                 "",
                 "Role `hand`, the file of a, b:",
-                "    You help.[2J",
+                "    You help.",
                 "",
                 "The charter, told to every member:",
                 "    They work together.",
@@ -5096,6 +5104,89 @@ mod tests {
                 "  logo.png (not text, 8 bytes)",
             ]
         );
+    }
+
+    /// Every line `team show` and `team browse` print of a shop's text
+    /// is without the characters that would draw over, reorder or hide
+    /// it: the README's, a risk's and a flow label's as much as a role's.
+    #[test]
+    fn a_shops_text_is_printed_without_what_hides_it() {
+        use cmux_protocol::*;
+        let dirty = "a\x1b[2Jb\u{202E}c\u{200B}d\u{FEFF}e";
+        let team = ShopTeam {
+            name: "squad".into(),
+            description: dirty.into(),
+            version: "1.0.0".into(),
+            license: "MIT".into(),
+            path: "teams/squad".into(),
+            members: vec![ShopMember { name: "boss".into(), role: dirty.into(), harness: Some("claude".into()), model: None, lead: true }],
+            harnesses: vec![],
+            models: vec![],
+        };
+        let detail = ShopTeamDetail {
+            shop: Some("acme".into()),
+            official: false,
+            url: "https://acme.example/t.git".into(),
+            commit: "0123456789".into(),
+            team: team.clone(),
+            required_skills: vec![],
+            members: vec![ShopMemberDetail {
+                name: "boss".into(),
+                role: "lead".into(),
+                builtin: false,
+                harness: Harness::Claude,
+                model: Some(dirty.into()),
+                effort: None,
+                risks: vec![dirty.into()],
+                allow: vec![],
+                deny: vec![],
+                mcp: None,
+                plugins: None,
+                skills: None,
+                prompt: dirty.into(),
+            }],
+            charter: None,
+            ways: vec![],
+            shipped_skills: vec![],
+            cost: None,
+            cost_problem: Some(dirty.into()),
+            flow: Flow {
+                actors: vec![],
+                edges: vec![FlowEdge { id: "e".into(), from: "boss".into(), to: "boss".into(), label: dirty.into() }],
+                phases: vec![FlowPhase { name: dirty.into(), edges: vec!["e".into()], repeat: None }],
+                subagents: vec![],
+            },
+            flow_layout: FlowLayout { columns: vec![], rows: vec![], phases: vec![] },
+            readme: vec![NoteBlock::Paragraph { spans: vec![NoteSpan::Text { text: dirty.into() }] }],
+            plan: TeamImportPlan {
+                team: "squad".into(),
+                target: RoleSource::Global,
+                files: vec![],
+                skills: vec![],
+                builtins: vec![],
+                grants: vec![],
+                warnings: vec![dirty.into()],
+            },
+        };
+        let shown = show_lines(&detail);
+        let browsed = [BrowsedShop {
+            name: "acme".into(),
+            url: "https://acme.example/t.git".into(),
+            official: false,
+            commit: Some("0123456789".into()),
+            teams: vec![team],
+            error: None,
+        }];
+        let browsed = browse_lines(&browsed);
+        for lines in [&shown, &browsed] {
+            let hidden = lines.iter().filter(|l| l.chars().any(|c| !super::shown(c))).collect::<Vec<_>>();
+            assert!(hidden.is_empty(), "{hidden:#?}");
+        }
+        // The description, the risk, the model, the role's file, the
+        // cost's problem, the flow's phase and label, the README and the
+        // plan's warning.
+        assert_eq!(shown.iter().filter(|l| l.contains("a[2Jbcde")).count(), 9, "{shown:#?}");
+        assert_eq!(browsed.iter().filter(|l| l.contains("a[2Jbcde")).count(), 2, "{browsed:#?}");
     }
 
     /// The list marks the official shop; an add says what was added.
